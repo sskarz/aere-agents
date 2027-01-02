@@ -62,7 +62,7 @@ potential_utf = { version = "0.1", default-features = false, features = ["alloc"
 rand_distr = { version = "0.5" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa", "hybrid", "meta", "nfa", "perf", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
-rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.41", features = ["blob", "bundled", "hooks"] }
 rust-i18n-support = { version = "4", default-features = false, features = ["codegen"] }
 semver = { version = "1" }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }

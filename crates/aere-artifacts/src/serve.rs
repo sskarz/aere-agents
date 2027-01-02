@@ -173,6 +173,10 @@ impl Shown {
         self.now.unwrap_or(self.version)
     }
 
+    pub(crate) fn kind(&self) -> Kind {
+        self.kind
+    }
+
     /// Whether it is a page of the agent's own, and not Aere's view of something.
     pub fn is_page(&self) -> bool {
         self.kind == Kind::Page || self.played.is_some()
