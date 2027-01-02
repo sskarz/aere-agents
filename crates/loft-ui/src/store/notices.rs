@@ -36,25 +36,33 @@ impl AppStore {
         let Some(thread) = self.workspace.thread(id) else {
             return;
         };
-        if thread.number().is_some() {
-            return;
-        }
+        let is_numbered = thread.number().is_some();
+        let status = thread.status;
+        let limited = thread.limit.is_some();
+        let needs = thread.needs_person();
+        let is_coordinator = thread.is_coordinator();
+        let is_unread = thread.is_unread;
         let has_ended = has_finished(
             before.map(|(status, is_resolved, _)| (status, is_resolved)),
-            (thread.status, thread.limit.is_some()),
+            (status, limited),
         );
-        let needs = thread.needs_person();
+        if has_ended {
+            self.reload_settings_if_changed(cx);
+        }
+        if is_numbered {
+            return;
+        }
         let needed = before.is_some_and(|(.., needed)| needed);
-        if has_ended && !thread.is_coordinator() {
+        if has_ended && !is_coordinator {
             self.unheard.remove(id);
-            let how = match thread.status {
+            let how = match status {
                 ThreadStatus::Error => "stopped with an error",
                 _ => "is done",
             };
             self.tell_of(id, |_, name| (format!("{name} {how}"), String::new()), cx);
         } else if needs && !needed {
             self.tell_what_it_asks(id, cx);
-        } else if !needs && (needed || !thread.is_unread && crate::windows::is_in_front(cx)) {
+        } else if !needs && (needed || !is_unread && crate::windows::is_in_front(cx)) {
             // Answered, or seen. (What is on the screen counts as seen though nobody looks: it isn't taken back for that.)
             self.unheard.remove(id);
             attention::withdraw(id.as_str(), cx);
@@ -213,9 +221,10 @@ impl AppStore {
     }
 
     /// The person is back, or gone: what the engine tells them goes by it. What is on the screen is seen then.
-    pub(crate) fn note_front(&self, is: bool, cx: &mut gpui_kit::App) {
+    pub(crate) fn note_front(&mut self, is: bool, cx: &mut Context<Self>) {
         self.tell_in_front(is);
         if is {
+            self.reload_settings_if_changed(cx);
             for id in self.panes() {
                 let needs = self.workspace.thread(&id).is_some_and(Thread::needs_person);
                 if !needs {

@@ -4,12 +4,13 @@
 use super::header::{self, Renames};
 use super::*;
 use crate::buttons;
-use crate::model_picker::{self, BETWEEN, CHEVRON, Choice, LOGO, Menu, ModelPicker, Room, Wide};
+use crate::model_picker::{self, BETWEEN, CHEVRON, Choice, LOGO, Menu, Room, Wide};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::{FocusHandle, Task};
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Duration;
+use web_time::Duration;
 
 /// How wide the box of a new chat is, at the most.
 pub(super) const BOX: f32 = 640.;
@@ -33,8 +34,11 @@ pub(crate) struct NewChat {
     at: Option<ThreadId>,
     /// How high the box is that has the focus, with what stands on and under it.
     high: Rc<Cell<f32>>,
-    /// A chat at work says for how long. Drawn once more when the next minute is full.
+    /// A chat at work says for how long. Drawn once more when the next minute/hour is full.
     minute: Option<Task<()>>,
+    /// Measured bar widths per thread, kept here so `ModelPicker` is only
+    /// allocated when the user actually opens a choice popover.
+    pub(super) rooms: HashMap<ThreadId, Rc<Cell<Room>>>,
 }
 
 /// A line under the box.
@@ -213,7 +217,7 @@ impl WorkspaceView {
         rows.truncate(self.recent_room(new, cx));
         let is_focused = self.rendering_focused;
         if is_focused {
-            self.wakes_with_the_minute(&rows, cx);
+            self.wakes_with_the_minute(&rows, window, cx);
         }
         if rows.is_empty() {
             return None;
@@ -464,17 +468,20 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// One look when the next minute of a chat at work is full, and only while such a chat shows.
-    fn wakes_with_the_minute(&mut self, rows: &[Recent], cx: &mut Context<Self>) {
-        const MINUTE: i64 = 60_000;
-        let left = |row: &Recent| Some(MINUTE - row.working_ms?.rem_euclid(MINUTE));
-        let Some(next) = rows.iter().filter_map(left).min() else {
+    /// One look when the next minute (or hour once >= 60m) of a chat at work is
+    /// full, and only while such a chat shows in an active window.
+    fn wakes_with_the_minute(&mut self, rows: &[Recent], window: &Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() {
+            self.new_chat.minute = None;
+            return;
+        }
+        let Some(next) = next_working_tick_ms(rows.iter().filter_map(|row| row.working_ms)) else {
             self.new_chat.minute = None;
             return;
         };
         if self.new_chat.minute.is_none() {
             self.new_chat.minute = Some(cx.spawn(async move |this, cx| {
-                let next = Duration::from_millis(next as u64);
+                let next = Duration::from_millis(next);
                 cx.background_executor().timer(next).await;
                 _ = this.update(cx, |this, cx| {
                     this.new_chat.minute = None;
@@ -506,10 +513,15 @@ impl WorkspaceView {
         thread: &loft_protocol::Thread,
         room: f32,
         p: &Palette,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Choices {
-        let picker = self.model_picker_for(&thread.id, window, cx);
+        let kept = self
+            .new_chat
+            .rooms
+            .entry(thread.id.clone())
+            .or_default()
+            .clone();
         let store = self.store.read(cx);
         let agents = store.available_harnesses_all();
         let agent = (agents.iter())
@@ -532,7 +544,6 @@ impl WorkspaceView {
                 }),
             })
             .collect();
-        let kept = picker.read(cx).room.clone();
         let measured = kept.get();
         let room = if measured.last > 0. {
             measured
@@ -546,6 +557,11 @@ impl WorkspaceView {
         let open = self.picker_open.as_ref();
         let open = open.filter(|(id, _)| self.rendering_focused && *id == thread.id);
         let open = open.map(|(_, menu)| *menu);
+        let focus = open.and_then(|_| {
+            self.model_pickers
+                .get(&thread.id)
+                .map(|(picker, _)| picker.read(cx).list_focus(cx))
+        });
         let lines = (plan.lines.iter())
             .map(|line| {
                 let line = line.iter().filter_map(|(menu, width)| {
@@ -561,7 +577,8 @@ impl WorkspaceView {
                         is_tight: plan.is_tight,
                         is_open: open == Some(*menu),
                     };
-                    Some(choice_word(&picker, word, p, cx))
+                    let menu_focus = focus.as_ref().filter(|_| word.is_open);
+                    Some(choice_word(&thread.id, menu_focus, word, p, cx))
                 });
                 h_flex()
                     .gap(px(BETWEEN))
@@ -658,15 +675,30 @@ struct Word<'a> {
     is_open: bool,
 }
 
-/// A plain word with a soft face under the pointer. It opens its list.
+/// Milliseconds until the next visible boundary (`"Working · X min"` -> next
+/// minute; `"Working · X h"` -> next hour) across active working durations.
+fn next_working_tick_ms(working: impl IntoIterator<Item = i64>) -> Option<u64> {
+    const MINUTE: i64 = 60_000;
+    const HOUR: i64 = 60 * MINUTE;
+    working
+        .into_iter()
+        .map(|ms| {
+            let step = if ms >= HOUR { HOUR } else { MINUTE };
+            (step - ms.rem_euclid(step)) as u64
+        })
+        .min()
+}
+
+/// A plain word with a soft face under the pointer. It opens its list lazily.
 fn choice_word(
-    picker: &Entity<ModelPicker>,
+    thread_id: &ThreadId,
+    focus: Option<&FocusHandle>,
     word: Word<'_>,
     p: &Palette,
     cx: &mut Context<WorkspaceView>,
 ) -> AnyElement {
     let menu = word.choice.menu;
-    let id = picker.read(cx).thread_id().0.clone();
+    let id = &thread_id.0;
     let (side, gap) = model_picker::spacing(word.is_tight);
     let trigger = buttons::bare(menu.id())
         .h(px(32.))
@@ -709,30 +741,37 @@ fn choice_word(
                     .text_color(p.muted_foreground),
             ),
     );
-    let focus = picker.read(cx).list_focus(cx);
-    let picker = picker.clone();
-    Popover::new(SharedString::from(format!("{}-list", menu.id())))
+    let tid_open = thread_id.clone();
+    let tid_content = thread_id.clone();
+    let view_content = cx.entity().downgrade();
+    let mut popover = Popover::new(SharedString::from(format!("{}-list", menu.id())))
         .anchor(gpui_kit::Anchor::BottomLeft)
         .offset(px(8.))
         .appearance(false)
         .open(word.is_open)
-        .track_focus(&focus)
-        .on_open_change(cx.listener({
-            let picker = picker.clone();
-            move |this, is_open: &bool, window, cx| {
-                let id = picker.read(cx).thread_id().clone();
-                if *is_open {
-                    this.opens_choice(&id, menu, window, cx);
-                } else if this.picker_open.as_ref() == Some(&(id.clone(), menu)) {
-                    this.picker_open = None;
-                    this.store.update(cx, |s, cx| s.agent_chosen(id, cx));
-                    cx.notify();
-                }
+        .on_open_change(cx.listener(move |this, is_open: &bool, window, cx| {
+            let id = tid_open.clone();
+            if *is_open {
+                this.opens_choice(&id, menu, window, cx);
+            } else if this.picker_open.as_ref() == Some(&(id.clone(), menu)) {
+                this.picker_open = None;
+                this.store.update(cx, |s, cx| s.agent_chosen(id, cx));
+                cx.notify();
             }
         }))
         .trigger(trigger)
-        .content(move |_, _, _| picker.clone())
-        .into_any_element()
+        .content(move |_, window, cx| {
+            let picker = view_content
+                .update(cx, |this, cx| {
+                    this.model_picker_for(&tid_content, window, cx)
+                })
+                .ok();
+            div().children(picker)
+        });
+    if let Some(focus) = focus {
+        popover = popover.track_focus(focus);
+    }
+    popover.into_any_element()
 }
 
 #[cfg(test)]
@@ -809,5 +848,14 @@ mod tests {
         let last = last_chats(&all, &new, |project| project.as_str() == "chats");
         let last: Vec<_> = last.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(last, ["c7", "c6", "c5", "c4", "c3"]);
+    }
+
+    #[test]
+    fn next_working_tick_aligns_to_minute_and_hour_boundaries() {
+        assert_eq!(next_working_tick_ms([]), None);
+        assert_eq!(next_working_tick_ms([30_000]), Some(30_000));
+        assert_eq!(next_working_tick_ms([60_000]), Some(60_000));
+        assert_eq!(next_working_tick_ms([65 * 60_000]), Some(55 * 60_000));
+        assert_eq!(next_working_tick_ms([90 * 60_000, 15_000]), Some(45_000));
     }
 }

@@ -99,8 +99,6 @@ pub struct ModelPicker {
     scroll: ScrollHandle,
     /// The list is still to be scrolled to the choice in use.
     opens_at: Rc<Cell<bool>>,
-    /// The room the four words had when they were drawn last.
-    pub(crate) room: Rc<Cell<Room>>,
     _subs: Vec<Subscription>,
 }
 
@@ -615,7 +613,6 @@ impl ModelPicker {
             enter: None,
             scroll: ScrollHandle::new(),
             opens_at: Rc::default(),
-            room: Rc::default(),
             _subs: subs,
         }
     }

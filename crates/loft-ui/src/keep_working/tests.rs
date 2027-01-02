@@ -629,7 +629,7 @@ fn a_closed_window_leaves_nothing_running(cx: &mut TestAppContext) {
     for _ in 0..3 {
         aere.closes();
         aere.waits(Duration::from_secs(2));
-        assert_eq!(aere.cx.update(|cx| windows::resting(cx)), 1);
+        assert_eq!(aere.cx.update(|cx| windows::resting(cx)), 0);
         aere.presses(Pressed::Open);
         aere.waits(Duration::from_secs(2));
     }

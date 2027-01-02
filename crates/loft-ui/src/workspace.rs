@@ -321,6 +321,8 @@ pub struct WorkspaceView {
     board_page: Option<Entity<crate::board::BoardPage>>,
     library_page: Option<Entity<crate::project::library::Library>>,
     composers: HashMap<ThreadId, Entity<TextareaState>>,
+    /// Per-thread composer event subscriptions (dropped when the composer is pruned).
+    composer_subs: HashMap<ThreadId, Subscription>,
     /// The find bar, while open (`workspace/find.rs`).
     finding: Option<find::Find>,
     /// Dictation into a composer, while it records or is transcribed.
@@ -352,7 +354,8 @@ pub struct WorkspaceView {
     /// message, or the agent's invitation.
     composer_placeholder: HashMap<ThreadId, String>,
     observed: HashMap<ThreadId, Subscription>,
-    search: Entity<InputState>,
+    /// Sidebar search field and its subscription, created lazily when search opens.
+    search: Option<(Entity<InputState>, Subscription)>,
     query: String,
     /// The search field shows at the top of the sidebar.
     search_open: bool,
@@ -432,7 +435,8 @@ pub struct WorkspaceView {
     picker_open: Option<(ThreadId, Menu)>,
     header: header::Header,
     new_chat: new_chat::NewChat,
-    pub(crate) usage_card: Entity<crate::usage_card::UsageCard>,
+    /// Usage popover card, created lazily on first open.
+    pub(crate) usage_card: Option<Entity<crate::usage_card::UsageCard>>,
     pub(crate) earlier_chats: Entity<crate::earlier_chats::EarlierChats>,
     /// The chat whose usage card is open.
     usage_open: Option<ThreadId>,
@@ -464,18 +468,18 @@ pub struct WorkspaceView {
     /// Whether the side panel is out, and how wide: beside a chat, and
     /// beside a project's page, each as it was left (`workspace/sides.rs`).
     pub(crate) sides: sides::Sides,
-    /// The question before something is deleted, and the line with Undo.
-    deleting: Entity<deleting::DeletingView>,
-    /// The card when another machine wants to connect.
-    asks_to_connect: Entity<crate::settings::AllowView>,
+    /// The question before something is deleted, and the line with Undo (created lazily).
+    deleting: Option<Entity<deleting::DeletingView>>,
+    /// The card when another machine wants to connect (created lazily).
+    asks_to_connect: Option<Entity<crate::settings::AllowView>>,
     /// Where the page and its message boxes are, for that line.
     place: std::rc::Rc<deleting::Place>,
     /// When an agent last used each device for a thread (`DeviceDriven`):
     /// the Device panel opens for the first use in a while, not again
     /// every second after the person closed it.
     device_driven: HashMap<(ThreadId, loft_protocol::DeviceId), web_time::Instant>,
-    /// Terminals docked under the conversation (Ctrl+`).
-    dock: Entity<crate::panel::dock::TerminalDock>,
+    /// Terminals docked under the conversation (Ctrl+`), created lazily when opened.
+    dock: Option<Entity<crate::panel::dock::TerminalDock>>,
     pub(crate) dock_open: bool,
     dock_slide: Slide,
     /// The dock's height as last laid out (it slides, and reopens, at it).
@@ -556,9 +560,7 @@ fn ticks_shown(count: usize, lit: usize) -> std::ops::Range<usize> {
 
 impl WorkspaceView {
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads"));
         let panel = cx.new(|cx| WorkbenchPanel::new(store.clone(), window, cx));
-        let dock = cx.new(|cx| crate::panel::dock::TerminalDock::new(panel.clone(), cx));
         let subs = vec![
             cx.subscribe_in(&store, window, |this, _, event, window, cx| {
                 this.on_store_event(event, window, cx)
@@ -672,25 +674,26 @@ impl WorkspaceView {
                 if !this.sides.is_pressed {
                     this.sync_sides(cx);
                 }
+                this.prune_gone_threads(cx);
+                if this.deleting.is_none() && !store.read(cx).gone().is_empty() {
+                    this.ensure_deleting(window, cx);
+                }
                 this.update_window_title(window, cx);
                 this.look_for_handoff(window, cx);
-            }),
-            cx.subscribe_in(&search, window, |this, state, event, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.query = state.read(cx).value().trim().to_lowercase();
-                    this.search_messages(cx);
-                    cx.notify();
-                }
             }),
             // Another window folded a machine's rows.
             cx.observe_global::<machines::Folded>(|_, cx| cx.notify()),
             // Follow the system light/dark switch when theme = "system".
             cx.observe_window_appearance(window, |_, _, cx| theme::apply(cx)),
             // Switching native tabs: refresh the tab strip. Back from
-            // another app: the project's actions may have been edited.
-            cx.observe_window_activation(window, |this, _, cx| {
+            // another app: the project's actions or config.toml may have been edited.
+            cx.observe_window_activation(window, |this, window, cx| {
                 this.actions_bar.stale();
                 this.press_is_over(cx);
+                if window.is_window_active() {
+                    this.store
+                        .update(cx, |store, cx| store.reload_settings_if_changed(cx));
+                }
                 cx.notify()
             }),
             cx.on_focus_lost(window, |this, window, cx| {
@@ -708,16 +711,7 @@ impl WorkspaceView {
             let (store, view) = (store.clone(), cx.weak_entity());
             cx.new(|cx| cue_button::CueButton::new(store, view, cx))
         };
-        let usage_card = {
-            let store = store.clone();
-            cx.new(|_| crate::usage_card::UsageCard::new(store))
-        };
         let place = std::rc::Rc::<deleting::Place>::default();
-        let deleting = {
-            let (store, place) = (store.clone(), place.clone());
-            cx.new(|cx| deleting::DeletingView::new(store, place, window, cx))
-        };
-        let asks_to_connect = cx.new(|cx| crate::settings::AllowView::new(&store, cx));
         // The app's keys work from the start, before anything is clicked.
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -735,6 +729,7 @@ impl WorkspaceView {
             board_page: None,
             library_page: None,
             composers: HashMap::new(),
+            composer_subs: HashMap::new(),
             finding: None,
             dictation: None,
             went: HashMap::new(),
@@ -749,7 +744,7 @@ impl WorkspaceView {
             replying_to: HashMap::new(),
             composer_placeholder: HashMap::new(),
             observed: HashMap::new(),
-            search,
+            search: None,
             query: String::new(),
             search_open: false,
             welcomed: false,
@@ -790,7 +785,7 @@ impl WorkspaceView {
             picker_open: None,
             header: Default::default(),
             new_chat: Default::default(),
-            usage_card,
+            usage_card: None,
             earlier_chats,
             usage_open: None,
             box_seen: Default::default(),
@@ -807,11 +802,11 @@ impl WorkspaceView {
             sidebar_width: SIDEBAR_WIDTH,
             panel,
             sides: Default::default(),
-            deleting,
-            asks_to_connect,
+            deleting: None,
+            asks_to_connect: None,
             place,
             device_driven: HashMap::new(),
-            dock,
+            dock: None,
             dock_open: false,
             dock_slide: Slide::default(),
             dock_height: std::rc::Rc::new(std::cell::Cell::new(DOCK_HEIGHT)),
@@ -950,8 +945,11 @@ impl WorkspaceView {
                 ..
             } => self.show_artifact(thread_id, artifact_id, *by_itself, window, cx),
             StoreEvent::TypedMeanwhile { from, to } => self.take_typed(from, to, window, cx),
-            // (`deleting` asks.)
-            StoreEvent::AskDelete { .. } => {}
+            StoreEvent::AskDelete { going } => {
+                let deleting = self.ensure_deleting(window, cx);
+                let going = going.clone();
+                deleting.update(cx, |d, cx| d.ask(going, window, cx));
+            }
             // (The project's own tabs hear of these.)
             StoreEvent::ArtifactsChanged { .. }
             | StoreEvent::ProjectContextChanged { .. }
@@ -1165,6 +1163,23 @@ impl WorkspaceView {
                 window.remove_notification::<WishToast>(cx);
                 // (On its page it can be answered at once.)
                 let is_shown = crate::settings::shows(crate::settings::Section::Machines, cx);
+                if self.asks_to_connect.is_none() && self.needs_allow_view(cx) {
+                    let store = self.store.clone();
+                    if let Some(asking) = store
+                        .read(cx)
+                        .machines
+                        .asks
+                        .as_ref()
+                        .and_then(|status| status.asking.as_ref())
+                        && !is_shown
+                    {
+                        crate::reader::notes(format!("{} wants to connect", asking.name));
+                    }
+                    self.asks_to_connect =
+                        Some(cx.new(|cx| crate::settings::AllowView::new(&store, cx)));
+                } else if !self.needs_allow_view(cx) {
+                    self.asks_to_connect = None;
+                }
                 let asks = self.store.read(cx).machines.asks.as_ref();
                 if let Some(wish) = asks.and_then(|asks| asks.wish.as_ref())
                     && !is_shown
@@ -2877,6 +2892,99 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    /// Lazily create the usage popover card on first open.
+    pub(crate) fn usage_card(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::usage_card::UsageCard> {
+        let store = self.store.clone();
+        self.usage_card
+            .get_or_insert_with(|| cx.new(|_| crate::usage_card::UsageCard::new(store)))
+            .clone()
+    }
+
+    fn needs_allow_view(&self, cx: &App) -> bool {
+        self.store
+            .read(cx)
+            .machines
+            .asks
+            .as_ref()
+            .is_some_and(|status| status.asking.is_some() || !status.screen_shares.is_empty())
+    }
+
+    fn ensure_deleting(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<deleting::DeletingView> {
+        if let Some(deleting) = &self.deleting {
+            return deleting.clone();
+        }
+        let (store, place) = (self.store.clone(), self.place.clone());
+        let entity = cx.new(|cx| deleting::DeletingView::new(store, place, window, cx));
+        self.deleting = Some(entity.clone());
+        entity
+    }
+
+    /// Drop per-thread UI state for threads no longer in the workspace, and cap
+    /// cached empty composers for background threads so RAM stays bounded.
+    fn prune_gone_threads(&mut self, cx: &App) {
+        let store = self.store.read(cx);
+        if !store.has_workspace() {
+            return;
+        }
+        let exists = |id: &ThreadId| store.workspace.thread(id).is_some();
+        self.composers.retain(|id, _| exists(id));
+        self.composer_subs.retain(|id, _| exists(id));
+        self.observed
+            .retain(|id, _| exists(id) && store.threads.contains_key(id));
+        self.composer_placeholder.retain(|id, _| exists(id));
+        self.timeline_widths.retain(|id, _| exists(id));
+        self.draft_saves.retain(|id, _| exists(id));
+        self.drafts_followed.retain(|id, _| exists(id));
+        self.drafts_restored.retain(exists);
+        self.typed.retain(exists);
+        self.attachments.retain(|id, _| exists(id));
+        self.pasted.retain(|id, _| exists(id));
+        self.page_notes.retain(|id, _| exists(id));
+        self.doc_notes.retain(|id, _| exists(id));
+        self.diff_notes.retain(|id, _| exists(id));
+        self.replying_to.retain(|id, _| exists(id));
+        self.device_driven.retain(|(id, _), _| exists(id));
+        self.change_cards.retain(|_, (id, _)| exists(id));
+        self.new_chat.rooms.retain(|id, _| exists(id));
+
+        const MAX_IDLE_COMPOSERS: usize = 8;
+        if self.composers.len() > MAX_IDLE_COMPOSERS {
+            let excess = self.composers.len() - MAX_IDLE_COMPOSERS;
+            let evict: Vec<ThreadId> = self
+                .composers
+                .iter()
+                .filter(|(id, composer)| {
+                    store.pane_at(id).is_none()
+                        && store.selected.as_ref() != Some(*id)
+                        && store.thread_beside() != Some(*id)
+                        && !self.typed.contains(*id)
+                        && self.attachments.get(*id).is_none_or(Vec::is_empty)
+                        && self.pasted.get(*id).is_none_or(Vec::is_empty)
+                        && self.page_notes.get(*id).is_none_or(Vec::is_empty)
+                        && self.doc_notes.get(*id).is_none_or(Vec::is_empty)
+                        && self.diff_notes.get(*id).is_none_or(Vec::is_empty)
+                        && !self.replying_to.contains_key(*id)
+                        && self.dictation.as_ref().is_none_or(|d| d.thread_id != **id)
+                        && composer.read(cx).value().is_empty()
+                })
+                .map(|(id, _)| id.clone())
+                .take(excess)
+                .collect();
+            for id in evict {
+                self.composers.remove(&id);
+                self.composer_subs.remove(&id);
+                self.composer_placeholder.remove(&id);
+            }
+        }
+    }
+
     /// The conversation with the terminal dock under it (sliding in and
     /// out, then resizable by its top edge).
     fn with_terminal_dock(
@@ -2885,13 +2993,21 @@ impl WorkspaceView {
         show: bool,
         p: &Palette,
         window: &mut Window,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let amount = self.dock_slide.update(show, window, cx);
+        if amount <= 0. {
+            return body;
+        }
+        let panel = self.panel.clone();
+        let dock = self
+            .dock
+            .get_or_insert_with(|| cx.new(|cx| crate::panel::dock::TerminalDock::new(panel, cx)))
+            .clone();
         chat_parts::terminal_dock(
             "terminal-dock",
             body,
-            self.dock.clone().into_any_element(),
+            dock.into_any_element(),
             amount,
             self.dock_height.get(),
             self.dock_height.clone(),
@@ -3083,7 +3199,7 @@ impl WorkspaceView {
                     _ => {}
                 },
             );
-        self._subs.push(sub);
+        self.composer_subs.insert(id.clone(), sub);
         self.composer_placeholder.insert(id.clone(), placeholder);
         self.composers.insert(id, composer.clone());
         composer
@@ -3856,6 +3972,7 @@ impl WorkspaceView {
         }
         self.typed.remove(&from);
         self.draft_saves.remove(&from);
+        self.composer_subs.remove(&from);
         let text = (self.composers.remove(&from)).map(|old| old.read(cx).value().to_string());
         if let Some(text) = text.filter(|t| !t.is_empty()) {
             self.back_to_composer(to, &text, window, cx);
@@ -7142,6 +7259,24 @@ impl Render for WorkspaceView {
                 .overflow_hidden()
                 .child(self.render_sidebar(phone, &p, window, cx))
         });
+        if self.asks_to_connect.is_none() && self.needs_allow_view(cx) {
+            let store = self.store.clone();
+            self.asks_to_connect = Some(cx.new(|cx| crate::settings::AllowView::new(&store, cx)));
+        } else if self.asks_to_connect.is_some() && !self.needs_allow_view(cx) {
+            self.asks_to_connect = None;
+        }
+        if self.deleting.is_none()
+            && (crate::reader::is_on(window) || !self.store.read(cx).gone().is_empty())
+        {
+            self.ensure_deleting(window, cx);
+        } else if !crate::reader::is_on(window)
+            && self.store.read(cx).gone().is_empty()
+            && self.deleting.as_ref().is_some_and(|d| d.read(cx).is_idle())
+        {
+            self.deleting = None;
+        }
+        let asks_to_connect = self.asks_to_connect.clone();
+        let deleting = self.deleting.clone();
         let top = v_flex()
             .flex_none()
             .w_full()
@@ -7601,8 +7736,8 @@ impl Render for WorkspaceView {
             .children(crate::settings::overlay(cx))
             .children(crate::details::overlay(window, cx))
             .children(loft_browser::menu::overlay(window, cx))
-            .child(self.asks_to_connect.clone())
-            .child(self.deleting.clone())
+            .children(asks_to_connect)
+            .children(deleting)
             .children(told)
     }
 }

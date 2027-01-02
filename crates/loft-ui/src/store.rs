@@ -16,9 +16,8 @@ use loft_protocol::{
     ThreadId, ThreadStatus, Topic,
 };
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
-use web_time::Instant;
+use web_time::{Duration, Instant};
 
 mod closing;
 pub(crate) mod deleting;
@@ -1465,6 +1464,17 @@ pub struct AppStore {
     /// Daemon pid of the current connection: a new pid means the daemon
     /// restarted and its PTYs are gone.
     daemon_pid: Option<u32>,
+    /// Cached `config.toml` stamp, tracked independently of `themes_stamp` so
+    /// in-app Settings saves never swallow external theme file edits.
+    config_stamp: FileStamp,
+    /// Sorted `(filename, stamp)` entries for `themes/`, catching edits,
+    /// additions, and deletions even when the newest mtime does not increase.
+    themes_stamp: ThemesStamp,
+    /// Event-driven OS file watcher task for live config/theme reload (zero idle polling).
+    #[cfg(not(target_arch = "wasm32"))]
+    settings_watcher: Option<gpui_kit::Task<()>>,
+    /// Six-hour CLI release probe task, dropped immediately when the window closes.
+    probe_harnesses_task: Option<gpui_kit::Task<()>>,
 }
 
 /// A Device panel watching a device topic, and the subscription that
@@ -1480,6 +1490,224 @@ struct There {
     paths: Paths,
     user_home: std::path::PathBuf,
     config: loft_config::Config,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type FileStamp = (Option<web_time::SystemTime>, Option<u64>);
+
+#[cfg(target_arch = "wasm32")]
+type FileStamp = Option<u64>;
+
+type ThemesStamp = Vec<(std::ffi::OsString, FileStamp)>;
+
+/// File metadata stamp for change detection without calling `SystemTime::now()`.
+#[cfg(not(target_arch = "wasm32"))]
+fn file_stamp(path: &std::path::Path) -> FileStamp {
+    match std::fs::metadata(path) {
+        Ok(meta) => (meta.modified().ok(), Some(meta.len())),
+        Err(_) => (None, None),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn file_stamp(path: &std::path::Path) -> FileStamp {
+    use std::hash::{Hash as _, Hasher as _};
+    let mtime = crate::host::modified(path)?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    format!("{mtime:?}").hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+/// Snapshot of every file in `themes/` (sorted by name) so edits, additions,
+/// and deletions are all detected even if the maximum mtime stays unchanged.
+fn themes_stamp(paths: &Paths) -> ThemesStamp {
+    let mut entries: ThemesStamp = crate::host::list_files(&paths.themes_dir())
+        .into_iter()
+        .filter_map(|file| {
+            let name = file.file_name()?.to_os_string();
+            Some((name, file_stamp(&file)))
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
+/// Whether a filesystem notification for `event_paths` may affect `config.toml`
+/// or `themes/` (including creating or replacing the `themes/` directory itself),
+/// while ignoring unrelated DB/WAL writes in `private/` and other files in `home/`.
+#[cfg(not(target_arch = "wasm32"))]
+fn should_reload_for_paths(
+    event_paths: &[std::path::PathBuf],
+    home_dir: &std::path::Path,
+    home_dir_canon: &std::path::Path,
+    config_file: &std::path::Path,
+    themes_dir: &std::path::Path,
+    themes_dir_canon: &std::path::Path,
+) -> (bool, bool) {
+    if event_paths.is_empty() {
+        return (true, true);
+    }
+    let config_name = config_file.file_name();
+    let themes_name = themes_dir.file_name();
+    let mut reload = false;
+    let mut rewatch_themes = false;
+    for path in event_paths {
+        let p = path.as_path();
+        let is_themes_dir = p == themes_dir
+            || p == themes_dir_canon
+            || (themes_name.is_some()
+                && p.file_name() == themes_name
+                && p.parent()
+                    .is_some_and(|parent| parent == home_dir || parent == home_dir_canon));
+        if is_themes_dir {
+            reload = true;
+            rewatch_themes = true;
+        } else if p == config_file
+            || (config_name.is_some() && p.file_name() == config_name)
+            || p.starts_with(themes_dir)
+            || p.starts_with(themes_dir_canon)
+        {
+            reload = true;
+        }
+    }
+    (reload, rewatch_themes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct SettingsWatcher {
+    watcher: notify::RecommendedWatcher,
+    themes_dir: std::path::PathBuf,
+    rewatch_themes: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    themes_watched: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SettingsWatcher {
+    fn start(paths: &Paths) -> Option<(Self, tokio::sync::mpsc::Receiver<()>)> {
+        use notify::{
+            Config as NotifyConfig, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let home_dir = paths.home.clone();
+        let home_dir_canon =
+            loft_config::canonicalize(&home_dir).unwrap_or_else(|_| home_dir.clone());
+        let config_file = paths.config_file();
+        let themes_dir = paths.themes_dir();
+        let themes_dir_canon = loft_config::canonicalize(&themes_dir).unwrap_or_else(|_| {
+            themes_dir
+                .file_name()
+                .map(|name| home_dir_canon.join(name))
+                .unwrap_or_else(|| themes_dir.clone())
+        });
+        let (tx, rx) = tokio::sync::mpsc::channel::<()>(1);
+        let rewatch_themes = Arc::new(AtomicBool::new(false));
+        let rewatch_flag = rewatch_themes.clone();
+        let watched_home = home_dir.clone();
+        let watched_config = config_file.clone();
+        let watched_themes = themes_dir.clone();
+        let mut watcher = match RecommendedWatcher::new(
+            move |res: notify::Result<notify::Event>| {
+                let Ok(event) = res else { return };
+                let changed = event.need_rescan()
+                    || matches!(
+                        event.kind,
+                        EventKind::Any
+                            | EventKind::Create(_)
+                            | EventKind::Modify(_)
+                            | EventKind::Remove(_)
+                    );
+                if !changed {
+                    return;
+                }
+                let (reload, rewatch) = if event.need_rescan() {
+                    (true, true)
+                } else {
+                    should_reload_for_paths(
+                        &event.paths,
+                        &watched_home,
+                        &home_dir_canon,
+                        &watched_config,
+                        &watched_themes,
+                        &themes_dir_canon,
+                    )
+                };
+                if rewatch {
+                    rewatch_flag.store(true, Ordering::Release);
+                }
+                if reload {
+                    let _ = tx.try_send(());
+                }
+            },
+            NotifyConfig::default().with_follow_symlinks(false),
+        ) {
+            Ok(w) => w,
+            Err(err) => {
+                tracing::warn!("settings file watcher unavailable: {err:#}");
+                return None;
+            }
+        };
+        let mut watch_dirs = Vec::new();
+        if home_dir.exists() {
+            watch_dirs.push(home_dir);
+        }
+        if let Some(dir) = config_file.parent()
+            && dir.exists()
+            && !watch_dirs.iter().any(|d| d.as_path() == dir)
+        {
+            watch_dirs.push(dir.to_path_buf());
+        }
+        let mut watching_any = false;
+        for dir in watch_dirs {
+            match watcher.watch(&dir, RecursiveMode::NonRecursive) {
+                Ok(()) => watching_any = true,
+                Err(err) => {
+                    tracing::warn!(path = %dir.display(), "couldn't watch settings dir: {err:#}")
+                }
+            }
+        }
+        let mut themes_watched = false;
+        if themes_dir.exists() {
+            match watcher.watch(&themes_dir, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    watching_any = true;
+                    themes_watched = true;
+                }
+                Err(err) => {
+                    tracing::warn!(path = %themes_dir.display(), "couldn't watch themes dir: {err:#}")
+                }
+            }
+        }
+        watching_any.then_some((
+            Self {
+                watcher,
+                themes_dir,
+                rewatch_themes,
+                themes_watched,
+            },
+            rx,
+        ))
+    }
+
+    fn sync_themes_watch(&mut self) {
+        use notify::{RecursiveMode, Watcher};
+        use std::sync::atomic::Ordering;
+
+        if self.rewatch_themes.swap(false, Ordering::AcqRel)
+            || (!self.themes_watched && self.themes_dir.exists())
+        {
+            let _ = self.watcher.unwatch(&self.themes_dir);
+            self.themes_watched = self.themes_dir.exists()
+                && self
+                    .watcher
+                    .watch(&self.themes_dir, RecursiveMode::NonRecursive)
+                    .is_ok();
+        } else if self.themes_watched && !self.themes_dir.exists() {
+            let _ = self.watcher.unwatch(&self.themes_dir);
+            self.themes_watched = false;
+        }
+    }
 }
 
 /// Whether a thread that changed from one status to another has come to an
@@ -1522,12 +1750,14 @@ impl AppStore {
         })
         .detach();
         // Agents' new releases: the daemon asks npm or Homebrew at most
-        // every six hours, so a long-open window asks it that often too.
-        cx.spawn(async move |this, cx| {
+        // every six hours, so a long-open window asks it that often too,
+        // resting while no window is open.
+        this.probe_harnesses_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_secs(6 * 60 * 60))
                     .await;
+                crate::windows::until_open(cx).await;
                 if this
                     .update(cx, |store, cx| store.probe_harnesses(cx))
                     .is_err()
@@ -1535,8 +1765,7 @@ impl AppStore {
                     break;
                 }
             }
-        })
-        .detach();
+        }));
         this
     }
 
@@ -1673,57 +1902,90 @@ impl AppStore {
             device_tabs: HashMap::new(),
             device_names: HashMap::new(),
             daemon_pid: None,
+            config_stamp: Default::default(),
+            themes_stamp: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            settings_watcher: None,
+            probe_harnesses_task: None,
         };
+        this.config_stamp = file_stamp(&this.paths.config_file());
+        this.themes_stamp = themes_stamp(&this.paths);
         this.reload_agent_prefs(cx);
         this
     }
 
-    /// Settings can change outside the app (an agent, an editor): watch
-    /// `config.toml` and the themes folder and apply changes as they come.
+    /// Watch `config.toml` and `themes/` (plus `home/` so creating or replacing
+    /// `themes/` registers cleanly) using the OS event-driven filesystem watcher
+    /// (FSEvents / inotify / ReadDirectoryChangesW) with zero idle polling.
+    #[cfg(not(target_arch = "wasm32"))]
     fn watch_settings(&mut self, cx: &mut Context<Self>) {
-        fn stamp(paths: &Paths) -> (Option<std::time::SystemTime>, Option<std::time::SystemTime>) {
-            let modified = crate::host::modified;
-            let themes = crate::host::list_files(&paths.themes_dir())
-                .iter()
-                .filter_map(|file| modified(file))
-                .max();
-            (modified(&paths.config_file()), themes)
+        // GPUI's deterministic `TestScheduler` rejects wakeups from external OS
+        // threads (like notify's FSEvents loop), so tests attach a channel or
+        // exercise `SettingsWatcher::start` directly.
+        if self.is_behind || self.remote.is_some() || cfg!(all(test, feature = "test-support")) {
+            return;
         }
-        let paths = self.paths.clone();
-        let mut last = stamp(&paths);
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(1500))
-                    .await;
+        let Some((watcher, rx)) = SettingsWatcher::start(&self.paths) else {
+            return;
+        };
+        self.attach_settings_watcher(Some(watcher), rx, cx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn attach_settings_watcher(
+        &mut self,
+        mut watcher: Option<SettingsWatcher>,
+        mut rx: tokio::sync::mpsc::Receiver<()>,
+        cx: &mut Context<Self>,
+    ) {
+        // Keep `watcher` alive inside the task; dropping `AppStore` drops the
+        // task and immediately releases the OS watcher handle.
+        self.settings_watcher = Some(cx.spawn(async move |this, cx| {
+            while rx.recv().await.is_some() {
+                if let Some(watcher) = watcher.as_mut() {
+                    watcher.sync_themes_watch();
+                }
                 crate::windows::until_open(cx).await;
-                // Its window is gone.
-                if this.upgrade().is_none() {
-                    break;
-                }
-                let now = stamp(&paths);
-                if now == last {
-                    continue;
-                }
-                let themes_changed = now.1 != last.1;
-                last = now;
                 let alive = this.update(cx, |store, cx| {
-                    crate::theme::reload_if_changed(cx);
-                    if themes_changed {
-                        crate::theme::apply(cx);
-                    }
-                    store.reload_agent_prefs(cx);
-                    cx.notify();
+                    store.reload_settings_if_changed(cx);
                 });
                 if alive.is_err() {
                     break;
                 }
-                // After the store's update: an open settings view reads the
-                // store, which it can't while the store is being updated.
-                cx.update(crate::settings::refresh);
             }
-        })
-        .detach();
+        }));
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn watch_settings(&mut self, _cx: &mut Context<Self>) {}
+
+    /// Settings can change outside the app (an agent, an editor): check
+    /// `config.toml` and `themes/` separately so saving a setting never
+    /// swallows a pending external theme edit or deletion.
+    pub(crate) fn reload_settings_if_changed(&mut self, cx: &mut Context<Self>) {
+        if self.is_behind || self.remote.is_some() {
+            return;
+        }
+        let config_now = file_stamp(&self.paths.config_file());
+        let themes_now = themes_stamp(&self.paths);
+        let config_changed = config_now != self.config_stamp;
+        let themes_changed = themes_now != self.themes_stamp;
+        if !config_changed && !themes_changed {
+            return;
+        }
+        self.config_stamp = config_now;
+        self.themes_stamp = themes_now;
+        if config_changed {
+            crate::theme::reload_if_changed(cx);
+            self.reload_agent_prefs(cx);
+        }
+        if themes_changed {
+            crate::theme::apply(cx);
+        }
+        cx.notify();
+        // After the store's update: an open settings view reads the store,
+        // which it can't while the store is being updated.
+        cx.defer(crate::settings::refresh);
     }
 
     fn connect(&mut self, cx: &mut Context<Self>) {
@@ -2429,6 +2691,9 @@ impl AppStore {
         let Ok(config) = crate::host::load_config(&self.paths) else {
             return;
         };
+        // Only acknowledge `config.toml`; leave `themes_stamp` untouched so
+        // an in-app Settings save never swallows an external theme edit.
+        self.config_stamp = file_stamp(&self.paths.config_file());
         self.browser = config.browser.clone();
         self.threads_config = config.threads.clone();
         self.names_come_from = (config.titles.generate).then(|| config.titles.agent.clone());
@@ -2626,6 +2891,7 @@ impl AppStore {
                 let account_changed =
                     prev_account.is_some() && prev_account.as_ref() != Some(&next_account);
                 if sign_state_changed || account_changed {
+                    let had_models = store.models.contains_key(&harness);
                     store.bump_auth_gen(&harness);
                     store.clear_plan_limits(&harness, cx);
                     if next_signed_in == Some(true) {
@@ -2633,7 +2899,8 @@ impl AppStore {
                     }
                     let should_refetch = installed
                         && next_signed_in == Some(true)
-                        && !store.disabled_agents.contains(harness.as_str());
+                        && !store.disabled_agents.contains(harness.as_str())
+                        && (had_models || store.is_harness_in_use(&harness));
                     store.invalidate_models(&harness, should_refetch, cx);
                     if should_refetch {
                         store.maybe_fetch_plan_limits(&harness, cx);
@@ -2641,8 +2908,10 @@ impl AppStore {
                 } else if installed
                     && !store.disabled_agents.contains(harness.as_str())
                     && !store.signed_out_explicitly.contains(&harness)
+                    && store.is_harness_in_use(&harness)
                 {
-                    // Only query models/limits for installed, enabled, non-signed-out agents.
+                    // Only query models/limits eagerly for harnesses actively shown
+                    // in this window; other harnesses load on demand when opened.
                     store.ensure_models(harness.clone(), cx);
                     if next_signed_in == Some(true) {
                         store.maybe_fetch_plan_limits(&harness, cx);
@@ -3473,9 +3742,99 @@ impl AppStore {
         let harness = self.workspace.thread(&id).map(|t| t.harness.clone());
         self.selected = Some(id);
         if let Some(harness) = harness {
+            if self
+                .harness_status
+                .get(&harness)
+                .is_some_and(|s| s.installed)
+                && !self.disabled_agents.contains(harness.as_str())
+                && !self.signed_out_explicitly.contains(&harness)
+            {
+                self.ensure_models(harness.clone(), cx);
+            }
             self.maybe_fetch_plan_limits(&harness, cx);
         }
+        self.evict_inactive_threads(cx);
         cx.notify();
+    }
+
+    /// Whether `harness` is displayed in any open pane or beside a project page,
+    /// or is the default harness when no thread is open yet.
+    pub(crate) fn is_harness_in_use(&self, harness: &HarnessId) -> bool {
+        let mut any_known = false;
+        for id in self
+            .layout
+            .iter()
+            .flatten()
+            .chain(self.selected.iter())
+            .chain(self.thread_beside())
+        {
+            if let Some(thread) = self.workspace.thread(id) {
+                any_known = true;
+                if thread.harness == *harness {
+                    return true;
+                }
+            }
+        }
+        !any_known && self.default_harness == *harness
+    }
+
+    /// Bound cached background [`ThreadState`] entities (each holds parsed
+    /// markdown views, scroller state, and a live `Topic::Thread` subscription).
+    /// Active panes, beside threads, running/waiting threads, and threads with
+    /// open report cards or pending notices are never evicted.
+    fn evict_inactive_threads(&mut self, cx: &App) {
+        const MAX_CACHED_THREADS: usize = 8;
+        if self.threads.len() <= MAX_CACHED_THREADS {
+            return;
+        }
+        let excess = self.threads.len() - MAX_CACHED_THREADS;
+        let active: HashSet<&ThreadId> = self
+            .layout
+            .iter()
+            .flatten()
+            .chain(self.selected.iter())
+            .chain(self.thread_beside())
+            .chain(self.unheard.keys())
+            .collect();
+        let mut candidates: Vec<(i64, ThreadId)> = self
+            .threads
+            .iter()
+            .filter(|(id, state)| {
+                if active.contains(id) {
+                    return false;
+                }
+                if self.workspace.thread(id).is_some_and(|t| {
+                    matches!(
+                        t.status,
+                        ThreadStatus::Running | ThreadStatus::WaitingApproval
+                    ) || t.is_waiting()
+                }) {
+                    return false;
+                }
+                let s = state.read(cx);
+                s.cards.is_empty() && s.card_forms.is_empty() && s.ticker.is_none()
+            })
+            .map(|(id, _)| {
+                let updated = self.workspace.thread(id).map_or(0, |t| t.updated_at_ms);
+                (updated, id.clone())
+            })
+            .collect();
+        candidates.sort_by_key(|(updated, _)| *updated);
+        for (_, id) in candidates.into_iter().take(excess) {
+            self.threads.remove(&id);
+            let subs: Vec<u64> = self
+                .subs
+                .iter()
+                .filter(|(_, watched)| **watched == id)
+                .map(|(sub, _)| *sub)
+                .collect();
+            for sub in subs {
+                self.subs.remove(&sub);
+                if let Some(client) = &self.client {
+                    client.unsubscribe(sub);
+                }
+            }
+        }
     }
 
     /// By what [`Self::commands`] has those for `thread`.
@@ -7900,5 +8259,285 @@ mod usual_mode_tests {
             };
             assert_eq!(usual_mode(&setting), mode, "{setting}");
         }
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod idle_tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    fn fake_thread(id: &str, harness: &str, status: ThreadStatus, updated_at_ms: i64) -> Thread {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "project_id": "p",
+            "title": id,
+            "cwd": "/tmp",
+            "harness": harness,
+            "status": status,
+            "created_at_ms": 0,
+            "updated_at_ms": updated_at_ms,
+        }))
+        .unwrap()
+    }
+
+    #[gpui::test]
+    fn settings_do_not_poll_while_idle_and_keep_theme_stamp_separate(cx: &mut TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::new(home.path());
+        paths.ensure_dirs().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let handle = runtime.handle().clone();
+        let store = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(paths.clone(), cx);
+            crate::windows::init(handle.clone(), paths.clone(), cx);
+            cx.new(|cx| AppStore::new(handle, paths.clone(), None, cx))
+        });
+        cx.run_until_parked();
+        assert!(!store.read_with(cx, |s, _| s.disabled_agents.contains(HarnessId::CODEX)));
+
+        // Advancing 60 seconds with no filesystem changes must wake no settings timer.
+        let initial_themes = store.read_with(cx, |s, _| s.themes_stamp.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        let (_tx, rx) = tokio::sync::mpsc::channel::<()>(1);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            store.update(cx, |s, cx| s.attach_settings_watcher(None, rx, cx));
+            assert!(store.read_with(cx, |s, _| s.settings_watcher.is_some()));
+        }
+        for _ in 0..60 {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+        assert!(!store.read_with(cx, |s, _| s.disabled_agents.contains(HarnessId::CODEX)));
+        assert_eq!(
+            store.read_with(cx, |s, _| s.themes_stamp.clone()),
+            initial_themes
+        );
+
+        // External theme addition followed by an unrelated in-app `reload_agent_prefs`
+        // must NOT swallow the pending `themes_stamp` change.
+        std::fs::create_dir_all(paths.themes_dir()).unwrap();
+        let theme_file = paths.themes_dir().join("custom.toml");
+        std::fs::write(&theme_file, "name = \"Custom\"\n").unwrap();
+        std::fs::write(paths.config_file(), "[harness.codex]\nenabled = false\n").unwrap();
+        store.update(cx, |s, cx| s.reload_agent_prefs(cx));
+        assert!(store.read_with(cx, |s, _| s.disabled_agents.contains(HarnessId::CODEX)));
+        assert_ne!(
+            store.read_with(cx, |s, _| s.themes_stamp.clone()),
+            themes_stamp(&paths),
+            "reload_agent_prefs must not acknowledge pending theme changes"
+        );
+
+        // Calling `reload_settings_if_changed` acknowledges the theme addition,
+        // and deleting the theme file changes `themes_stamp` again.
+        store.update(cx, |s, cx| s.reload_settings_if_changed(cx));
+        cx.run_until_parked();
+        let after_add = store.read_with(cx, |s, _| s.themes_stamp.clone());
+        assert_eq!(after_add.len(), 1);
+        std::fs::remove_file(&theme_file).unwrap();
+        assert_ne!(themes_stamp(&paths), after_add);
+        store.update(cx, |s, cx| s.reload_settings_if_changed(cx));
+        cx.run_until_parked();
+        assert!(store.read_with(cx, |s, _| s.themes_stamp.is_empty()));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn settings_watcher_task_reloads_live_while_focused(cx: &mut TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::new(home.path());
+        paths.ensure_dirs().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let handle = runtime.handle().clone();
+        let store = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(paths.clone(), cx);
+            crate::windows::init(handle.clone(), paths.clone(), cx);
+            cx.new(|cx| AppStore::new(handle, paths.clone(), None, cx))
+        });
+        let _window = cx.add_window(|_, _| gpui_kit::EmptyView);
+        let (tx, rx) = tokio::sync::mpsc::channel::<()>(1);
+        store.update(cx, |s, cx| s.attach_settings_watcher(None, rx, cx));
+        cx.run_until_parked();
+
+        // Externally edit config.toml and create themes/ + a theme file while
+        // the window stays open (without calling note_front or reload manually).
+        std::fs::write(paths.config_file(), "[harness.codex]\nenabled = false\n").unwrap();
+        std::fs::create_dir_all(paths.themes_dir()).unwrap();
+        std::fs::write(paths.themes_dir().join("live.toml"), "name = \"Live\"\n").unwrap();
+        tx.try_send(()).unwrap();
+        cx.run_until_parked();
+
+        assert!(
+            store.read_with(cx, |s, _| s.disabled_agents.contains(HarnessId::CODEX)),
+            "live watcher task should reload external config.toml while focused"
+        );
+        assert_eq!(
+            store.read_with(cx, |s, _| s.themes_stamp.len()),
+            1,
+            "live watcher task should reload newly created themes/ while focused"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn live_os_watcher_detects_config_and_newly_created_themes_dir() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::new(home.path());
+        paths.ensure_dirs().unwrap();
+        assert!(
+            !paths.themes_dir().exists(),
+            "fresh home starts without themes/"
+        );
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut watcher, mut rx) = SettingsWatcher::start(&paths).expect("OS watcher available");
+        assert!(!watcher.themes_watched);
+
+        std::fs::write(paths.config_file(), "[harness.codex]\nenabled = false\n").unwrap();
+        runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), rx.recv()).await })
+            .expect("timed out waiting for config.toml event")
+            .expect("watcher channel closed");
+
+        std::fs::create_dir_all(paths.themes_dir()).unwrap();
+        std::fs::write(paths.themes_dir().join("live.toml"), "name = \"Live\"\n").unwrap();
+        runtime.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !watcher.themes_watched {
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !left.is_zero(),
+                    "timed out waiting for newly created themes/ event"
+                );
+                let _ = tokio::time::timeout(left, rx.recv()).await;
+                watcher.sync_themes_watch();
+            }
+        });
+        assert!(watcher.themes_watched);
+        assert_eq!(themes_stamp(&paths).len(), 1);
+
+        // Drain any coalesced creation events, then write a second file inside
+        // the newly registered themes/ dir to prove it is actively watched.
+        while rx.try_recv().is_ok() {}
+        std::fs::write(paths.themes_dir().join("second.toml"), "name = \"Two\"\n").unwrap();
+        runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), rx.recv()).await })
+            .expect("timed out waiting for event inside newly registered themes/")
+            .expect("watcher channel closed");
+        assert_eq!(themes_stamp(&paths).len(), 2);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn settings_watcher_filters_db_noise_and_matches_config_and_themes() {
+        let home = std::path::Path::new("/var/tmp/aere-home");
+        let home_canon = std::path::Path::new("/private/var/tmp/aere-home");
+        let config = home.join("private/config.toml");
+        let themes = home.join("themes");
+        let themes_canon = home_canon.join("themes");
+
+        assert_eq!(
+            should_reload_for_paths(
+                &[home.join("private/config.toml")],
+                home,
+                home_canon,
+                &config,
+                &themes,
+                &themes_canon,
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            should_reload_for_paths(
+                &[home_canon.join("private/config.toml")],
+                home,
+                home_canon,
+                &config,
+                &themes,
+                &themes_canon,
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            should_reload_for_paths(
+                std::slice::from_ref(&themes_canon),
+                home,
+                home_canon,
+                &config,
+                &themes,
+                &themes_canon,
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            should_reload_for_paths(
+                &[themes_canon.join("ink.toml")],
+                home,
+                home_canon,
+                &config,
+                &themes,
+                &themes_canon,
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            should_reload_for_paths(
+                &[
+                    home.join("private/aere-agents.db-wal"),
+                    home.join("private/aere-agents.db-shm"),
+                    home.join("ui-session.json"),
+                ],
+                home,
+                home_canon,
+                &config,
+                &themes,
+                &themes_canon,
+            ),
+            (false, false)
+        );
+    }
+
+    #[gpui::test]
+    fn inactive_threads_are_evicted_while_active_and_running_stay(cx: &mut TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::new(home.path());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let handle = runtime.handle().clone();
+        let store = cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.new(|cx| AppStore::unconnected(handle, paths, None, cx))
+        });
+        store.update(cx, |store, cx| {
+            for i in 0..12 {
+                let status = if i == 0 {
+                    ThreadStatus::Running
+                } else {
+                    ThreadStatus::Idle
+                };
+                store.workspace.threads.push(fake_thread(
+                    &format!("t{i}"),
+                    HarnessId::CLAUDE,
+                    status,
+                    i as i64 * 1000,
+                ));
+            }
+            for i in 0..12 {
+                store.select_thread(ThreadId(format!("t{i}")), cx);
+            }
+        });
+        store.read_with(cx, |store, _| {
+            assert!(
+                store.threads.len() <= 8,
+                "expected bounded thread cache, got {}",
+                store.threads.len()
+            );
+            assert!(store.threads.contains_key(&ThreadId("t0".into())));
+            assert!(store.threads.contains_key(&ThreadId("t11".into())));
+            assert!(!store.threads.contains_key(&ThreadId("t1".into())));
+            assert!(store.is_harness_in_use(&HarnessId::claude()));
+            assert!(!store.is_harness_in_use(&HarnessId(HarnessId::CODEX.into())));
+        });
     }
 }

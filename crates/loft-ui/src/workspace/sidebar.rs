@@ -35,18 +35,36 @@ struct With<'a> {
 }
 
 impl WorkspaceView {
+    /// Lazily allocate the sidebar search input only when the user opens search.
+    fn ensure_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some((search, _)) = &self.search {
+            return search.clone();
+        }
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads"));
+        let sub = cx.subscribe_in(&search, window, |this, state, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.query = state.read(cx).value().trim().to_lowercase();
+                this.search_messages(cx);
+                cx.notify();
+            }
+        });
+        self.search = Some((search.clone(), sub));
+        search
+    }
+
     /// Open the search field and type in it.
     pub(super) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar_open = true;
         self.search_open = true;
         self.side_keys.keep_it_open();
-        self.search.update(cx, |s, cx| s.focus(window, cx));
+        let search = self.ensure_search(window, cx);
+        search.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
 
-    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_search(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.search_open = false;
-        self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        self.search = None;
         self.query.clear();
         self.search_messages(cx);
         cx.notify();
@@ -287,7 +305,11 @@ impl WorkspaceView {
                 }),
             )
             .child(self.sidebar_top(phone, p, window, cx))
-            .children((self.search_open || searching).then(|| self.search_field(p, cx)))
+            .children(
+                (self.search_open || searching)
+                    .then(|| self.search_field(p, cx))
+                    .flatten(),
+            )
             .child(
                 v_flex()
                     .id("sidebar-scroll")
@@ -767,28 +789,31 @@ impl WorkspaceView {
         )
     }
 
-    fn search_field(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
-        div()
-            .id("sidebar-search-field")
-            .flex_none()
-            .px(px(11.))
-            .pb_2()
-            .capture_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
-                if e.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    this.close_search(window, cx);
-                }
-            }))
-            .child(
-                Input::new(&self.search)
-                    .prefix(
-                        Icon::new(IconName::Search)
-                            .small()
-                            .text_color(p.muted_foreground),
-                    )
-                    .cleanable(true),
-            )
-            .into_any_element()
+    fn search_field(&self, p: &Palette, cx: &Context<Self>) -> Option<AnyElement> {
+        let (search, _) = self.search.as_ref()?;
+        Some(
+            div()
+                .id("sidebar-search-field")
+                .flex_none()
+                .px(px(11.))
+                .pb_2()
+                .capture_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
+                    if e.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.close_search(window, cx);
+                    }
+                }))
+                .child(
+                    Input::new(search)
+                        .prefix(
+                            Icon::new(IconName::Search)
+                                .small()
+                                .text_color(p.muted_foreground),
+                        )
+                        .cleanable(true),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Settings and scheduled work, and where this window is connected to

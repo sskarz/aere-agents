@@ -65,6 +65,8 @@ toml.workspace = true
 web-time = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Event-driven config/theme file watcher (already in Cargo.lock via gpui-component).
+notify = "8.2.0"
 tokio.workspace = true
 # The microphone, for dictation (voice/capture.rs).
 cpal = "0.18"

@@ -12,8 +12,7 @@ use gpui_kit::{Bounds, MouseButton, Pixels, RenderImage, Task, WeakEntity, canva
 use loft_protocol::TurnStatus;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
-use web_time::Instant;
+use web_time::{Duration, Instant};
 
 pub(crate) struct CueButton {
     store: Entity<AppStore>,
@@ -33,6 +32,8 @@ pub(crate) struct CueButton {
     old: Option<(Picture, f64)>,
     /// The next time he is to be drawn, if nothing else draws him.
     wake: Option<(f64, Task<()>)>,
+    /// State changed since the last rasterization (e.g. snapped pose under Reduce Motion).
+    dirty: bool,
     _told: Subscription,
 }
 
@@ -67,6 +68,7 @@ impl CueButton {
             drawn: None,
             old: None,
             wake: None,
+            dirty: true,
             _told: told,
         };
         this.look(cx);
@@ -118,6 +120,7 @@ impl CueButton {
             self.finished = Some(self.now(cx));
         }
         if self.peek.tell(agents) || finished || was != waiting {
+            self.dirty = true;
             cx.notify();
         }
     }
@@ -145,13 +148,14 @@ impl CueButton {
         }
         let p = Palette::of(cx);
         let inks = inks(&p, p.background, window);
-        let stale = less
+        let dirty = std::mem::take(&mut self.dirty);
+        let stale = dirty
             || self.drawn.as_ref().is_none_or(|drawn| {
                 drawn.inks != inks
                     || moves
                     || due
                     || self.peek.moves()
-                    || (loops && now - drawn.at >= LOOP)
+                    || (!less && loops && now - drawn.at >= LOOP)
             });
         if stale || self.old.is_some() {
             self.draw(inks, now, window, cx);
@@ -248,12 +252,14 @@ impl CueButton {
     fn pointer(&mut self, to: Option<aere_cue::Point>, cx: &mut Context<Self>) {
         self.peek.pointer(to);
         if self.peek.moves() {
+            self.dirty = true;
             cx.notify();
         }
     }
 
     fn press(&mut self, on: bool, cx: &mut Context<Self>) {
         self.peek.press(on);
+        self.dirty = true;
         cx.notify();
     }
 
@@ -277,7 +283,8 @@ impl CueButton {
 
 impl Render for CueButton {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.peek.loops() {
+        // (Under Reduce Motion, changes still happen immediately when `look` notifies.)
+        if self.peek.loops() && window.is_window_active() {
             crate::spinner::keep_drawing(false, window, cx);
         }
         let (before, after) = (cx.entity(), cx.entity());
