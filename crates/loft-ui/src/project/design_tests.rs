@@ -795,6 +795,53 @@ fn floating_design_dock_keeps_the_same_bottom_in_every_mode(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn design_dock_undo_redo_dispatch_and_enabled_state(cx: &mut TestAppContext) {
+    let (mut app, engine) = designs(cx);
+    let asks = |engine: &Engine| -> Vec<CanvasAsk> {
+        asked(engine)
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::ArtifactCanvas { ask, .. } => Some(ask),
+                _ => None,
+            })
+            .collect()
+    };
+    // Undo/redo stay out of the dock outside Edit mode.
+    assert!(!app.sees("canvas-undo off") && !app.sees("canvas-redo off"));
+    app.clicks("canvas mode edit");
+    assert!(asks(&engine).contains(&CanvasAsk::Mode {
+        mode: CanvasMode::Edit
+    }));
+    // With no history both are dimmed and inert.
+    assert!(app.sees("canvas-undo off") && app.sees("canvas-redo off"));
+    app.clicks("canvas-undo off");
+    app.clicks("canvas-redo off");
+    assert!(
+        !asks(&engine)
+            .iter()
+            .any(|ask| matches!(ask, CanvasAsk::Undo | CanvasAsk::Redo))
+    );
+    // History from the canvas enables them and dispatches the right ask.
+    app.canvas_says(CanvasSaid::History {
+        can_undo: true,
+        can_redo: false,
+    });
+    assert!(app.sees("canvas-undo on") && app.sees("canvas-redo off"));
+    app.clicks("canvas-undo on");
+    assert!(asks(&engine).contains(&CanvasAsk::Undo));
+    app.canvas_says(CanvasSaid::History {
+        can_undo: false,
+        can_redo: true,
+    });
+    assert!(app.sees("canvas-undo off") && app.sees("canvas-redo on"));
+    app.clicks("canvas-redo on");
+    assert!(asks(&engine).contains(&CanvasAsk::Redo));
+    // Comment mode hides them again.
+    app.clicks("canvas mode comment");
+    assert!(!app.sees("canvas-undo off") && !app.sees("canvas-redo on"));
+}
+
+#[gpui::test]
 fn design_top_bar_dials_button_follows_the_canvas(cx: &mut TestAppContext) {
     let (mut app, engine) = designs(cx);
     assert!(!app.sees("dials"));

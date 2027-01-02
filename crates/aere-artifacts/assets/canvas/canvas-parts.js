@@ -615,6 +615,8 @@
     comments: (list) => { it.comments = list; it.draw(); }, openComment: (id) => { const frame = it.comments.find((comment) => comment.id === id)?.frame; if (frame) it.goTo(frame); it.openComment = id; it.draw(); },
     zoom: (by) => it.zoomAt(by),
     zoomTo: (percent) => it.zoomAt((Number(percent) / 100) / it.zoom),
+    undo: () => { it.finish(); it.undo(); },
+    redo: () => { it.finish(); it.redo(); },
     dials: () => it.design.dials.length,
     setMode: it.setMode, setPage: it.setPage,
   };
