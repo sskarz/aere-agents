@@ -506,10 +506,19 @@ pub struct Core {
     /// Live login environment (starts as `opts.env`; refreshed asynchronously
     /// after cold daemon boot).
     env: std::sync::RwLock<Arc<HashMap<String, String>>>,
-    /// `ProbeHarness` cache (short TTL, cleared on config reload/update/env refresh)
-    /// so multiple windows connecting at launch share one CLI probe.
-    harness_status_cache:
-        Mutex<HashMap<String, (std::time::Instant, loft_protocol::HarnessStatus)>>,
+    /// `ProbeHarness` cache (short TTL validated against `ProbeKey`, cleared on
+    /// config reload/update/env refresh) so multiple windows connecting at
+    /// launch share one CLI probe.
+    harness_status_cache: Mutex<
+        HashMap<
+            String,
+            (
+                std::time::Instant,
+                Option<cli_probe::ProbeKey>,
+                loft_protocol::HarnessStatus,
+            ),
+        >,
+    >,
     /// Disk-cached CLI probe/model metadata and concurrency=1 probe gate.
     cli_probes: Arc<cli_probe::CliProbeCache>,
     /// `ListModels` answers per harness (probing Codex starts its CLI).
@@ -778,9 +787,9 @@ impl Core {
         let file = opts.paths.as_ref();
         let file = file.map(|p| p.private_dir().join("sign-ins.json"));
         let sign_ins_afar = sign_ins_afar::SignInsAfar::new(file);
-        let cli_probes_file = opts
-            .paths
-            .as_ref()
+        let cli_probes_file = (!cli_probe::has_custom_test_shell())
+            .then(|| opts.paths.as_ref())
+            .flatten()
             .map(|p| p.private_dir().join("cli-probes.json"));
         let cli_probes = Arc::new(cli_probe::CliProbeCache::new(cli_probes_file));
         let programs =
@@ -1389,35 +1398,83 @@ impl Core {
         path.ok_or_else(|| bin.to_owned())
     }
 
+    /// Compute the current [`cli_probe::ProbeKey`] for `harness` in `env`.
+    pub(crate) fn probe_key_for(
+        &self,
+        harness: &HarnessId,
+        env: &HashMap<String, String>,
+    ) -> Option<cli_probe::ProbeKey> {
+        let cfg = self.config();
+        let hcfg = harness_config(&cfg, harness);
+        let path = self.harness_bin_in(&cfg, env, harness).ok()?;
+        let is_ours = self.setups.holds(&path);
+        let has_key = self.keys.signs_in(harness, env);
+        cli_probe::ProbeKey::compute(harness, &path, &hcfg, env, is_ours, has_key)
+    }
+
     /// Resolve the harness's CLI (config path or login PATH), ask its
     /// version, and whether a newer release is out on the channel it was
     /// installed from.
     async fn probe_harness(&self, harness: &HarnessId) -> CoreResult<Response> {
         let base_env = self.env_async().await;
         const PROBE_TTL: Duration = Duration::from_secs(60);
-        if let Some((at, status)) = lock(&self.harness_status_cache).get(harness.as_str())
-            && at.elapsed() < PROBE_TTL
-        {
-            return Ok(Response::HarnessStatus {
-                status: status.clone(),
-            });
+        // Short TTL for signed-out or keychain-backed auth so external terminal
+        // logins are observed quickly while concurrent launch windows share one probe.
+        const SHORT_AUTH_TTL: Duration = Duration::from_secs(5);
+        const VERSION_PROBE_TIMEOUT: Duration =
+            Duration::from_secs(if cfg!(test) { 60 } else { 10 });
+
+        let cached_fresh = |key: &Option<cli_probe::ProbeKey>| {
+            let known = lock(&self.harness_status_cache);
+            let (at, cached_key, status) = known.get(harness.as_str())?;
+            if cached_key != key {
+                return None;
+            }
+            let signed_out = status.auth.as_ref().is_some_and(|a| !a.signed_in);
+            let ttl = if signed_out || cli_probe::uses_keychain_auth(harness.as_str()) {
+                SHORT_AUTH_TTL
+            } else {
+                PROBE_TTL
+            };
+            (at.elapsed() < ttl).then(|| status.clone())
+        };
+
+        let initial_key = {
+            let cfg = self.config();
+            let hcfg = harness_config(&cfg, harness);
+            let env = agent_env(&base_env, &hcfg);
+            let has_key = self.keys.signs_in(harness, &env);
+            self.harness_bin_in(&cfg, &base_env, harness)
+                .ok()
+                .and_then(|p| {
+                    let is_ours = self.setups.holds(&p);
+                    cli_probe::ProbeKey::compute(harness, &p, &hcfg, &env, is_ours, has_key)
+                })
+        };
+        if let Some(status) = cached_fresh(&initial_key) {
+            return Ok(Response::HarnessStatus { status });
         }
         // Coalesce duplicate in-flight ProbeHarness calls for the same harness.
         let _probe_guard = self.cli_probes.probe_lock(harness).await;
-        if let Some((at, status)) = lock(&self.harness_status_cache).get(harness.as_str())
-            && at.elapsed() < PROBE_TTL
-        {
-            return Ok(Response::HarnessStatus {
-                status: status.clone(),
-            });
-        }
-        let forgotten = self.forgotten.load(Ordering::Relaxed);
         let cfg = self.config();
         let path = self.harness_bin_in(&cfg, &base_env, harness);
         let hcfg = harness_config(&cfg, harness);
         let env = agent_env(&base_env, &hcfg);
         let can_be_set_up = hcfg.path == "auto" && self.setups.can_set_up(harness);
         let has_key = self.keys.signs_in(harness, &env);
+        let is_ours = path.as_ref().is_ok_and(|p| self.setups.holds(p));
+        let probe_key = path
+            .as_ref()
+            .ok()
+            .and_then(|p| cli_probe::ProbeKey::compute(harness, p, &hcfg, &env, is_ours, has_key));
+        let version_key = path
+            .as_ref()
+            .ok()
+            .and_then(|p| cli_probe::VersionKey::compute(harness, p, &hcfg, &env));
+        if let Some(status) = cached_fresh(&probe_key) {
+            return Ok(Response::HarnessStatus { status });
+        }
+        let forgotten = self.forgotten.load(Ordering::Relaxed);
         let mut status = match path {
             Err(bin) => loft_protocol::HarnessStatus {
                 installed: false,
@@ -1430,62 +1487,69 @@ impl Core {
                 can_be_set_up,
             },
             Ok(path) => {
-                let is_ours = self.setups.holds(&path);
-                let probe_key =
-                    cli_probe::ProbeKey::compute(harness, &path, &hcfg, &env, is_ours, has_key);
-                let (version, error, mut auth) = if let Some(cached) = probe_key
+                // Static `--version` output is cached on disk by (binary stamp, PATH, config).
+                let (version, error) = if let Some(cached_version) = version_key
                     .as_ref()
-                    .and_then(|key| self.cli_probes.get_probe(harness, key))
+                    .and_then(|key| self.cli_probes.get_version(harness, key))
                 {
-                    (cached.version, None, cached.auth)
+                    (cached_version, None)
                 } else {
-                    // Serialize heavy CLI probes across harnesses so startup never
-                    // runs 5+ Node/Bun/Electron runtimes simultaneously.
+                    // Declare `permit` before `output_within`: on cancellation or timeout,
+                    // `output_within`'s process-group guard kills the child before `permit` drops.
                     let permit = self.cli_probes.acquire().await;
-                    let id = harness.as_str().to_owned();
-                    let path_for_cli = path.clone();
-                    let env_for_cli = env.clone();
-                    let (version, error, auth) = tokio::task::spawn_blocking(move || {
-                        let mut asks = std::process::Command::new(&path_for_cli);
-                        asks.arg("--version").env_clear().envs(env_for_cli.iter());
-                        in_no_project(&mut asks, &env_for_cli);
-                        let out = asks.stdin(std::process::Stdio::null()).output();
-                        let (version, error) = match out {
-                            Ok(o) if o.status.success() => (
-                                String::from_utf8_lossy(&o.stdout)
-                                    .lines()
-                                    .next()
-                                    .map(|l| l.trim().to_owned()),
-                                None,
-                            ),
-                            Ok(o) => {
-                                let said = sign_in::last_line(&String::from_utf8_lossy(&o.stderr));
-                                let nothing = || "it ended without a word".to_owned();
-                                (
-                                    None,
-                                    Some(
-                                        Some(said)
-                                            .filter(|s| !s.is_empty())
-                                            .unwrap_or_else(nothing),
-                                    ),
-                                )
-                            }
-                            Err(e) => (None, Some(e.to_string())),
-                        };
-                        let auth = probe_harness_auth(&id, &path_for_cli, &env_for_cli);
-                        (version, error, auth)
-                    })
-                    .await
-                    .map_err(internal)?;
+                    let mut asks = tokio::process::Command::new(&path);
+                    asks.arg("--version").env_clear().envs(env.iter());
+                    in_no_project(asks.as_std_mut(), &env);
+                    asks.stdin(std::process::Stdio::null());
+                    let out =
+                        loft_harness::process::output_within(&mut asks, VERSION_PROBE_TIMEOUT)
+                            .await;
                     drop(permit);
+                    let (version, error) = match out {
+                        Ok(Some(o)) if o.status.success() => (
+                            String::from_utf8_lossy(&o.stdout)
+                                .lines()
+                                .next()
+                                .map(|l| l.trim().to_owned()),
+                            None,
+                        ),
+                        Ok(Some(o)) => {
+                            let said = sign_in::last_line(&String::from_utf8_lossy(&o.stderr));
+                            let nothing = || "it ended without a word".to_owned();
+                            (
+                                None,
+                                Some(Some(said).filter(|s| !s.is_empty()).unwrap_or_else(nothing)),
+                            )
+                        }
+                        Ok(None) => (None, Some("timed out checking agent version".to_owned())),
+                        Err(e) => (None, Some(e.to_string())),
+                    };
                     if error.is_none()
-                        && let Some(key) = probe_key
+                        && let Some(key) = version_key
                     {
-                        self.cli_probes
-                            .put_probe(harness, key, version.clone(), auth.clone());
+                        self.cli_probes.put_version(harness, key, version.clone());
                     }
-                    (version, error, auth)
+                    (version, error)
                 };
+                // Auth is never disk-cached so external sign-in/out is always
+                // revalidated live. Only acquire the CLI semaphore for harnesses
+                // whose auth check may spawn a subprocess (and bind the permit
+                // inside the bounded `spawn_blocking` worker).
+                let id = harness.as_str().to_owned();
+                let auth_permit = if matches!(id.as_str(), HarnessId::OPENCODE | HarnessId::COPILOT)
+                {
+                    None
+                } else {
+                    self.cli_probes.acquire().await
+                };
+                let path_for_auth = path.clone();
+                let env_for_auth = env.clone();
+                let mut auth = tokio::task::spawn_blocking(move || {
+                    let _permit = auth_permit;
+                    probe_harness_auth(&id, &path_for_auth, &env_for_auth)
+                })
+                .await
+                .map_err(internal)?;
                 // Upstream release check runs outside the CLI semaphore and consults
                 // the 6-hour disk cache so warm starts make zero network requests.
                 let update = if let (Some(installed), Some(fetch)) =
@@ -1545,7 +1609,10 @@ impl Core {
         let mut known = lock(&self.harness_status_cache);
         if self.forgotten.load(Ordering::Relaxed) == forgotten {
             let now = std::time::Instant::now();
-            known.insert(harness.as_str().to_owned(), (now, status.clone()));
+            known.insert(
+                harness.as_str().to_owned(),
+                (now, probe_key, status.clone()),
+            );
         }
         let is_true = self.forgotten.load(Ordering::Relaxed) == forgotten;
         drop(known);
@@ -1952,20 +2019,15 @@ impl Core {
         let (asked, before, probe_key) = loop {
             let before = self.who_pays.changed(harness);
             let (env, binary) = self.asked_with(harness).await;
-            let cfg = self.config();
-            let hcfg = harness_config(&cfg, harness);
-            let probe_key = self.harness_bin_in(&cfg, &env, harness).ok().and_then(|p| {
-                let is_ours = self.setups.holds(&p);
-                let has_key = self.keys.signs_in(harness, &env);
-                cli_probe::ProbeKey::compute(harness, &p, &hcfg, &env, is_ours, has_key)
-            });
+            let probe_key = self.probe_key_for(harness, &env);
             if !refresh
                 && let Some(key) = &probe_key
                 && let Some(disk) = self.cli_probes.get_models(harness, key)
             {
                 if pays_by_model && !disk.by_model.is_empty() {
+                    let pays_age = disk.pays_age();
                     self.who_pays
-                        .restore_cached(harness, &disk.models, disk.by_model);
+                        .restore_cached(harness, &disk.models, disk.by_model, pays_age);
                 }
                 break (
                     Ok(loft_harness::Offered {
@@ -1976,11 +2038,15 @@ impl Core {
                     None,
                 );
             }
+            // Move the permit into the blocking worker so cancelling the
+            // waiting future never releases the gate while the CLI still runs.
             let permit = self.cli_probes.acquire().await;
             let h = h.clone();
-            let asked = tokio::task::spawn_blocking(move || h.list_models(&env, binary));
+            let asked = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                h.list_models(&env, binary)
+            });
             let asked = asked.await.map_err(internal)?;
-            drop(permit);
             if self.who_pays.changed(harness) == before || is_again {
                 break (asked, before, probe_key);
             }

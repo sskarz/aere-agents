@@ -132,9 +132,10 @@ impl Daemon {
         let lock = acquire_lock(&paths)?;
 
         let store = loft_store::Store::open(&paths.db_file())?;
-        // Read recorded processes now (single fast SQLite query); only reap in
-        // the background after `accept_loop` is listening if any exist.
-        let orphan_procs = store.processes().unwrap_or_default();
+        // Run before accepting requests so newly spawned processes can never
+        // race with orphan reaping or `forget_process`. Returns immediately
+        // without spawning `ps` when no rows are recorded.
+        reaper::reap_orphans(&store);
 
         let env_cache = paths.login_env_file();
         let mut initial_env = loft_config::process_env();
@@ -245,8 +246,8 @@ impl Daemon {
             apps: Default::default(),
         };
         // Accept local UI clients immediately so the window connects without
-        // waiting on orphan reaping, `scutil` / door setup, web access setup,
-        // or the interactive login shell.
+        // waiting on `scutil` / door setup, web access setup, or the
+        // interactive login shell.
         let task = tokio::spawn(accept_loop(
             listener,
             hub,
@@ -254,10 +255,6 @@ impl Daemon {
             shutdown_rx,
             paths.clone(),
         ));
-        if !orphan_procs.is_empty() {
-            let db_path = paths.db_file();
-            tokio::task::spawn_blocking(move || reaper::reap_list(db_path, orphan_procs));
-        }
         if opts.capture_login_env {
             let core_env = core.clone();
             tokio::spawn(async move {

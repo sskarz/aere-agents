@@ -311,9 +311,13 @@ impl Latest {
             }
         }
         if let Some(disk) = cache
-            && let Some(answer) = disk.get_release(&url, FRESH.as_secs(), FAILED_FRESH.as_secs())
+            && let Some((answer, age_secs)) =
+                disk.get_release(&url, FRESH.as_secs(), FAILED_FRESH.as_secs())
         {
-            crate::lock(&self.answers).insert(url, (Instant::now(), answer.clone()));
+            let recorded = Instant::now()
+                .checked_sub(Duration::from_secs(age_secs))
+                .unwrap_or_else(Instant::now);
+            crate::lock(&self.answers).insert(url, (recorded, answer.clone()));
             return answer;
         }
         let answer = match fetch(&url) {

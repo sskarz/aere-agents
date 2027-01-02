@@ -1,5 +1,5 @@
 // Added for Aere Agents.
-//! Disk-cached CLI probe metadata and global probe concurrency gate.
+//! Disk-cached CLI metadata and global probe concurrency gate.
 //!
 //! At launch the UI probes every installed harness (`ProbeHarness`, then
 //! `ListModels`, `who_pays`, and `PlanLimits`). Running all of those CLIs in
@@ -10,29 +10,31 @@
 //!   subprocesses across harnesses, plus a per-harness lock coalesces
 //!   duplicate in-flight `ProbeHarness` requests.
 //! - A private per-home disk cache (`<home>/private/cli-probes.json`, mode
-//!   `0o600`) stores version, auth, model/mode, pay-tag, and release-check
-//!   metadata keyed by `(canonical_path, len, mtime, ino)` plus a one-way
-//!   SHA-256 hash of auth-relevant config/env and auth-file `stat` metadata.
-//!   No raw secrets or API keys ever touch disk.
+//!   `0o600`) stores static CLI `--version` output, model/mode lists, per-model
+//!   billing tags, and upstream release checks keyed by `(canonical_path, len,
+//!   mtime, ino)` plus a one-way SHA-256 hash of `PATH`, harness config,
+//!   relevant env vars, and local config/auth `stat` metadata. Auth state is
+//!   never disk-cached (external sign-in/out is always revalidated live), and
+//!   no raw secrets or API keys ever touch disk.
 
 use crate::lock;
 use loft_config::HarnessConfig;
-use loft_protocol::{HarnessAuth, HarnessId, ModeInfo, ModelInfo, Pay};
+use loft_protocol::{HarnessId, ModeInfo, ModelInfo, Pay};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 /// Current on-disk schema version. Bumping invalidates older cache files.
-const SCHEMA_VERSION: u32 = 1;
-/// Auth TTL for CLIs whose sign-in lives only in the OS keychain (`agy`, `kiro`).
-const KEYCHAIN_AUTH_TTL_SECS: u64 = 10 * 60;
-/// Cache TTL for file-stamped CLIs and model lists (24 hours).
+const SCHEMA_VERSION: u32 = 2;
+/// Cache TTL for static `--version` output and file-stamped model lists (24 h).
 const METADATA_TTL_SECS: u64 = 24 * 60 * 60;
+/// Shorter model-list TTL for keychain-backed harnesses (`agy`, `kiro`, 15 min).
+const KEYCHAIN_MODELS_TTL_SECS: u64 = 15 * 60;
 
 /// On-disk identity of a resolved CLI executable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,9 +65,30 @@ impl BinaryStamp {
     }
 }
 
-/// Cache key binding probe/model results to the exact binary, config, and
-/// auth-affecting environment/files (hashed with SHA-256 so no secrets are
-/// stored on disk).
+/// Cache key binding static `--version` output to the exact binary, config,
+/// and `PATH` (hashed with SHA-256 so no raw env values touch disk).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VersionKey {
+    pub binary: BinaryStamp,
+    pub env_hash: String,
+}
+
+impl VersionKey {
+    pub(crate) fn compute(
+        harness: &HarnessId,
+        binary_path: &Path,
+        hcfg: &HarnessConfig,
+        env: &HashMap<String, String>,
+    ) -> Option<Self> {
+        let binary = BinaryStamp::of(binary_path)?;
+        let env_hash = version_fingerprint(harness.as_str(), hcfg, env);
+        Some(Self { binary, env_hash })
+    }
+}
+
+/// Cache key binding model/billing discovery and in-memory status to the exact
+/// binary, `PATH`, config, auth/billing env vars, and local config/auth `stat`
+/// metadata (hashed with SHA-256 so no raw secrets ever touch disk).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ProbeKey {
     pub binary: BinaryStamp,
@@ -84,7 +107,7 @@ impl ProbeKey {
         has_key: bool,
     ) -> Option<Self> {
         let binary = BinaryStamp::of(binary_path)?;
-        let env_hash = fingerprint(harness.as_str(), hcfg, env);
+        let env_hash = probe_fingerprint(harness.as_str(), hcfg, env);
         Some(Self {
             binary,
             env_hash,
@@ -94,16 +117,15 @@ impl ProbeKey {
     }
 }
 
-/// Cached CLI `--version` and auth result for one harness.
+/// Cached CLI `--version` result for one harness.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct CachedProbe {
-    pub key: ProbeKey,
+pub(crate) struct CachedVersion {
+    pub key: VersionKey,
     pub version: Option<String>,
-    pub auth: Option<HarnessAuth>,
-    pub probed_at_secs: u64,
+    pub cached_at_secs: u64,
 }
 
-/// Cached `list_models` (+ modes + optional per-model pay tags) for one harness.
+/// Cached `list_models` (+ modes + optional timestamped per-model pay tags).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CachedModels {
     pub key: ProbeKey,
@@ -111,7 +133,21 @@ pub(crate) struct CachedModels {
     pub modes: Vec<ModeInfo>,
     #[serde(default)]
     pub by_model: HashMap<String, Option<Pay>>,
+    #[serde(default)]
+    pub pays_at_secs: Option<u64>,
     pub cached_at_secs: u64,
+}
+
+impl CachedModels {
+    /// Age of `by_model` billing tags, if present and not from the future.
+    pub(crate) fn pays_age(&self) -> Option<Duration> {
+        if self.by_model.is_empty() {
+            return None;
+        }
+        let at = self.pays_at_secs?;
+        let now = unix_now_secs();
+        (now >= at).then(|| Duration::from_secs(now - at))
+    }
 }
 
 /// Cached upstream latest-release check (npm / Homebrew).
@@ -125,7 +161,7 @@ pub(crate) struct CachedRelease {
 struct DiskFile {
     version: u32,
     #[serde(default)]
-    probes: HashMap<String, CachedProbe>,
+    versions: HashMap<String, CachedVersion>,
     #[serde(default)]
     models: HashMap<String, CachedModels>,
     #[serde(default)]
@@ -136,7 +172,7 @@ impl Default for DiskFile {
     fn default() -> Self {
         Self {
             version: SCHEMA_VERSION,
-            probes: HashMap::new(),
+            versions: HashMap::new(),
             models: HashMap::new(),
             releases: HashMap::new(),
         }
@@ -231,40 +267,38 @@ impl CliProbeCache {
         one.lock_owned().await
     }
 
-    /// Look up a fresh disk-cached probe result matching `key`.
-    pub(crate) fn get_probe(&self, harness: &HarnessId, key: &ProbeKey) -> Option<CachedProbe> {
+    /// Look up a fresh disk-cached `--version` result matching `key`.
+    pub(crate) fn get_version(
+        &self,
+        harness: &HarnessId,
+        key: &VersionKey,
+    ) -> Option<Option<String>> {
         let mut disk = lock(&self.disk);
         disk.ensure_loaded();
-        let entry = disk.data.probes.get(harness.as_str())?;
+        let entry = disk.data.versions.get(harness.as_str())?;
         if entry.key != *key {
             return None;
         }
-        let ttl = if uses_keychain_auth(harness.as_str()) {
-            KEYCHAIN_AUTH_TTL_SECS
-        } else {
-            METADATA_TTL_SECS
-        };
         let now = unix_now_secs();
-        (now.saturating_sub(entry.probed_at_secs) < ttl).then(|| entry.clone())
+        (now >= entry.cached_at_secs && now - entry.cached_at_secs < METADATA_TTL_SECS)
+            .then(|| entry.version.clone())
     }
 
-    /// Store a successful probe result on disk.
-    pub(crate) fn put_probe(
+    /// Store a successful `--version` result on disk.
+    pub(crate) fn put_version(
         &self,
         harness: &HarnessId,
-        key: ProbeKey,
+        key: VersionKey,
         version: Option<String>,
-        auth: Option<HarnessAuth>,
     ) {
         let mut disk = lock(&self.disk);
         disk.ensure_loaded();
-        disk.data.probes.insert(
+        disk.data.versions.insert(
             harness.as_str().to_owned(),
-            CachedProbe {
+            CachedVersion {
                 key,
                 version,
-                auth,
-                probed_at_secs: unix_now_secs(),
+                cached_at_secs: unix_now_secs(),
             },
         );
         disk.save();
@@ -278,8 +312,13 @@ impl CliProbeCache {
         if entry.key != *key || entry.models.is_empty() {
             return None;
         }
+        let ttl = if uses_keychain_auth(harness.as_str()) {
+            KEYCHAIN_MODELS_TTL_SECS
+        } else {
+            METADATA_TTL_SECS
+        };
         let now = unix_now_secs();
-        (now.saturating_sub(entry.cached_at_secs) < METADATA_TTL_SECS).then(|| entry.clone())
+        (now >= entry.cached_at_secs && now - entry.cached_at_secs < ttl).then(|| entry.clone())
     }
 
     /// Store non-empty model & mode discovery results on disk.
@@ -295,12 +334,12 @@ impl CliProbeCache {
         }
         let mut disk = lock(&self.disk);
         disk.ensure_loaded();
-        let existing_pay = disk
+        let (existing_pay, existing_pays_at) = disk
             .data
             .models
             .get(harness.as_str())
             .filter(|prev| prev.key == key)
-            .map(|prev| prev.by_model.clone())
+            .map(|prev| (prev.by_model.clone(), prev.pays_at_secs))
             .unwrap_or_default();
         disk.data.models.insert(
             harness.as_str().to_owned(),
@@ -309,41 +348,53 @@ impl CliProbeCache {
                 models,
                 modes,
                 by_model: existing_pay,
+                pays_at_secs: existing_pays_at,
                 cached_at_secs: unix_now_secs(),
             },
         );
         disk.save();
     }
 
-    /// Attach per-model `who_pays` tags to an existing cached models entry.
-    pub(crate) fn put_pays(&self, harness: &HarnessId, by_model: &HashMap<String, Option<Pay>>) {
+    /// Attach per-model `who_pays` tags to an existing cached models entry
+    /// only when its source `ProbeKey` still matches.
+    pub(crate) fn put_pays(
+        &self,
+        harness: &HarnessId,
+        key: &ProbeKey,
+        by_model: &HashMap<String, Option<Pay>>,
+    ) {
         let mut disk = lock(&self.disk);
         disk.ensure_loaded();
         let Some(entry) = disk.data.models.get_mut(harness.as_str()) else {
             return;
         };
+        if entry.key != *key {
+            return;
+        }
         entry.by_model.clone_from(by_model);
+        entry.pays_at_secs = Some(unix_now_secs());
         disk.save();
     }
 
-    /// Drop cached probe & models for `harness` (sign-in/out, update, config change).
+    /// Drop cached version & models for `harness` (sign-in/out, update, config change).
     pub(crate) fn forget(&self, harness: &HarnessId) {
         let mut disk = lock(&self.disk);
         disk.ensure_loaded();
-        let a = disk.data.probes.remove(harness.as_str()).is_some();
+        let a = disk.data.versions.remove(harness.as_str()).is_some();
         let b = disk.data.models.remove(harness.as_str()).is_some();
         if a || b {
             disk.save();
         }
     }
 
-    /// Look up a fresh disk-cached upstream release check for `url`.
+    /// Look up a fresh disk-cached upstream release check for `url`, returning
+    /// `(version, age_secs)` so callers preserve the original freshness window.
     pub(crate) fn get_release(
         &self,
         url: &str,
         fresh_secs: u64,
         failed_fresh_secs: u64,
-    ) -> Option<Option<String>> {
+    ) -> Option<(Option<String>, u64)> {
         let mut disk = lock(&self.disk);
         disk.ensure_loaded();
         let entry = disk.data.releases.get(url)?;
@@ -353,7 +404,11 @@ impl CliProbeCache {
             failed_fresh_secs
         };
         let now = unix_now_secs();
-        (now.saturating_sub(entry.checked_at_secs) < ttl).then(|| entry.version.clone())
+        if now < entry.checked_at_secs {
+            return None;
+        }
+        let age = now - entry.checked_at_secs;
+        (age < ttl).then(|| (entry.version.clone(), age))
     }
 
     /// Persist an upstream release check answer on disk.
@@ -381,8 +436,40 @@ impl CliProbeCache {
     }
 }
 
-fn uses_keychain_auth(harness: &str) -> bool {
+pub(crate) fn uses_keychain_auth(harness: &str) -> bool {
     matches!(harness, HarnessId::ANTIGRAVITY | HarnessId::KIRO)
+}
+
+/// Detect test harnesses that point `$SHELL` at a stand-in script outside
+/// standard shell names (e.g. `<tempdir>/shell`).
+pub(crate) fn has_custom_test_shell() -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(shell) = std::env::var("SHELL") else {
+            return false;
+        };
+        let name = Path::new(&shell)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        !matches!(
+            name,
+            "sh" | "bash"
+                | "zsh"
+                | "fish"
+                | "dash"
+                | "ksh"
+                | "tcsh"
+                | "csh"
+                | "nu"
+                | "elvish"
+                | "pwsh"
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 fn unix_now_secs() -> u64 {
@@ -398,17 +485,47 @@ fn modified_parts(meta: &std::fs::Metadata) -> (u64, u32) {
         .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()))
 }
 
-/// One-way SHA-256 fingerprint of harness config, auth-affecting env vars,
-/// and `stat` metadata (never contents!) of local CLI auth/config files.
-fn fingerprint(harness: &str, hcfg: &HarnessConfig, env: &HashMap<String, String>) -> String {
-    let mut hasher = Sha256::new();
-    let feed = |h: &mut Sha256, tag: &str, val: &str| {
-        h.update(tag.as_bytes());
-        h.update([0]);
-        h.update(val.as_bytes());
-        h.update([0]);
-    };
+fn feed(hasher: &mut Sha256, tag: &str, val: &str) {
+    hasher.update(tag.as_bytes());
+    hasher.update([0]);
+    hasher.update(val.as_bytes());
+    hasher.update([0]);
+}
 
+fn finish_hex(hasher: Sha256) -> String {
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// SHA-256 fingerprint for `--version`: covers harness id, configured path,
+/// harness env overrides, and `PATH` (in case a wrapper resolves another
+/// interpreter or helper from `PATH`).
+fn version_fingerprint(
+    harness: &str,
+    hcfg: &HarnessConfig,
+    env: &HashMap<String, String>,
+) -> String {
+    let mut hasher = Sha256::new();
+    feed(&mut hasher, "harness", harness);
+    feed(&mut hasher, "cfg_path", &hcfg.path);
+    for (k, v) in &hcfg.env {
+        feed(&mut hasher, "cfg_env_k", k);
+        feed(&mut hasher, "cfg_env_v", v);
+    }
+    if let Some(path) = env.get("PATH") {
+        feed(&mut hasher, "env_path", path);
+    }
+    finish_hex(hasher)
+}
+
+/// One-way SHA-256 fingerprint of harness config, `PATH`, auth/billing env
+/// vars, and `stat` metadata (never contents!) of local CLI auth/config files.
+fn probe_fingerprint(harness: &str, hcfg: &HarnessConfig, env: &HashMap<String, String>) -> String {
+    let mut hasher = Sha256::new();
     feed(&mut hasher, "harness", harness);
     feed(&mut hasher, "cfg_path", &hcfg.path);
     for (k, v) in &hcfg.env {
@@ -416,7 +533,7 @@ fn fingerprint(harness: &str, hcfg: &HarnessConfig, env: &HashMap<String, String
         feed(&mut hasher, "cfg_env_v", v);
     }
 
-    // Hash every auth/billing/home env var relevant to CLI probes.
+    // Hash `PATH` plus every auth/billing/home/config env var relevant to probes.
     let relevant: BTreeMap<&str, &str> = env
         .iter()
         .filter(|(name, _)| env_affects_probe(name))
@@ -427,8 +544,8 @@ fn fingerprint(harness: &str, hcfg: &HarnessConfig, env: &HashMap<String, String
         feed(&mut hasher, "env_v", v);
     }
 
-    // Stat-only fingerprint of local auth files so terminal login/logout
-    // invalidates the cache immediately without reading any file contents.
+    // Stat-only fingerprint of local auth & config files so external login,
+    // logout, or provider edits invalidate immediately without reading contents.
     for path in auth_file_paths(harness, env) {
         let stamp = std::fs::metadata(&path).ok().map(|meta| {
             let (secs, nanos) = modified_parts(&meta);
@@ -441,16 +558,11 @@ fn fingerprint(harness: &str, hcfg: &HarnessConfig, env: &HashMap<String, String
         );
     }
 
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
+    finish_hex(hasher)
 }
 
 fn env_affects_probe(name: &str) -> bool {
-    if crate::who_pays::decides(name) && name != "PATH" {
+    if crate::who_pays::decides(name) {
         return true;
     }
     matches!(
@@ -458,13 +570,18 @@ fn env_affects_probe(name: &str) -> bool {
         "HOME"
             | "USERPROFILE"
             | "XDG_CONFIG_HOME"
+            | "XDG_DATA_HOME"
             | "CLAUDE_CONFIG_DIR"
             | "CODEX_HOME"
             | "COPILOT_HOME"
             | "COPILOT_PROVIDER_BASE_URL"
             | "GH_CONFIG_DIR"
+            | "OPENCODE_CONFIG"
+            | "OPENCODE_CONFIG_DIR"
+            | "GEMINI_CONFIG_DIR"
             | "APPDATA"
             | "AppData"
+            | "LOCALAPPDATA"
     )
 }
 
@@ -474,6 +591,16 @@ fn auth_file_paths(harness: &str, env: &HashMap<String, String>) -> Vec<PathBuf>
         .or_else(|| env.get("USERPROFILE"))
         .map(PathBuf::from)
         .or_else(std::env::home_dir);
+    let xdg_config = env
+        .get("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".config")));
+    let xdg_data = env
+        .get("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".local").join("share")));
     let mut out = Vec::new();
     match harness {
         HarnessId::CLAUDE => {
@@ -498,6 +625,49 @@ fn auth_file_paths(harness: &str, env: &HashMap<String, String>) -> Vec<PathBuf>
                 out.push(dir.join("config.toml"));
             }
         }
+        HarnessId::OPENCODE => {
+            if let Some(data) = &xdg_data {
+                out.push(data.join("opencode").join("auth.json"));
+            }
+            if let Some(cfg) = &xdg_config {
+                let dir = cfg.join("opencode");
+                out.push(dir.join("opencode.json"));
+                out.push(dir.join("opencode.jsonc"));
+                out.push(dir.join("config.json"));
+            }
+            if let Some(file) = env.get("OPENCODE_CONFIG").filter(|v| !v.is_empty()) {
+                out.push(PathBuf::from(file));
+            }
+            if let Some(dir) = env.get("OPENCODE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+                let dir = PathBuf::from(dir);
+                out.push(dir.join("opencode.json"));
+                out.push(dir.join("opencode.jsonc"));
+            }
+        }
+        HarnessId::ANTIGRAVITY => {
+            if let Some(h) = &home {
+                let agy = h.join(".gemini").join("antigravity-cli");
+                out.push(agy.join("settings.json"));
+                out.push(agy.join("oauth_creds.json"));
+                out.push(h.join(".gemini").join("settings.json"));
+                out.push(h.join(".gemini").join("oauth_creds.json"));
+            }
+        }
+        HarnessId::KIRO => {
+            if let Some(h) = &home {
+                out.push(h.join(".kiro").join("settings").join("cli.json"));
+                #[cfg(target_os = "macos")]
+                out.push(
+                    h.join("Library")
+                        .join("Application Support")
+                        .join("kiro-cli")
+                        .join("data.sqlite3"),
+                );
+            }
+            if let Some(data) = &xdg_data {
+                out.push(data.join("kiro-cli").join("data.sqlite3"));
+            }
+        }
         HarnessId::COPILOT => {
             let copilot_home = env
                 .get("COPILOT_HOME")
@@ -519,10 +689,9 @@ fn auth_file_paths(harness: &str, env: &HashMap<String, String>) -> Vec<PathBuf>
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
 
     #[test]
-    fn binary_stamp_and_disk_cache_invalidate_on_binary_or_env_change() {
+    fn binary_stamp_and_disk_cache_invalidate_on_binary_path_or_env_change() {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("claude");
         std::fs::write(&bin, "#!/bin/sh\necho 1.0.0\n").unwrap();
@@ -530,11 +699,15 @@ mod tests {
 
         let harness = HarnessId::claude();
         let hcfg = HarnessConfig::default();
-        let mut env = HashMap::from([("HOME".to_owned(), dir.path().display().to_string())]);
+        let mut env = HashMap::from([
+            ("HOME".to_owned(), dir.path().display().to_string()),
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+        ]);
+        let vkey1 = VersionKey::compute(&harness, &bin, &hcfg, &env).unwrap();
         let key1 = ProbeKey::compute(&harness, &bin, &hcfg, &env, false, false).unwrap();
 
         let cache = CliProbeCache::new(Some(cache_file.clone()));
-        cache.put_probe(&harness, key1.clone(), Some("1.0.0".into()), None);
+        cache.put_version(&harness, vkey1.clone(), Some("1.0.0".into()));
         cache.put_models(
             &harness,
             key1.clone(),
@@ -553,50 +726,85 @@ mod tests {
         // Fresh instance reads back from disk cleanly.
         let reloaded = CliProbeCache::new(Some(cache_file.clone()));
         assert_eq!(
-            reloaded
-                .get_probe(&harness, &key1)
-                .unwrap()
-                .version
-                .as_deref(),
+            reloaded.get_version(&harness, &vkey1).flatten().as_deref(),
             Some("1.0.0")
         );
         let models = reloaded.get_models(&harness, &key1).unwrap();
         assert_eq!(models.models.len(), 1);
         assert_eq!(models.modes.len(), 1);
 
-        // API key change invalidates key without ever writing the secret to disk.
+        // PATH change invalidates both version and model keys.
+        let mut env_other_path = env.clone();
+        env_other_path.insert("PATH".into(), "/opt/node/bin:/usr/bin".into());
+        let vkey_path = VersionKey::compute(&harness, &bin, &hcfg, &env_other_path).unwrap();
+        let key_path =
+            ProbeKey::compute(&harness, &bin, &hcfg, &env_other_path, false, false).unwrap();
+        assert_ne!(vkey1, vkey_path);
+        assert_ne!(key1, key_path);
+
+        // API key change invalidates model key without writing any secret to disk.
         env.insert("ANTHROPIC_API_KEY".into(), "super-secret-value".into());
         let key2 = ProbeKey::compute(&harness, &bin, &hcfg, &env, false, false).unwrap();
         assert_ne!(key1, key2);
-        assert!(reloaded.get_probe(&harness, &key2).is_none());
+        assert!(reloaded.get_models(&harness, &key2).is_none());
         let raw = std::fs::read_to_string(&cache_file).unwrap();
         assert!(!raw.contains("super-secret-value"));
+
+        // put_pays rejects a mismatched ProbeKey and accepts the matching one.
+        let pays = HashMap::from([("m1".into(), None)]);
+        reloaded.put_pays(&harness, &key2, &pays);
+        assert!(
+            reloaded
+                .get_models(&harness, &key1)
+                .unwrap()
+                .pays_age()
+                .is_none()
+        );
+        reloaded.put_pays(&harness, &key1, &pays);
+        assert!(
+            reloaded
+                .get_models(&harness, &key1)
+                .unwrap()
+                .pays_age()
+                .is_some()
+        );
 
         // Replacing binary invalidates stamp.
         let next = dir.path().join("claude.next");
         std::fs::write(&next, "#!/bin/sh\necho 2.0.0-updated\n").unwrap();
         std::fs::rename(&next, &bin).unwrap();
         env.remove("ANTHROPIC_API_KEY");
-        let key3 = ProbeKey::compute(&harness, &bin, &hcfg, &env, false, false).unwrap();
-        assert_ne!(key1.binary, key3.binary);
-        assert!(reloaded.get_probe(&harness, &key3).is_none());
+        let vkey3 = VersionKey::compute(&harness, &bin, &hcfg, &env).unwrap();
+        assert_ne!(vkey1.binary, vkey3.binary);
+        assert!(reloaded.get_version(&harness, &vkey3).is_none());
     }
 
     #[test]
-    fn auth_file_stat_change_invalidates_probe_key() {
+    fn auth_and_config_file_stat_changes_invalidate_probe_key() {
         let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("codex");
+        let bin = dir.path().join("agent");
         std::fs::write(&bin, "bin").unwrap();
+        let hcfg = HarnessConfig::default();
+
+        // Codex auth.json
         let codex_home = dir.path().join(".codex");
         std::fs::create_dir_all(&codex_home).unwrap();
         let env = HashMap::from([("CODEX_HOME".into(), codex_home.display().to_string())]);
-        let hcfg = HarnessConfig::default();
         let codex = HarnessId(HarnessId::CODEX.into());
-
         let before = ProbeKey::compute(&codex, &bin, &hcfg, &env, false, false).unwrap();
         std::fs::write(codex_home.join("auth.json"), r#"{"tokens":{"a":1}}"#).unwrap();
         let after = ProbeKey::compute(&codex, &bin, &hcfg, &env, false, false).unwrap();
         assert_ne!(before, after);
+
+        // OpenCode config & auth.json
+        let xdg_data = dir.path().join("data");
+        std::fs::create_dir_all(xdg_data.join("opencode")).unwrap();
+        let oc_env = HashMap::from([("XDG_DATA_HOME".into(), xdg_data.display().to_string())]);
+        let opencode = HarnessId(HarnessId::OPENCODE.into());
+        let oc_before = ProbeKey::compute(&opencode, &bin, &hcfg, &oc_env, false, false).unwrap();
+        std::fs::write(xdg_data.join("opencode").join("auth.json"), "{}").unwrap();
+        let oc_after = ProbeKey::compute(&opencode, &bin, &hcfg, &oc_env, false, false).unwrap();
+        assert_ne!(oc_before, oc_after);
     }
 
     #[tokio::test]

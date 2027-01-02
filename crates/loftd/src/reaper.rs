@@ -4,32 +4,14 @@
 
 use loft_harness::process::{SIGKILL, SIGTERM, signal_group};
 use loft_store::Store;
-use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
-#[cfg(all(test, unix))]
 pub(crate) fn reap_orphans(store: &Store) {
     let Ok(procs) = store.processes() else { return };
     if procs.is_empty() {
         return;
     }
-    reap_entries(store, procs);
-}
-
-/// Reap a pre-read list of recorded processes in the background so daemon
-/// startup never blocks socket bind on `ps` or `SIGTERM` grace waits.
-pub(crate) fn reap_list(db_path: PathBuf, procs: Vec<(u32, String, i64)>) {
-    if procs.is_empty() {
-        return;
-    }
-    let Ok(store) = Store::open(&db_path) else {
-        return;
-    };
-    reap_entries(&store, procs);
-}
-
-fn reap_entries(store: &Store, procs: Vec<(u32, String, i64)>) {
     for (pid, kind, recorded_ms) in procs {
         let info = inspect_process(pid);
         let started = info.as_ref().map(|p| p.started_ms);
@@ -44,9 +26,12 @@ fn reap_entries(store: &Store, procs: Vec<(u32, String, i64)>) {
             // pid went to another program since, maybe the user's own
             // `claude` in a terminal.
             tracing::info!(pid, %kind, "recorded pid is another process now; leaving it");
-        } else if info.as_ref().is_some_and(|p| owned_by_live_daemon(p.ppid)) {
+        } else if info
+            .as_ref()
+            .is_some_and(|p| p.ppid == std::process::id() || owned_by_live_daemon(p.ppid))
+        {
             // Another daemon's (a second home on a copy of this database,
-            // say): its agents are alive and well, not ours to end.
+            // say), or already a child of this daemon: not ours to end.
             tracing::info!(pid, %kind, "recorded agent belongs to a live daemon; leaving it");
         } else if info
             .as_ref()

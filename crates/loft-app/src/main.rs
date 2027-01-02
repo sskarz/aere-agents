@@ -23,9 +23,6 @@ fn main() -> anyhow::Result<()> {
 
     let paths = Paths::from_env()?;
     paths.ensure_dirs()?;
-    // Start aere-agentsd immediately in parallel with AppKit/GPUI startup so
-    // the local socket is already listening by the time the first window opens.
-    pre_spawn_daemon(&paths);
     init_tracing(&paths);
 
     // Client I/O runs on a small dedicated tokio runtime (ADR-0010).
@@ -35,6 +32,24 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     let handle = runtime.handle().clone();
+
+    // Warm up / start `aere-agentsd` at `t0` in parallel with AppKit/GPUI
+    // startup through `loft-client`'s shared per-socket spawn guard so the
+    // first window never races to spawn a second daemon.
+    if loft_config::env_string("DEV_REMOTE").is_none() {
+        let pre_handle = handle.clone();
+        let pre_paths = paths.clone();
+        handle.spawn(async move {
+            let _ = loft_ui::host::connect(
+                pre_handle,
+                pre_paths,
+                None,
+                env!("CARGO_PKG_VERSION"),
+                Some(loft_ui::host::Behind::Again),
+            )
+            .await;
+        });
+    }
 
     let app = gpui_kit::application().with_assets(loft_ui::assets::Assets);
     // Clicking the Dock icon with every window closed, or opening the app
@@ -56,69 +71,6 @@ fn main() -> anyhow::Result<()> {
     });
     drop(runtime);
     Ok(())
-}
-
-/// Start `aere-agentsd` early at `t0` if no daemon holds this home's lock yet.
-/// If a daemon (current or outdated) is already running, do nothing and let
-/// `loft_client::connect_or_spawn` handle fast-connect or stale upgrade.
-fn pre_spawn_daemon(paths: &Paths) {
-    if loft_config::env_string("DEV_REMOTE").is_some() {
-        return;
-    }
-    match std::fs::File::options().write(true).open(paths.lock_file()) {
-        Ok(lock) => match lock.try_lock() {
-            Err(std::fs::TryLockError::WouldBlock) => return,
-            Ok(()) | Err(_) => drop(lock),
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return,
-    }
-    let daemon_bin = daemon_binary();
-    if !daemon_bin.is_file() {
-        return;
-    }
-    let mut cmd = std::process::Command::new(&daemon_bin);
-    cmd.arg("--home")
-        .arg(&paths.home)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    detach_daemon(&mut cmd);
-    if let Ok(mut child) = cmd.spawn() {
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-    }
-}
-
-fn daemon_binary() -> std::path::PathBuf {
-    if let Some(p) = loft_config::env_var("DAEMON_BIN") {
-        return std::path::PathBuf::from(p);
-    }
-    const FILE: &str = if cfg!(windows) {
-        "aere-agentsd.exe"
-    } else {
-        "aere-agentsd"
-    };
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|d| d.join(FILE)))
-        .unwrap_or_else(|| std::path::PathBuf::from(FILE))
-}
-
-fn detach_daemon(cmd: &mut std::process::Command) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-    }
 }
 
 /// In a bundle the Dock icon comes from Info.plist (`CFBundleIconFile`:
