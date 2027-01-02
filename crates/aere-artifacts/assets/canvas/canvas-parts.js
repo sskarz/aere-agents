@@ -162,14 +162,6 @@
     it.field = () => end(true);
   };
 
-  // MARK: The tools
-
-  const tool = (name, label) => button(`tool.${name}`, label, icon(name === 'select' ? 'arrow' : name, 19, 1.5), () => it.setTool(name));
-  const percent = button('zoom.fit', 'Show everything', '', () => it.fit(), 'zz');
-  const toolbar = make('div', 'tools ui', { role: 'toolbar', 'aria-label': 'Tools' }, tool('select', 'Pick and move'), tool('text', 'Text'), tool('frame', 'Frame'), tool('note', 'Note'), tool('pen', 'Pencil'), make('i', 'sep'),
-    button('zoom.out', 'Zoom out', icon('minus', 16), () => it.zoomAt(0.8)), percent, button('zoom.in', 'Zoom in', icon('plus', 16), () => it.zoomAt(1.25)));
-  root.append(ink(toolbar, { seed: 31 }));
-
   // MARK: At what is picked
 
   const ask = () => { send({ ask: it.described() }); };
@@ -497,13 +489,9 @@
     if (pick?.kind === 'thing' && !pick.el.isConnected) return it.setPick(null);
     root.classList.toggle('typing', !!typing);
     root.classList.toggle('far', it.zoom < 0.25);  // (names alone stand over small frames)
-    percent.textContent = `${Math.round(it.zoom * 100)}%`;
-    for (const [name] of [['select'], ['text'], ['frame'], ['note'], ['pen']]) { const el = toolbar.querySelector(`[data-id="tool.${name}"]`); el.classList.toggle('on', it.tool === name); el.setAttribute('aria-pressed', String(it.tool === name)); el.hidden = (it.mode === 'interact') || (!it.canEdit && name !== 'select') || (it.design.isSlides && ['frame', 'note', 'pen'].includes(name)); }
-    toolbar.hidden = it.isPhone || it.mode === 'interact';
-    // (Where the panel leaves too little room beside it, it ends above the tools.)
+    // (Where the panel leaves too little room beside it, it ends above the bottom controls.)
     const isNarrow = !!it.inset && box.width - it.inset - it.strip() < 420;
     root.classList.toggle('narrow', isNarrow);
-    toolbar.style.left = `${(box.width - (isNarrow ? 0 : it.inset) + it.strip()) / 2}px`;
     fit(mark, r, pick?.kind === 'thing' ? 4 : 1);
     mark.classList.toggle('bare', pick?.kind === 'line' || !!typing || (it.design.isSlides && pick?.kind === 'frame'));
     fit(hover, it.hover && it.rectOfPick(it.hover), 3);

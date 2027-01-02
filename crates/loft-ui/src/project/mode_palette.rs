@@ -34,15 +34,9 @@ pub(crate) fn palette_comment_count(is_design: bool, comments: &[ArtifactComment
     }
 }
 
-/// Bottom offset (in logical px) for the floating design dock.
-/// Lifts above the canvas's own `.tools` bar when Edit or Comment tools are shown.
-pub(crate) fn palette_bottom_offset(mode: CanvasMode) -> f32 {
-    if mode != CanvasMode::Interact {
-        72.
-    } else {
-        16.
-    }
-}
+/// Bottom offset (in logical px) for the floating design dock. The canvas no longer draws a
+/// legacy toolbar under it (`a26`), so the dock sits at the same height in every mode.
+pub(crate) const DOCK_BOTTOM: f32 = 16.;
 
 impl ArtifactView {
     /// Floating controls over the canvas:
@@ -185,10 +179,9 @@ impl ArtifactView {
             .children(buttons);
         #[cfg(all(test, feature = "test-support"))]
         let dock = dock.debug_selector(|| "canvas mode palette".into());
-        let bottom = palette_bottom_offset(current);
         let center = h_flex()
             .absolute()
-            .bottom(px(bottom))
+            .bottom(px(DOCK_BOTTOM))
             .left_0()
             .right_0()
             .justify_center()
