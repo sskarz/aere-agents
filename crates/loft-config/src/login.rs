@@ -84,22 +84,33 @@ impl Marker {
         }
     }
 
-    fn text(&self) -> String {
+    fn text(&self) -> io::Result<String> {
         match self {
-            Self::Person => "person\n".into(),
+            Self::Person => Ok("person\n".into()),
             Self::Aere { token, moved } => {
                 let mut out = format!("aere\n{token}\n");
                 if let Some(moved) = moved {
                     out.push_str(&format!(
                         "moved={}:{}\n",
-                        hex_encode(moved.original.to_string_lossy().as_bytes()),
-                        hex_encode(moved.aside.to_string_lossy().as_bytes())
+                        hex_encode(recovery_path(&moved.original)?.as_bytes()),
+                        hex_encode(recovery_path(&moved.aside)?.as_bytes())
                     ));
                 }
-                out
+                Ok(out)
             }
         }
     }
+}
+
+/// A recovery path has to survive the marker file exactly, so one that is not
+/// valid UTF-8 is refused before anything is moved.
+fn recovery_path(path: &Path) -> io::Result<&str> {
+    path.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the login item recovery path isn't valid UTF-8",
+        )
+    })
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -196,7 +207,14 @@ fn save_marker(state_file: &Path, marker: &Marker) -> bool {
     if let Some(folder) = state_file.parent() {
         let _ = crate::private_dir(folder);
     }
-    if let Err(err) = crate::replace_private(state_file, marker.text().as_bytes()) {
+    let text = match marker.text() {
+        Ok(text) => text,
+        Err(err) => {
+            tracing::warn!(%err, "login item state wasn't saved");
+            return false;
+        }
+    };
+    if let Err(err) = crate::replace_private(state_file, text.as_bytes()) {
         tracing::warn!(%err, "login item state wasn't saved");
         return false;
     }
@@ -211,32 +229,86 @@ fn remove_marker(state_file: &Path) {
     }
 }
 
+/// Moves `from` back to `to` only when `to` is free, atomically, so a newer
+/// entry that arrived at the original path is never replaced.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    let cstring = |path: &Path| {
+        CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the login item path contains a NUL byte",
+            )
+        })
+    };
+    let from = cstring(from)?;
+    let to = cstring(to)?;
+    #[cfg(target_os = "macos")]
+    let result = unsafe {
+        libc::renameatx_np(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Fallback for filesystems without a no-replace rename: `hard_link` also
+/// refuses an existing destination, and only regular files can use it.
+fn hard_link_then_unlink(src: &Path, dst: &Path) -> io::Result<()> {
+    std::fs::hard_link(src, dst)?;
+    match std::fs::remove_file(src) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 fn restore_moved(moved: &Moved) -> io::Result<()> {
     let meta = match std::fs::symlink_metadata(&moved.aside) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err),
     };
-    if meta.file_type().is_dir() {
-        if std::fs::symlink_metadata(&moved.original).is_ok() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "the original login item path is occupied",
-            ));
-        }
-        return std::fs::rename(&moved.aside, &moved.original);
-    }
-    match std::fs::hard_link(&moved.aside, &moved.original) {
-        Ok(()) => match std::fs::remove_file(&moved.aside) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        match rename_noreplace(&moved.aside, &moved.original) {
             Ok(()) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err),
-        },
-        Err(err) => {
-            if std::fs::symlink_metadata(&moved.original).is_ok() {
-                return Err(err);
+            Err(err) if err.raw_os_error() == Some(libc::ENOSYS) && meta.file_type().is_file() => {
+                hard_link_then_unlink(&moved.aside, &moved.original)
             }
-            std::fs::rename(&moved.aside, &moved.original)
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        if meta.file_type().is_file() {
+            hard_link_then_unlink(&moved.aside, &moved.original)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this login item can't be restored without a no-replace rename",
+            ))
         }
     }
 }
@@ -252,13 +324,19 @@ pub(crate) fn restore_moved_paths(original: &Path, aside: &Path) -> io::Result<(
 }
 
 /// Records an entry about to be moved aside, before it is touched.
-#[cfg(any(all(target_os = "macos", not(test)), target_os = "linux"))]
+#[cfg(any(
+    all(target_os = "macos", not(test)),
+    target_os = "linux",
+    all(test, unix)
+))]
 pub(crate) fn record_moved(
     state_file: &Path,
     token: &str,
     original: &Path,
     aside: &Path,
 ) -> io::Result<()> {
+    recovery_path(original)?;
+    recovery_path(aside)?;
     let marker = Marker::Aere {
         token: token.to_owned(),
         moved: Some(Moved {
@@ -618,6 +696,55 @@ mod tests {
         assert!(follow(false, &state, &fake));
         assert_eq!(std::fs::read_to_string(&original).unwrap(), "foreign");
         assert!(!aside.exists());
+        assert!(marker_at(&state).is_none());
+    }
+
+    #[test]
+    fn restoring_never_replaces_a_replacement_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("entry");
+        let aside = dir.path().join(".entry.aere-test");
+        std::fs::create_dir(&aside).unwrap();
+        std::fs::write(aside.join("inside"), b"foreign").unwrap();
+        // An empty replacement directory is enough to make the old fallback
+        // rename over it.
+        std::fs::create_dir(&original).unwrap();
+        let moved = Moved {
+            original: original.clone(),
+            aside: aside.clone(),
+        };
+        let err = restore_moved(&moved).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(aside.join("inside")).unwrap(), b"foreign");
+        assert!(std::fs::read_dir(&original).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_recovery_path_is_rejected_before_anything_moves() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_file(dir.path());
+        let name = OsString::from_vec(vec![b'b', 0xff, b'd']);
+        let original = dir.path().join(&name);
+        std::fs::write(&original, b"foreign").unwrap();
+        let aside = dir.path().join(".entry.aere-test");
+        let err = record_moved(&state, "v2:0:0:abc", &original, &aside).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&original).unwrap(), b"foreign");
+        assert!(!aside.exists());
+        assert!(marker_at(&state).is_none());
+        // Writing a marker with such a path directly also refuses rather than
+        // persisting a lossy version.
+        let marker = Marker::Aere {
+            token: "v2:0:0:abc".into(),
+            moved: Some(Moved {
+                original: original.clone(),
+                aside: aside.clone(),
+            }),
+        };
+        assert!(!save_marker(&state, &marker));
         assert!(marker_at(&state).is_none());
     }
 
