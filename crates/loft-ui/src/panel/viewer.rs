@@ -476,6 +476,13 @@ impl FileViewer {
     }
 }
 
+/// Build a read-only code editor for a file preview. `gpui-component`'s
+/// `syntect` backend highlights files up to 64 KiB synchronously during the
+/// first render (no unhighlighted flash) and parses larger files on a
+/// background task after a 150 ms debounce so opening large files never stalls
+/// the UI; `syntect_backend` is crate-private in `gpui-component` 0.9.0, so
+/// native and `wasm32` share this stock path rather than duplicating the
+/// `SyntaxSet` in memory.
 fn code_editor(
     language: &str,
     text: &str,

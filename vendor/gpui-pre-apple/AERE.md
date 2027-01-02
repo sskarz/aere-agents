@@ -30,6 +30,9 @@ memory and cold-launch optimizations:
 - **Trimmed `image` crate features (`Cargo.toml`):**
   `gpui-pre-apple` only uses `image::RgbaImage` / `image::Rgba`, so unused
   image codec features (`exr`, `dds`, `hdr`, `qoi`, `rayon`, etc.) are omitted.
+- **Shader indentation hygiene (`src/shaders.metal`):**
+  Replaced upstream spaces-before-tabs on lines 973–976 and 991–993 with spaces
+  so `git diff --check` stays clean.
 
 The workspace patches this copy in via `[patch.crates-io]` in the root
 `Cargo.toml`.
