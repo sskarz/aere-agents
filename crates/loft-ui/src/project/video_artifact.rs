@@ -17,11 +17,15 @@ use gpui_kit::{
 use loft_protocol::{ArtifactKind, Request, Response};
 use std::path::PathBuf;
 
-/// Local playback state for a `Kind::Video` artifact.
+/// Local playback state for a `Kind::Video` artifact, scoped to one [`ArtifactView`].
 #[derive(Default)]
 pub(super) struct VideoSlot {
     /// Version currently placed or being placed on disk.
     version: Option<u32>,
+    /// Monotonic request identity so stale callbacks after switching away and back are ignored.
+    token: u64,
+    /// Player key owned exclusively by this view instance.
+    player_key: Option<SharedString>,
     /// Local path returned by `Request::PlaceArtifact`.
     path: Option<PathBuf>,
     /// Error returned while placing the video file.
@@ -35,11 +39,13 @@ impl ArtifactView {
         self.kind() == Some(ArtifactKind::Video)
     }
 
-    /// Release any cached video player and clear placed video state.
+    /// Release only this view's video player and invalidate any in-flight placement callback.
     pub(super) fn release_video(&mut self, cx: &mut App) {
-        if let Some(path) = self.video.path.take() {
-            crate::video::forget(&path, cx);
+        self.video.token = self.video.token.wrapping_add(1);
+        if let Some(key) = self.video.player_key.take() {
+            crate::video::forget_key(&key, cx);
         }
+        self.video.path = None;
         self.video.version = None;
         self.video.problem = None;
         self.video.loading = false;
@@ -59,7 +65,14 @@ impl ArtifactView {
             return;
         }
         self.release_video(cx);
+        let token = self.video.token;
+        let player_key = SharedString::from(format!(
+            "artifact-video-{}-{}-v{wanted}-t{token}",
+            cx.entity_id().as_u64(),
+            self.id.0
+        ));
         self.video.version = Some(wanted);
+        self.video.player_key = Some(player_key);
         self.video.loading = true;
         let request = Request::PlaceArtifact {
             artifact_id: self.id.clone(),
@@ -67,7 +80,7 @@ impl ArtifactView {
         };
         let store = self.store.clone();
         request_in(&store, request, cx, move |this, answer, cx| {
-            if this.video.version != Some(wanted) {
+            if this.video.token != token || this.video.version != Some(wanted) {
                 return;
             }
             this.video.loading = false;
@@ -110,15 +123,19 @@ impl ArtifactView {
         let is_elsewhere = self.store.read(cx).is_elsewhere();
         if !is_elsewhere
             && let Some(path) = &self.video.path
+            && let Some(key) = &self.video.player_key
             && crate::video::plays(path)
         {
-            let version = self.version().unwrap_or(1);
-            let key = SharedString::from(format!("artifact-video-{}-v{version}", self.id.0));
             return div()
                 .absolute()
                 .size_full()
                 .p(px(12.))
-                .child(crate::video::player_filling(key, path.clone(), window, cx))
+                .child(crate::video::player_filling(
+                    key.clone(),
+                    path.clone(),
+                    window,
+                    cx,
+                ))
                 .into_any_element();
         }
         let (format, bytes) = self.video_meta();

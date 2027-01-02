@@ -203,6 +203,44 @@ impl Core {
         served.await.map_err(for_person)
     }
 
+    /// A bounded slice of one file of one version (`from..from+max_len`), returning
+    /// `(mime, total_bytes, chunk, stamp)` without materializing large media blobs whole.
+    pub async fn device_artifact_part(
+        &self,
+        id: Uuid,
+        version: u32,
+        file: String,
+        from: u64,
+        max_len: usize,
+    ) -> CoreResult<Option<(String, u64, Arc<[u8]>, String)>> {
+        if file.len() > limits::NAME_BYTES {
+            return Ok(None);
+        }
+        let served = self.on_shelf(move |all| {
+            let Some(shown) = all.show(id, version, Origin::Scheme)? else {
+                return Ok(None);
+            };
+            let Some(stamp) = all
+                .versions(id)?
+                .into_iter()
+                .find(|one| one.version == version)
+                .map(|one| version_stamp(id, one.version, one.saves))
+            else {
+                return Ok(None);
+            };
+            let part = all.served_part(&shown, &file, from, max_len)?;
+            Ok(part.map(|part| {
+                (
+                    part.mime.to_owned(),
+                    part.total,
+                    Arc::from(part.data),
+                    stamp,
+                )
+            }))
+        });
+        served.await.map_err(for_person)
+    }
+
     /// Whether chats outside projects remember across chats.
     pub fn chats_remember(&self) -> bool {
         self.config().threads.remember_chats

@@ -599,55 +599,6 @@ pub(crate) fn image_type(data: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// What a video is by its first bytes: "mp4", "mov" or "webm".
-/// Rejects non-video ISO BMFF containers (HEIC, AVIF, M4A) and Matroska (.mkv).
-pub(crate) fn video_type(data: &[u8], ext: &str) -> Option<&'static str> {
-    if data.len() >= 12 && &data[4..8] == b"ftyp" {
-        let size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
-        if size < 12 {
-            return None;
-        }
-        let brand = &data[8..12];
-        if brand == b"qt  " {
-            return Some("mov");
-        }
-        let is_mp4_video = matches!(
-            brand,
-            b"isom"
-                | b"iso2"
-                | b"iso3"
-                | b"iso4"
-                | b"iso5"
-                | b"iso6"
-                | b"mp41"
-                | b"mp42"
-                | b"avc1"
-                | b"M4V "
-                | b"M4VP"
-                | b"dash"
-                | b"MSNV"
-                | b"3gp4"
-                | b"3gp5"
-                | b"3gp6"
-                | b"3gp7"
-                | b"3g2a"
-        );
-        if is_mp4_video {
-            return Some(if ext == "mov" { "mov" } else { "mp4" });
-        }
-        return None;
-    }
-    if data.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        let head = &data[..data.len().min(64)];
-        let has_webm = head.windows(4).any(|window| window == b"webm");
-        let has_mkv = head.windows(8).any(|window| window == b"matroska");
-        if has_webm || (ext == "webm" && !has_mkv) {
-            return Some("webm");
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1004,44 +955,6 @@ mod tests {
             assert!(refusal(text(kind, limits::TEXT_BYTES + 1)).contains("is over 2 MB"));
         }
         assert!(text(Kind::Page, limits::TEXT_BYTES + 1).is_ok());
-    }
-
-    #[test]
-    fn a_video_is_what_its_bytes_say() {
-        let ftyp = |brand: &[u8; 4]| {
-            let mut data = vec![0, 0, 0, 16, b'f', b't', b'y', b'p'];
-            data.extend_from_slice(brand);
-            data.extend_from_slice(&[0, 0, 0, 0]);
-            data
-        };
-        assert_eq!(video_type(&ftyp(b"isom"), "mp4"), Some("mp4"));
-        assert_eq!(video_type(&ftyp(b"mp42"), "mp4"), Some("mp4"));
-        assert_eq!(video_type(&ftyp(b"avc1"), ""), Some("mp4"));
-        assert_eq!(video_type(&ftyp(b"qt  "), "mov"), Some("mov"));
-        assert_eq!(video_type(&ftyp(b"qt  "), "mp4"), Some("mov"));
-        assert_eq!(video_type(&ftyp(b"isom"), "mov"), Some("mov"));
-        let webm = b"\x1A\x45\xDF\xA3\x9F\x42\x82\x84webm";
-        assert_eq!(video_type(webm, "webm"), Some("webm"));
-        assert_eq!(video_type(webm, ""), Some("webm"));
-        assert_eq!(
-            video_type(b"\x1A\x45\xDF\xA3\x01\x02", "webm"),
-            Some("webm")
-        );
-        // Non-video containers and malformed headers are refused.
-        for (other, ext) in [
-            (&b""[..], "mp4"),
-            (&b"\x89PNG\r\n"[..], "mp4"),
-            (&b"<html></html>"[..], "mp4"),
-            (&b"\x00\x00\x00\x08ftypisom"[..], "mp4"),
-            (&b"\x00\x00\x00\x10ftypis"[..], "mp4"),
-            (&b"\x1A\x45\xDF\xA3\x42\x82\x88matroska"[..], "webm"),
-            (&b"\x1A\x45\xDF\xA3\x01\x02"[..], "mkv"),
-        ] {
-            assert_eq!(video_type(other, ext), None, "{ext}");
-        }
-        for bad_brand in [b"heic", b"avif", b"M4A ", b"jp2 "] {
-            assert_eq!(video_type(&ftyp(bad_brand), "mp4"), None);
-        }
     }
 
     #[test]

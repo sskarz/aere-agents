@@ -50,7 +50,7 @@ const CANVAS: &str = concat!(
     include_str!("../assets/canvas/canvas-parts.js"),
 );
 
-const OWN: [&str; 7] = [
+pub(crate) const OWN: [&str; 7] = [
     VIEW_FILE,
     SCRIPT_FILE,
     MERMAID_FILE,
@@ -146,7 +146,7 @@ impl std::fmt::Debug for Response {
 
 /// What an address is, to the view that asks for it.
 #[derive(Debug, PartialEq, Eq)]
-enum Asked {
+pub(crate) enum Asked {
     File(String),
     /// On the version's own origin or Aere's, but nothing that could be there.
     Nothing,
@@ -169,7 +169,7 @@ impl Shown {
         self
     }
 
-    fn files_of(&self) -> u32 {
+    pub(crate) fn files_of(&self) -> u32 {
         self.now.unwrap_or(self.version)
     }
 
@@ -301,7 +301,7 @@ impl Shown {
         policy_of("'self'", kit)
     }
 
-    fn asked(&self, address: &str) -> Asked {
+    pub(crate) fn asked(&self, address: &str) -> Asked {
         let address = address.split('#').next().unwrap_or_default();
         let Some((scheme, rest)) = address.split_once("://") else {
             return Asked::Elsewhere;
@@ -335,9 +335,19 @@ impl Shown {
         Asked::Elsewhere
     }
 
-    fn response(&self, status: u16, mime: &str, body: Cow<'static, [u8]>) -> Response {
+    pub(crate) fn response(&self, status: u16, mime: &str, body: Cow<'static, [u8]>) -> Response {
+        self.response_with_headers(status, mime, body, Vec::new())
+    }
+
+    pub(crate) fn response_with_headers(
+        &self,
+        status: u16,
+        mime: &str,
+        body: Cow<'static, [u8]>,
+        extra: Vec<(&'static str, String)>,
+    ) -> Response {
         let is_text = mime.starts_with("text/") || mime == "image/svg+xml";
-        let headers = vec![
+        let mut headers = vec![
             (
                 "Content-Type",
                 format!("{mime}{}", if is_text { "; charset=utf-8" } else { "" }),
@@ -360,6 +370,7 @@ impl Shown {
             ),
             ("Cache-Control", "no-store".into()),
         ];
+        headers.extend(extra);
         Response {
             status,
             headers,
@@ -510,19 +521,7 @@ impl Artifacts {
 
     /// The answer to a request that the view of `shown` makes: the page's own, a script's or a frame's. `address` as the browser gives it.
     pub fn answer(&self, shown: &Shown, method: &str, address: &str) -> Result<Answer, Problem> {
-        if method != "GET" {
-            return Ok(Answer::Refused);
-        }
-        let file = match shown.asked(address) {
-            Asked::File(file) => self.served(shown, &file)?,
-            Asked::Nothing => None,
-            Asked::Library => return Ok(Answer::Library),
-            Asked::Elsewhere => return Ok(Answer::Refused),
-        };
-        Ok(Answer::Response(match file {
-            Some((mime, body)) => shown.response(200, mime, body),
-            None => shown.response(404, "text/plain", Cow::Borrowed(b"")),
-        }))
+        self.answer_range(shown, method, address, None)
     }
 
     /// The type and the bytes of `file` as a view gets it, made safe or written by Aere. For a view on another device, which asks by the
@@ -632,7 +631,7 @@ fn file_in(path: &str) -> Option<String> {
 /// Nothing that a view shows or runs.
 const OTHER: &str = "application/octet-stream";
 
-fn mime(file: &str) -> &'static str {
+pub(crate) fn mime(file: &str) -> &'static str {
     match extension(file).as_str() {
         "html" | "htm" => "text/html",
         "css" => "text/css",
@@ -1345,33 +1344,99 @@ mod tests {
             earlier: vec![],
             turn_ms: None,
         };
-        let bytes = b"\x00\x00\x00\x10ftypqt  \x00\x00\x00\x00".to_vec();
+        let bytes = crate::video::test_fixtures::mov();
+        let total = bytes.len() as u64;
         let payload = crate::Payload::single(Kind::Video, "video.mov", bytes.clone()).unwrap();
         let id = Uuid::from_u128(9);
         all.create(id, "Clip", "", &payload, &by, 1).unwrap();
-        let shown = all.show(id, 1, Origin::Web).unwrap().unwrap();
-        let Answer::Response(page) = all.answer(&shown, "GET", &shown.address()).unwrap() else {
-            panic!("expected view response")
-        };
-        let html = String::from_utf8(page.body.into()).unwrap();
-        assert!(html.contains("<video class=\"video\""), "{html}");
-        assert!(html.contains("src=\"video.mov\""), "{html}");
-        assert_eq!(
-            all.answer(&shown, "GET", "https://cdn.jsdelivr.net/npm/a.js")
-                .unwrap(),
-            Answer::Refused
-        );
-        let clip_url = format!("{}/video.mov", shown.origin());
-        let Answer::Response(clip) = all.answer(&shown, "GET", &clip_url).unwrap() else {
-            panic!("expected clip response")
-        };
-        assert_eq!(clip.status, 200);
-        assert_eq!(clip.body.as_ref(), bytes.as_slice());
-        assert!(
-            clip.headers
-                .iter()
-                .any(|(k, v)| *k == "Content-Type" && v == "video/quicktime")
-        );
+        for origin in [Origin::Web, Origin::Scheme] {
+            let shown = all.show(id, 1, origin).unwrap().unwrap();
+            let Answer::Response(page) = all.answer(&shown, "GET", &shown.address()).unwrap()
+            else {
+                panic!("expected view response")
+            };
+            let html = String::from_utf8(page.body.into()).unwrap();
+            assert!(html.contains("<video class=\"video\""), "{html}");
+            assert!(html.contains("src=\"video.mov\""), "{html}");
+            assert_eq!(
+                all.answer(&shown, "GET", "https://cdn.jsdelivr.net/npm/a.js")
+                    .unwrap(),
+                Answer::Refused
+            );
+            let clip_url = format!("{}/video.mov", shown.origin());
+            // Full GET advertises Accept-Ranges: bytes.
+            let Answer::Response(full) = all.answer(&shown, "GET", &clip_url).unwrap() else {
+                panic!("expected GET response")
+            };
+            assert_eq!(full.status, 200);
+            assert_eq!(full.body.as_ref(), bytes.as_slice());
+            assert!(
+                full.headers
+                    .iter()
+                    .any(|(k, v)| *k == "Accept-Ranges" && v == "bytes")
+            );
+            // Bounded Range: bytes=0-15 -> 206 Partial Content.
+            let Answer::Response(partial) = all
+                .answer_range(&shown, "GET", &clip_url, Some("bytes=0-15"))
+                .unwrap()
+            else {
+                panic!("expected 206 response")
+            };
+            assert_eq!(partial.status, 206);
+            assert_eq!(partial.body.as_ref(), &bytes[..16]);
+            assert!(
+                partial
+                    .headers
+                    .iter()
+                    .any(|(k, v)| *k == "Content-Range" && v == &format!("bytes 0-15/{total}"))
+            );
+            assert!(
+                partial
+                    .headers
+                    .iter()
+                    .any(|(k, v)| *k == "Content-Type" && v == "video/quicktime")
+            );
+            // Open-ended and suffix ranges.
+            let Answer::Response(tail) = all
+                .answer_range(&shown, "GET", &clip_url, Some("bytes=16-"))
+                .unwrap()
+            else {
+                panic!("expected open-ended 206")
+            };
+            assert_eq!(tail.status, 206);
+            assert_eq!(tail.body.as_ref(), &bytes[16..]);
+            let Answer::Response(suffix) = all
+                .answer_range(&shown, "GET", &clip_url, Some("bytes=-8"))
+                .unwrap()
+            else {
+                panic!("expected suffix 206")
+            };
+            assert_eq!(suffix.status, 206);
+            assert_eq!(suffix.body.as_ref(), &bytes[bytes.len() - 8..]);
+            // Unsatisfiable range -> 416.
+            let Answer::Response(bad) = all
+                .answer_range(&shown, "GET", &clip_url, Some("bytes=99999-"))
+                .unwrap()
+            else {
+                panic!("expected 416 response")
+            };
+            assert_eq!(bad.status, 416);
+            assert!(bad.body.is_empty());
+            assert!(
+                bad.headers
+                    .iter()
+                    .any(|(k, v)| *k == "Content-Range" && v == &format!("bytes */{total}"))
+            );
+            // Direct served_part bounded slice.
+            let slice = all
+                .served_part(&shown, "video.mov", 8, 12)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (slice.mime, slice.total, slice.data.as_ref()),
+                ("video/quicktime", total, &bytes[8..20])
+            );
+        }
         assert_eq!(mime("video.mp4"), "video/mp4");
         assert_eq!(mime("video.mov"), "video/quicktime");
         assert_eq!(mime("video.webm"), "video/webm");

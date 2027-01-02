@@ -40,6 +40,7 @@ mod markdown;
 mod part;
 mod payload;
 mod problem;
+mod range;
 mod reach;
 mod render;
 mod serve;
@@ -47,6 +48,7 @@ mod slides_file;
 mod spec;
 mod store;
 mod svg;
+mod video;
 mod words;
 
 pub mod limits;
@@ -69,6 +71,7 @@ pub use kit::notebook_css;
 pub use part::{Part, Place as OnDesign, answer_in, design_message, for_canvas};
 pub use payload::{Kind, Payload, is_safe_name};
 pub use problem::Problem;
+pub use range::ServedPart;
 pub use reach::{Folder, Reach};
 pub use render::{doc_html, doc_state, text_of, view_html};
 pub use serve::{

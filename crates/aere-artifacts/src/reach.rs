@@ -18,9 +18,10 @@ use crate::design::DESIGN_FILE;
 use crate::limits;
 use crate::payload::{
     Kind, Payload, extension, file_limit, file_limit_for, image_type, is_safe_name,
-    over_file_limit, over_file_limit_for, video_type,
+    over_file_limit, over_file_limit_for,
 };
 use crate::problem::Problem;
+use crate::video::video_type;
 use crate::words::shown_name;
 
 /// Never part of an artifact, whatever is in them. Names that begin with a dot aren't either.
@@ -530,7 +531,7 @@ fn file(root: &Dir, inside: &Path, name: &str, kind: Kind) -> Result<Payload, Pr
         }
         Kind::Video => {
             let data = data("", &[])?;
-            match video_type(&data, &extension) {
+            match video_type(&data) {
                 Some(found) => Payload::single(kind, &format!("video.{found}"), data),
                 None => Problem::refused("A video must be an MP4, MOV or WebM file."),
             }
@@ -1375,15 +1376,14 @@ mod tests {
 
     #[test]
     fn videos_are_validated_by_magic_bytes_and_confined() {
+        use crate::video::test_fixtures::{ebml_with_doctype, isobmff, mov, mp4, webm};
         let s = Scratch::new();
-        let mut mp4 = vec![0, 0, 0, 16, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm'];
-        mp4.extend_from_slice(&[0; 4]);
-        let mut mov = vec![0, 0, 0, 16, b'f', b't', b'y', b'p', b'q', b't', b' ', b' '];
-        mov.extend_from_slice(&[0; 4]);
-        let webm = b"\x1A\x45\xDF\xA3\x9F\x42\x82\x84webm\x00\x00";
-        s.put("clip.mp4", &mp4);
-        s.put("demo.mov", &mov);
-        s.put("walk.webm", webm);
+        let mp4_bytes = mp4();
+        let mov_bytes = mov();
+        let webm_bytes = webm();
+        s.put("clip.mp4", &mp4_bytes);
+        s.put("demo.mov", &mov_bytes);
+        s.put("walk.webm", &webm_bytes);
         assert_eq!(
             s.read("clip.mp4", Kind::Video).unwrap().entry(),
             "video.mp4"
@@ -1396,23 +1396,33 @@ mod tests {
             s.read("walk.webm", Kind::Video).unwrap().entry(),
             "video.webm"
         );
-        // Fake text, HEIC, MKV, and folders are refused.
+        // Fake text, audio-only/image-only ISO BMFF, MKV, truncated EBML, and folders are refused.
         s.put("fake.mp4", b"not a video");
         assert!(
             s.refusal("fake.mp4", Kind::Video)
                 .contains("MP4, MOV or WebM")
         );
-        s.put("photo.mp4", b"\x00\x00\x00\x10ftypheic\x00\x00\x00\x00");
+        s.put("audio.mp4", &isobmff(b"isom", Some(b"soun")));
+        assert!(
+            s.refusal("audio.mp4", Kind::Video)
+                .contains("MP4, MOV or WebM")
+        );
+        s.put("photo.mp4", &isobmff(b"heic", Some(b"vide")));
         assert!(
             s.refusal("photo.mp4", Kind::Video)
                 .contains("MP4, MOV or WebM")
         );
-        s.put("movie.webm", b"\x1A\x45\xDF\xA3\x42\x82\x88matroska");
+        s.put("movie.webm", &ebml_with_doctype(b"matroska"));
         assert!(
             s.refusal("movie.webm", Kind::Video)
                 .contains("MP4, MOV or WebM")
         );
-        s.put("dir/clip.mp4", &mp4);
+        s.put("short.webm", b"\x1A\x45\xDF\xA3\x9F\x42\x82\x84webm");
+        assert!(
+            s.refusal("short.webm", Kind::Video)
+                .contains("MP4, MOV or WebM")
+        );
+        s.put("dir/clip.mp4", &mp4_bytes);
         assert!(s.refusal("dir", Kind::Video).contains("not a folder"));
         assert!(
             s.refusal("../out/secret.html", Kind::Video)

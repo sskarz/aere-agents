@@ -325,6 +325,45 @@ pub(crate) fn file_of(
         .optional()?)
 }
 
+/// Byte length of one stored file without reading its blob into memory.
+pub(crate) fn file_len(
+    db: &Connection,
+    id: Uuid,
+    version: u32,
+    name: &str,
+) -> Result<Option<u64>, Problem> {
+    let sql = "SELECT length(data) FROM files WHERE artifact = ?1 AND version = ?2 AND name = ?3";
+    Ok(db
+        .prepare_cached(sql)?
+        .query_row(params![id.to_string(), version, name], |row| size(row, 0))
+        .optional()?
+        .map(|len| len as u64))
+}
+
+/// Bounded byte slice `[offset .. offset + len]` of one stored file via SQLite `substr`.
+pub(crate) fn file_slice(
+    db: &Connection,
+    id: Uuid,
+    version: u32,
+    name: &str,
+    offset: u64,
+    len: usize,
+) -> Result<Option<Vec<u8>>, Problem> {
+    let Some(start) = i64::try_from(offset).ok().and_then(|n| n.checked_add(1)) else {
+        return Ok(file_len(db, id, version, name)?.map(|_| Vec::new()));
+    };
+    let count = i64::try_from(len).unwrap_or(i64::MAX);
+    let sql =
+        "SELECT substr(data, ?4, ?5) FROM files WHERE artifact = ?1 AND version = ?2 AND name = ?3";
+    Ok(db
+        .prepare_cached(sql)?
+        .query_row(
+            params![id.to_string(), version, name, start, count],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 /// The name of a version's file that `name` means: that very one, or else the only one that the disk of a Mac or of Windows takes for the
 /// same (other capitals, an accent written another way). There the agent's page worked.
 pub(crate) fn name_of(

@@ -121,6 +121,15 @@ type Answering = Pin<Box<dyn Future<Output = Answer> + Send>>;
 pub trait ArtifactHost: Send + Sync {
     /// What a request of its page gets.
     fn answer(&self, method: String, address: String) -> Answering;
+    /// Like [`ArtifactHost::answer`], forwarding an HTTP `Range` header when present.
+    fn answer_with_range(
+        &self,
+        method: String,
+        address: String,
+        _range: Option<String>,
+    ) -> Answering {
+        self.answer(method, address)
+    }
     /// Something went wrong in its page: the page's words, one line.
     fn went_wrong(&self, problem: String);
     /// Its canvas said something (a design's that is open, or a document's page).
@@ -1158,7 +1167,18 @@ impl Browser {
             ("Fetch.fulfillRequest", nothing)
         } else {
             let method = request["method"].as_str().unwrap_or_default();
-            let answer = artifact.host.answer(method.to_owned(), url.to_owned());
+            let range = request["headers"]
+                .as_object()
+                .and_then(|headers| {
+                    headers
+                        .iter()
+                        .find(|(key, _)| key.eq_ignore_ascii_case("range"))
+                        .and_then(|(_, value)| value.as_str())
+                })
+                .map(str::to_owned);
+            let answer = artifact
+                .host
+                .answer_with_range(method.to_owned(), url.to_owned(), range);
             match answer.await {
                 Answer::Response(response) => ("Fetch.fulfillRequest", fulfilled(id, &response)),
                 Answer::Library if !is_document => {

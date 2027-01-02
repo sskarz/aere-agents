@@ -1327,11 +1327,22 @@ async fn a_phone_receives_video_artifact_metadata_thumbnail_and_chunks() {
             Some(part("video.mp4", from)),
         )
         .await;
+        assert_eq!(chunk.stamp.as_deref(), Some("v2"));
         let p = chunk.part.expect("video part");
         assert_eq!((p.from, p.total), (from, clip.len() as i64));
         received.extend_from_slice(&p.data.0);
     }
     assert_eq!(received, clip);
+    // Past-end offset on a video returns Missing.
+    let past = look(
+        &mut room,
+        conn,
+        PROJECT,
+        MADE,
+        Some(part("video.mp4", clip.len() as i64 + 1)),
+    )
+    .await;
+    assert_eq!((past.state, past.part), (ArtifactState::Missing, None));
 
     // Design edits are refused on video artifacts.
     let change = change_edit(&Uuid::new_v4().to_string().to_uppercase(), "design", "v2");

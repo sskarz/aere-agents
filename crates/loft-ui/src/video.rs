@@ -65,9 +65,9 @@ pub(crate) fn player_filling(
     imp::element(key, path, true, window, cx)
 }
 
-/// Drop any cached player for `path` and release its native resources immediately.
-pub(crate) fn forget(path: &Path, cx: &mut App) {
-    imp::forget(path, cx);
+/// Drop only the cached player owned by `key` and release its native resources immediately.
+pub(crate) fn forget_key(key: &str, cx: &mut App) {
+    imp::forget_key(key, cx);
 }
 
 /// "0:07", "12:40", "1:02:05".
@@ -104,7 +104,7 @@ mod imp {
         div().into_any_element()
     }
 
-    pub(super) fn forget(_: &Path, _: &mut App) {}
+    pub(super) fn forget_key(_: &str, _: &mut App) {}
 }
 
 #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
@@ -552,7 +552,8 @@ mod imp {
         _: &mut App,
     ) -> AnyElement {
         Video {
-            id: ElementId::Name(key),
+            id: ElementId::Name(key.clone()),
+            key,
             path,
             fill,
         }
@@ -569,6 +570,7 @@ mod imp {
     /// A player's place in the window. All it does is find its [`Player`].
     struct Video {
         id: ElementId,
+        key: SharedString,
         path: PathBuf,
         fill: bool,
     }
@@ -605,10 +607,13 @@ mod imp {
                 window.window_handle().window_id().as_u64()
             );
             let known = cx.default_global::<Players>().0.get(&place).cloned();
-            let known = known.filter(|player| player.read(cx).path == self.path);
+            let known = known.filter(|player| {
+                let player = player.read(cx);
+                player.path == self.path && player.key == self.key
+            });
             let player = known.unwrap_or_else(|| {
-                let (path, fill) = (self.path.clone(), self.fill);
-                let player = cx.new(|cx| Player::new(path, fill, cx));
+                let (key, path, fill) = (self.key.clone(), self.path.clone(), self.fill);
+                let player = cx.new(|cx| Player::new(key, path, fill, cx));
                 let players = &mut cx.global_mut::<Players>().0;
                 players.insert(place, player.clone());
                 if players.len() > KEPT {
@@ -665,15 +670,15 @@ mod imp {
         }
     }
 
-    /// Drop any cached player for `path`, pausing and releasing its native handles right away.
-    pub(super) fn forget(path: &Path, cx: &mut App) {
+    /// Drop only the cached player owned by `key`, pausing and releasing its native handles right away.
+    pub(super) fn forget_key(key: &str, cx: &mut App) {
         let Some(players) = cx.try_global::<Players>() else {
             return;
         };
         let gone: Vec<(String, Entity<Player>)> = players
             .0
             .iter()
-            .filter(|(_, player)| player.read(cx).path == path)
+            .filter(|(_, player)| player.read(cx).key.as_ref() == key)
             .map(|(place, player)| (place.clone(), player.clone()))
             .collect();
         if gone.is_empty() {
@@ -699,6 +704,7 @@ mod imp {
     }
 
     pub(super) struct Player {
+        key: SharedString,
         path: PathBuf,
         /// Fills what holds it (the file viewer), or is a box in the chat.
         fill: bool,
@@ -746,9 +752,10 @@ mod imp {
         std::sync::atomic::AtomicU32::new(0x3f80_0000); // 1.0
 
     impl Player {
-        fn new(path: PathBuf, fill: bool, cx: &mut Context<Self>) -> Self {
+        fn new(key: SharedString, path: PathBuf, fill: bool, cx: &mut Context<Self>) -> Self {
             let audio = !has_extension(&path, VIDEO);
             let mut this = Self {
+                key,
                 path,
                 fill,
                 audio,

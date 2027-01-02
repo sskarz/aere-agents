@@ -1606,21 +1606,47 @@ async fn live_an_artifact_opens_and_its_agent_hears_what_went_wrong() {
 
 #[tokio::test]
 async fn video_artifacts_validate_version_comment_place_and_save() {
+    fn iso_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(size as usize);
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+    fn video_container(major: &[u8; 4], handler: &[u8; 4]) -> Vec<u8> {
+        let mut ftyp = Vec::with_capacity(12);
+        ftyp.extend_from_slice(major);
+        ftyp.extend_from_slice(&0u32.to_be_bytes());
+        ftyp.extend_from_slice(major);
+        let mut hdlr = vec![0u8; 12];
+        hdlr[8..12].copy_from_slice(handler);
+        let moov = iso_box(
+            b"moov",
+            &iso_box(b"trak", &iso_box(b"mdia", &iso_box(b"hdlr", &hdlr))),
+        );
+        let mut out = iso_box(b"ftyp", &ftyp);
+        out.extend_from_slice(&moov);
+        out
+    }
+
     let mut machine = Machine::new(rest, rest);
     let home = tempfile::tempdir().unwrap();
     let paths = loft_config::Paths::new(home.path().to_owned());
     machine.paths = Some(paths.clone());
     let lead = Lead::on(machine).await;
     let work = lead.machine.path("work");
-    let mp4 = b"\x00\x00\x00\x10ftypisom\x00\x00\x00\x00";
-    let mov = b"\x00\x00\x00\x10ftypqt  \x00\x00\x00\x00";
-    std::fs::write(work.join("demo.mp4"), mp4).unwrap();
-    std::fs::write(work.join("demo.mov"), mov).unwrap();
+    let mp4 = video_container(b"isom", b"vide");
+    let mov = video_container(b"qt  ", b"vide");
+    let audio_only = video_container(b"isom", b"soun");
+    std::fs::write(work.join("demo.mp4"), &mp4).unwrap();
+    std::fs::write(work.join("demo.mov"), &mov).unwrap();
+    std::fs::write(work.join("audio.mp4"), &audio_only).unwrap();
     std::fs::write(work.join("fake.mp4"), b"not a video").unwrap();
-    std::fs::write(lead.machine.path("outside.mp4"), mp4).unwrap();
+    std::fs::write(lead.machine.path("outside.mp4"), &mp4).unwrap();
 
     let mate = lead.mate();
-    // Refuses content, fake bytes, and outside path.
+    // Refuses content, fake bytes, audio-only ISO BMFF, and outside path.
     let no_content = mate
         .refused(
             "create_artifact",
@@ -1635,6 +1661,16 @@ async fn video_artifacts_validate_version_comment_place_and_save() {
         )
         .await;
     assert!(bad_magic.contains("MP4, MOV or WebM"), "{bad_magic}");
+    let no_video_track = mate
+        .refused(
+            "create_artifact",
+            json!({ "title": "Audio", "kind": "video", "path": "audio.mp4" }),
+        )
+        .await;
+    assert!(
+        no_video_track.contains("MP4, MOV or WebM"),
+        "{no_video_track}"
+    );
     let outside = mate
         .refused(
             "create_artifact",
@@ -1687,7 +1723,7 @@ async fn video_artifacts_validate_version_comment_place_and_save() {
         .await;
     assert!(no_edit.contains("is a video"), "{no_edit}");
 
-    // Protocol metadata, comments, PlaceArtifact, SaveArtifact, and CopyArtifact refusal.
+    // Protocol metadata, comments, immutable per-version PlaceArtifact, SaveArtifact, CopyArtifact refusal, and bounded device_artifact_part.
     let items = all(lead.core(), &lead.project).await;
     let video = items.iter().find(|one| one.handle == "a1").unwrap();
     assert_eq!((video.kind, video.version), (ArtifactKind::Video, 2));
@@ -1706,18 +1742,65 @@ async fn video_artifacts_validate_version_comment_place_and_save() {
     let (_, _, comments) = whole(lead.core(), add).await;
     assert_eq!(comments[0].place, "On the video");
 
-    let Ok(Response::Text { text }) = lead
+    // Per-version immutable placement: placing v2 does not remove v1, and placing v1 again reuses it.
+    let Ok(Response::Text { text: v1_path }) = lead
+        .asks(Request::PlaceArtifact {
+            artifact_id: video.id.clone(),
+            version: 1,
+        })
+        .await
+    else {
+        panic!("expected placed v1 video path");
+    };
+    let Ok(Response::Text { text: v2_path }) = lead
         .asks(Request::PlaceArtifact {
             artifact_id: video.id.clone(),
             version: 2,
         })
         .await
     else {
-        panic!("expected placed video path");
+        panic!("expected placed v2 video path");
     };
-    let placed = PathBuf::from(text);
-    assert_eq!(placed.extension().and_then(|e| e.to_str()), Some("mov"));
-    assert_eq!(std::fs::read(&placed).unwrap(), mov);
+    let placed_v1 = PathBuf::from(&v1_path);
+    let placed_v2 = PathBuf::from(&v2_path);
+    assert_ne!(placed_v1, placed_v2);
+    assert_eq!(placed_v1.extension().and_then(|e| e.to_str()), Some("mp4"));
+    assert_eq!(placed_v2.extension().and_then(|e| e.to_str()), Some("mov"));
+    assert_eq!(std::fs::read(&placed_v1).unwrap(), mp4);
+    assert_eq!(std::fs::read(&placed_v2).unwrap(), mov);
+    let Ok(Response::Text { text: v1_again }) = lead
+        .asks(Request::PlaceArtifact {
+            artifact_id: video.id.clone(),
+            version: 1,
+        })
+        .await
+    else {
+        panic!("expected cached v1 video path");
+    };
+    assert_eq!(v1_again, v1_path);
+
+    // Bounded device_artifact_part reads slice without materializing full blob and preserves stamp.
+    let vid_uuid = uuid::Uuid::parse_str(video.id.as_str()).unwrap();
+    let (mime1, total1, chunk1, stamp1) = lead
+        .core()
+        .device_artifact_part(vid_uuid, 2, "video.mov".into(), 0, 16)
+        .await
+        .unwrap()
+        .unwrap();
+    let (mime2, total2, chunk2, stamp2) = lead
+        .core()
+        .device_artifact_part(vid_uuid, 2, "video.mov".into(), 16, 16)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (mime1.as_str(), mime2.as_str()),
+        ("video/quicktime", "video/quicktime")
+    );
+    assert_eq!((total1, total2), (mov.len() as u64, mov.len() as u64));
+    assert_eq!(stamp1, stamp2);
+    assert_eq!(chunk1.as_ref(), &mov[..16]);
+    assert_eq!(chunk2.as_ref(), &mov[16..32]);
 
     let saved_to = home.path().join("export.mov");
     assert!(lead.saved(video, ArtifactFormat::Video, &saved_to).await);

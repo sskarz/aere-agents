@@ -19,7 +19,7 @@ use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use uuid::Uuid;
 
 use crate::chat::wire_id;
-use crate::engine::{Engine, MadeThing, ServedFile};
+use crate::engine::{Engine, MadeThing, ServedFile, ServedPart};
 use crate::jobs::{CANT_DO, Problem};
 use crate::text::one_line;
 
@@ -29,8 +29,8 @@ const MAX_TITLE: usize = 80;
 const MAX_NAME_BYTES: usize = 1_024;
 /// One is 480 by 300, and the engine gives none that is larger than this.
 const MAX_PICTURE_BYTES: usize = 200 * 1_024;
-/// Files that a phone gets in parts, so that each part is of the same bytes. Fits a 50 MB video artifact.
-const MAX_SERVED_BYTES: usize = 64 * 1_024 * 1_024;
+/// Files that a phone gets in parts, so that each part is of the same bytes. No single one is larger.
+const MAX_SERVED_BYTES: usize = 32 * 1_024 * 1_024;
 const SERVED_TIME: Duration = Duration::from_secs(60);
 
 type Key = (Uuid, u32, String, String);
@@ -218,6 +218,9 @@ async fn give(
     else {
         return missing();
     };
+    if thing.kind == ArtifactKind::Video {
+        return give_part(engine, id, version, &stamp, part, from as u64).await;
+    }
     let key = (id, version, part.file.clone(), stamp.clone());
     let known = lock(served).get(&key, now);
     let file = match known {
@@ -278,6 +281,70 @@ async fn give(
     Ok(Artifact {
         part: Some(part),
         stamp: Some(file.stamp),
+        ..Artifact::new(ArtifactState::Here)
+    })
+}
+
+/// Slice a whole [`ServedFile`] into one bounded [`ServedPart`] for engines that only implement `artifact_file`.
+pub(crate) fn slice_whole(whole: ServedFile, from: u64, max_len: usize) -> ServedPart {
+    let total = whole.data.len() as u64;
+    let data = usize::try_from(from)
+        .ok()
+        .and_then(|start| whole.data.get(start..))
+        .map(|rest| rest[..rest.len().min(max_len)].to_vec())
+        .unwrap_or_default();
+    ServedPart {
+        mime: whole.mime,
+        total,
+        data: Arc::from(data),
+        stamp: whole.stamp,
+    }
+}
+
+/// Serve one bounded slice of a video artifact directly from storage without caching or reading the whole file.
+async fn give_part(
+    engine: &dyn Engine,
+    id: Uuid,
+    version: u32,
+    stamp: &str,
+    part: &ArtifactAskPart,
+    from: u64,
+) -> Result<Artifact, ErrorBody> {
+    let missing = || Ok(Artifact::new(ArtifactState::Missing));
+    let Some(slice) = engine
+        .artifact_part(id, version, part.file.clone(), from, MAX_PART_BYTES)
+        .await?
+    else {
+        return match engine.artifact(id).await? {
+            None => Ok(Artifact::new(ArtifactState::Gone)),
+            Some(current) => {
+                let is_still = current
+                    .versions
+                    .iter()
+                    .any(|one| one.version == version && one.stamp == stamp);
+                if !is_still {
+                    Ok(Artifact::new(ArtifactState::Later))
+                } else {
+                    missing()
+                }
+            }
+        };
+    };
+    if slice.stamp != stamp {
+        return Ok(Artifact::new(ArtifactState::Later));
+    }
+    if from > slice.total {
+        return missing();
+    }
+    let part = ArtifactPart {
+        from: part.from,
+        total: slice.total as i64,
+        kind: slice.mime,
+        data: Bytes(slice.data.to_vec()),
+    };
+    Ok(Artifact {
+        part: Some(part),
+        stamp: Some(slice.stamp),
         ..Artifact::new(ArtifactState::Here)
     })
 }
@@ -533,12 +600,12 @@ mod tests {
         let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
         let key = |id: Uuid, name: &str| (id, 1, name.to_owned(), "s".to_owned());
         let mut served = Served::default();
-        served.put(key(a, "1"), file(40 << 20), now);
-        served.put(key(a, "2"), file(20 << 20), now);
+        served.put(key(a, "1"), file(20 << 20), now);
+        served.put(key(a, "2"), file(10 << 20), now);
         let later = now + Duration::from_secs(30);
         assert!(served.get(&key(a, "1"), later).is_some());
         // The one asked for longest ago makes room.
-        served.put(key(b, "3"), file(10 << 20), later);
+        served.put(key(b, "3"), file(5 << 20), later);
         assert!(served.get(&key(a, "2"), later).is_none());
         assert!(served.get(&key(a, "1"), later).is_some());
         served.forget(a);
