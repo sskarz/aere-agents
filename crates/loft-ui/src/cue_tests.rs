@@ -158,3 +158,38 @@ fn the_last_answer_is_a_yes_or_a_no() {
     // One that ran out was answered by nobody.
     assert_eq!(answer(&[("expired", None)]), None);
 }
+
+#[test]
+fn loop_frame_key_quantizes_and_distinguishes_poses() {
+    let base = Seen {
+        eyes: at(-0.4, -0.1),
+        lids: 1.,
+        written: 0.5,
+        lean: 0.0,
+        dots: [0.0, 0.5, 1.0],
+    };
+    let same = Seen {
+        eyes: at(-0.401, -0.099),
+        lids: 0.9,
+        written: 0.501,
+        lean: 0.02,
+        dots: [0.01, 0.502, 0.99],
+    };
+    assert_eq!(SeenKey::of(base), SeenKey::of(same));
+
+    let blinked = Seen { lids: 0., ..base };
+    assert_ne!(SeenKey::of(base), SeenKey::of(blinked));
+
+    let moved_dots = Seen {
+        dots: [0.5, 0.5, 1.0],
+        ..base
+    };
+    assert_ne!(SeenKey::of(base), SeenKey::of(moved_dots));
+}
+
+#[test]
+fn transition_cadence_caps_automatic_frames_at_30hz() {
+    assert!((FRAME - 1. / 30.).abs() < 1e-9);
+    assert!(INTERACTIVE_FRAME < FRAME);
+    assert!(FRAME < LOOP);
+}

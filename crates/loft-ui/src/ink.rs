@@ -4,8 +4,9 @@
 use crate::theme::Palette;
 use aere_ink::{Corners, Piece, Placed};
 use gpui_kit::{
-    AnyElement, App, Bounds, Hsla, IntoElement, ParentElement as _, Pixels, Point, SharedString,
-    Styled as _, TransformationMatrix, Window, canvas, checkerboard, div, point, px, quad, size,
+    AnyElement, App, AppContext as _, Bounds, Context, ElementId, Entity, Hsla, IntoElement,
+    ParentElement as _, Pixels, Point, Render, RenderOnce, SharedString, Styled as _,
+    TransformationMatrix, Window, canvas, checkerboard, div, point, px, quad, size,
 };
 
 /// How far a sheet's shadow falls.
@@ -271,48 +272,96 @@ pub(crate) fn needs_you(p: &Palette) -> AnyElement {
 }
 
 /// Wet ink running along: an agent is at work in the chat that is open. It stands still while it waits for the person.
+#[track_caller]
 pub(crate) fn wave(runs: bool, p: &Palette) -> AnyElement {
+    let color = p.red;
+    match runs {
+        true => AnimatedWave {
+            color,
+            caller: *std::panic::Location::caller(),
+        }
+        .into_any_element(),
+        false => draw_wave(0, color),
+    }
+}
+
+fn draw_wave(step: u64, color: Hsla) -> AnyElement {
     const WIDTH: f32 = 50.;
     /// From one crest to the next.
     const CREST: f32 = 24.;
     const STEPS: u64 = 8;
-    let color = p.red;
-    let draw = move |step: u64| {
-        let along = (step % STEPS) as f32 / STEPS as f32;
-        div()
-            .relative()
-            .flex_none()
-            .w(px(WIDTH + 6.))
-            .h(px(aere_ink::WAVE.height))
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .h_full()
-                    .w(px(WIDTH))
-                    .overflow_hidden()
-                    .child(drawn(move |bounds, window, cx| {
-                        let wave = whole(&aere_ink::WAVE, -CREST * along);
-                        place(bounds.origin, &wave, color, window, cx);
-                    })),
-            )
-            // The drop at its end rides the wave.
-            .child({
-                let height = aere_ink::WAVE.height / 2.
-                    - 4.2 * ((WIDTH / CREST + along) * std::f32::consts::TAU).sin();
-                div()
-                    .absolute()
-                    .left(px(WIDTH - 2.5))
-                    .top(px(height - 2.8))
-                    .size(px(5.6))
-                    .rounded_full()
-                    .bg(color)
+    let along = (step % STEPS) as f32 / STEPS as f32;
+    div()
+        .relative()
+        .flex_none()
+        .w(px(WIDTH + 6.))
+        .h(px(aere_ink::WAVE.height))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .h_full()
+                .w(px(WIDTH))
+                .overflow_hidden()
+                .child(drawn(move |bounds, window, cx| {
+                    let wave = whole(&aere_ink::WAVE, -CREST * along);
+                    place(bounds.origin, &wave, color, window, cx);
+                })),
+        )
+        // The drop at its end rides the wave.
+        .child({
+            let height = aere_ink::WAVE.height / 2.
+                - 4.2 * ((WIDTH / CREST + along) * std::f32::consts::TAU).sin();
+            div()
+                .absolute()
+                .left(px(WIDTH - 2.5))
+                .top(px(height - 2.8))
+                .size(px(5.6))
+                .rounded_full()
+                .bg(color)
+        })
+        .into_any_element()
+}
+
+struct WaveView {
+    color: Hsla,
+}
+
+impl Render for WaveView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let color = self.color;
+        crate::spinner::stepping(move |step| draw_wave(step, color))
+    }
+}
+
+#[derive(IntoElement)]
+struct AnimatedWave {
+    color: Hsla,
+    caller: std::panic::Location<'static>,
+}
+
+impl RenderOnce for AnimatedWave {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let color = self.color;
+        // Isolate the animated wave into its own view entity without registering a parent
+        // observer, so `spinner::Clock` notifies only this tiny view instead of `WorkspaceView`.
+        window.with_global_id(ElementId::CodeLocation(self.caller), |id, window| {
+            window.with_element_state(id, |state: Option<Entity<WaveView>>, _| {
+                let entity = match state {
+                    Some(entity) => {
+                        if entity.read(cx).color != color {
+                            entity.update(cx, |view, cx| {
+                                view.color = color;
+                                cx.notify();
+                            });
+                        }
+                        entity
+                    }
+                    None => cx.new(|_| WaveView { color }),
+                };
+                (entity.clone(), entity)
             })
-            .into_any_element()
-    };
-    match runs {
-        true => crate::spinner::stepping(draw).into_any_element(),
-        false => draw(0),
+        })
     }
 }
