@@ -232,6 +232,10 @@ fn remove_marker(state_file: &Path) {
 /// Moves `from` back to `to` only when `to` is free, atomically, so a newer
 /// entry that arrived at the original path is never replaced.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+#[allow(
+    unsafe_code,
+    reason = "no-replace rename has no safe wrapper in the libc crate"
+)]
 fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
@@ -246,6 +250,7 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     let from = cstring(from)?;
     let to = cstring(to)?;
     #[cfg(target_os = "macos")]
+    // SAFETY: both paths are live NUL-terminated C strings and the flag is valid for renameatx_np.
     let result = unsafe {
         libc::renameatx_np(
             libc::AT_FDCWD,
@@ -256,6 +261,7 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
         )
     };
     #[cfg(target_os = "linux")]
+    // SAFETY: both paths are live NUL-terminated C strings; renameat2 takes no other pointers.
     let result = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
@@ -699,6 +705,7 @@ mod tests {
         assert!(marker_at(&state).is_none());
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn restoring_never_replaces_a_replacement_directory() {
         let dir = tempfile::tempdir().unwrap();
