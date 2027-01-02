@@ -19,7 +19,11 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 /// A fresh id for one installed entry, so a replacement can't share its name
 /// or nonce.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(
+    all(target_os = "macos", not(test)),
+    target_os = "linux",
+    target_os = "windows"
+))]
 fn install_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -36,7 +40,7 @@ fn install_id() -> String {
 pub(super) fn launched_at_login() -> bool {
     #[cfg(all(target_os = "macos", not(test)))]
     {
-        system::launched_at_login()
+        macos::launched_at_login()
     }
     #[cfg(not(all(target_os = "macos", not(test))))]
     {
@@ -44,137 +48,8 @@ pub(super) fn launched_at_login() -> bool {
     }
 }
 
-/// The computer's own login item service.
 #[cfg(all(target_os = "macos", not(test)))]
-mod system {
-    #![expect(
-        unsafe_code,
-        reason = "SMAppService and NSAppleEventManager have no safe wrapper among our dependencies"
-    )]
-
-    use super::hex_encode;
-    use crate::login::{Installed, Presence, Removal, Service};
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyObject, Bool};
-    use objc2::{class, msg_send};
-    use objc2_foundation::NSError;
-    use std::io;
-
-    #[link(name = "ServiceManagement", kind = "framework")]
-    unsafe extern "C" {}
-
-    pub struct System;
-
-    const LEGACY_TOKEN: &str = "macos-main-app";
-    const NOT_REGISTERED: isize = 0;
-    const ENABLED: isize = 1;
-    const REQUIRES_APPROVAL: isize = 2;
-    const NOT_FOUND: isize = 3;
-
-    fn main_service() -> io::Result<Retained<AnyObject>> {
-        // SAFETY: `SMAppService.mainAppService` exists on macOS 13+ and returns a retained object.
-        let service: Option<Retained<AnyObject>> =
-            unsafe { msg_send![class!(SMAppService), mainAppService] };
-        service.ok_or_else(|| io::Error::other("the login item service isn't available"))
-    }
-
-    fn status() -> io::Result<isize> {
-        let service = main_service()?;
-        // SAFETY: `status` returns an integer status for the main app service.
-        Ok(unsafe { msg_send![&*service, status] })
-    }
-
-    /// The app this entry belongs to: its executable path, so a registration
-    /// from another copy doesn't match.
-    fn app_token() -> io::Result<String> {
-        let exe = std::env::current_exe()?;
-        let bytes: Vec<u8> = exe.as_os_str().as_encoded_bytes().to_vec();
-        Ok(format!("macos-v2:{}", hex_encode(&bytes)))
-    }
-
-    impl Service for System {
-        fn presence(&self) -> io::Result<Presence> {
-            match status()? {
-                NOT_REGISTERED | NOT_FOUND => Ok(Presence::Absent),
-                ENABLED | REQUIRES_APPROVAL => Ok(Presence::Present),
-                other => Err(io::Error::other(format!(
-                    "unknown login item status {other}"
-                ))),
-            }
-        }
-
-        fn turn_on(&self) -> io::Result<Installed> {
-            if self.presence()? == Presence::Present {
-                return Ok(Installed::AlreadyThere);
-            }
-            let service = main_service()?;
-            let mut error: *mut NSError = std::ptr::null_mut();
-            let place: *mut *mut NSError = &raw mut error;
-            // SAFETY: `registerAndReturnError:` takes an optional NSError out-parameter and returns BOOL.
-            let ok: Bool = unsafe { msg_send![&*service, registerAndReturnError: place] };
-            if ok.as_bool() {
-                Ok(Installed::Created(app_token()?))
-            } else {
-                Err(io::Error::other("macOS refused the login item"))
-            }
-        }
-
-        fn turn_off(&self, token: &str) -> io::Result<Removal> {
-            let is_legacy = token.is_empty() || token == LEGACY_TOKEN;
-            if !is_legacy && token != app_token()? {
-                return Ok(Removal::NotOurs);
-            }
-            if self.presence()? == Presence::Absent {
-                return Ok(Removal::AlreadyGone);
-            }
-            let service = main_service()?;
-            let mut error: *mut NSError = std::ptr::null_mut();
-            let place: *mut *mut NSError = &raw mut error;
-            // SAFETY: `unregisterAndReturnError:` takes an optional NSError out-parameter and returns BOOL.
-            let ok: Bool = unsafe { msg_send![&*service, unregisterAndReturnError: place] };
-            if ok.as_bool() {
-                Ok(Removal::Removed)
-            } else {
-                Err(io::Error::other("macOS refused to remove the login item"))
-            }
-        }
-    }
-
-    /// Whether the current Apple event says macOS started us at login.
-    pub fn launched_at_login() -> bool {
-        const OPEN_APPLICATION: u32 = u32::from_be_bytes(*b"oapp");
-        const PROP_DATA: u32 = u32::from_be_bytes(*b"prdt");
-        const LOGIN_ITEM: u32 = u32::from_be_bytes(*b"lgit");
-        // SAFETY: both are AppKit/Foundation singletons; the descriptors are retained.
-        let event: Option<Retained<AnyObject>> = unsafe {
-            let manager: Option<Retained<AnyObject>> =
-                msg_send![class!(NSAppleEventManager), sharedAppleEventManager];
-            let Some(manager) = manager else {
-                return false;
-            };
-            msg_send![&*manager, currentAppleEvent]
-        };
-        let Some(event) = event else {
-            return false;
-        };
-        // SAFETY: `eventID` and `paramDescriptorForKeyword:` are NSAppleEventDescriptor's own accessors.
-        let (id, param): (u32, Option<Retained<AnyObject>>) = unsafe {
-            (
-                msg_send![&*event, eventID],
-                msg_send![&*event, paramDescriptorForKeyword: PROP_DATA],
-            )
-        };
-        if id != OPEN_APPLICATION {
-            return false;
-        }
-        let Some(param) = param else {
-            return false;
-        };
-        // SAFETY: `enumCodeValue` returns the descriptor's OSType.
-        let code: u32 = unsafe { msg_send![&*param, enumCodeValue] };
-        code == LOGIN_ITEM
-    }
-}
+mod macos;
 
 #[cfg(target_os = "linux")]
 mod system {
@@ -280,12 +155,13 @@ mod system {
         ))
     }
 
-    fn restore_aside(aside: &Path, path: &Path) {
-        if let Err(err) = std::fs::hard_link(aside, path) {
-            tracing::warn!(%err, "login item moved aside wasn't restored");
-            return;
+    fn restore_aside(aside: &Path, path: &Path) -> io::Result<()> {
+        std::fs::hard_link(aside, path)?;
+        match std::fs::remove_file(aside) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
         }
-        let _ = std::fs::remove_file(aside);
     }
 
     fn read_regular(path: &Path) -> io::Result<Option<(Metadata, Vec<u8>)>> {
@@ -315,10 +191,20 @@ mod system {
     /// Moves the entry aside, verifies it is still the one whose identity and
     /// contents are expected, and only then deletes it. A replacement is put
     /// back where it was.
-    fn remove_owned(
-        path: &Path,
-        verify: impl FnOnce(&Metadata, &[u8]) -> bool,
-    ) -> io::Result<Removal> {
+    fn remove_owned(path: &Path, verify: impl Fn(&Metadata, &[u8]) -> bool) -> io::Result<Removal> {
+        // Check the path without moving it first: foreign directories,
+        // symlinks and non-regular files are never displaced.
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if !meta.file_type().is_file() => return Ok(Removal::NotOurs),
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Removal::AlreadyGone),
+            Err(err) => return Err(err),
+        }
+        match read_regular(path)? {
+            Some((meta, bytes)) if verify(&meta, &bytes) => {}
+            Some(_) => return Ok(Removal::NotOurs),
+            None => return Ok(Removal::AlreadyGone),
+        }
         let Some(aside) = move_aside(path)? else {
             return Ok(Removal::AlreadyGone);
         };
@@ -326,13 +212,20 @@ mod system {
             Ok(Some((meta, bytes))) => verify(&meta, &bytes),
             Ok(None) => false,
             Err(err) => {
-                restore_aside(&aside, path);
+                restore_aside(&aside, path)?;
                 return Err(err);
             }
         };
         if !ours {
-            restore_aside(&aside, path);
-            return Ok(Removal::NotOurs);
+            // A foreign entry raced in between the check and the move: put it
+            // back, and report an error (never success) if it can't be.
+            return match restore_aside(&aside, path) {
+                Ok(()) => Ok(Removal::NotOurs),
+                Err(err) => Err(io::Error::new(
+                    err.kind(),
+                    format!("a foreign login item couldn't be put back: {err}"),
+                )),
+            };
         }
         match std::fs::remove_file(&aside) {
             Ok(()) => Ok(Removal::Removed),
@@ -421,17 +314,71 @@ mod system {
     use std::io;
     use std::os::windows::ffi::OsStrExt as _;
     use std::ptr;
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, WIN32_ERROR,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CommitTransaction, CreateTransaction, RollbackTransaction,
+    };
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
         REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW,
-        RegQueryValueExW, RegSetValueExW,
+        RegOpenKeyTransactedW, RegQueryValueExW, RegSetValueExW,
     };
 
     pub struct System;
 
     const SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const LEGACY_VALUE: &str = "Aere Agents";
+
+    struct Transaction {
+        handle: HANDLE,
+        done: bool,
+    }
+
+    impl Transaction {
+        fn begin() -> io::Result<Self> {
+            // SAFETY: all optional pointers are null; defaults request one transaction.
+            let handle = unsafe {
+                CreateTransaction(ptr::null_mut(), ptr::null_mut(), 0, 0, 0, 0, ptr::null())
+            };
+            if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self {
+                handle,
+                done: false,
+            })
+        }
+
+        fn commit(mut self) -> io::Result<()> {
+            // SAFETY: `self.handle` is a live transaction handle owned by self.
+            let ok = unsafe { CommitTransaction(self.handle) };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                // SAFETY: rolling back the same live handle once, then Drop closes it.
+                unsafe {
+                    RollbackTransaction(self.handle);
+                }
+                self.done = true;
+                return Err(err);
+            }
+            self.done = true;
+            Ok(())
+        }
+    }
+
+    impl Drop for Transaction {
+        fn drop(&mut self) {
+            // SAFETY: the handle is valid until closed here; uncommitted work is rolled back.
+            unsafe {
+                if !self.done {
+                    RollbackTransaction(self.handle);
+                }
+                CloseHandle(self.handle);
+            }
+        }
+    }
 
     struct Key(HKEY);
 
@@ -458,6 +405,28 @@ mod system {
         // SAFETY: `subkey` is a NUL-terminated UTF-16 string and `key` is a valid out pointer.
         let code =
             unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, access, &mut key) };
+        match code {
+            ERROR_SUCCESS => Ok(Some(Key(key))),
+            ERROR_FILE_NOT_FOUND => Ok(None),
+            other => Err(win_error(other)),
+        }
+    }
+
+    fn open_transacted(access: u32, transaction: &Transaction) -> io::Result<Option<Key>> {
+        let subkey = wide(SUBKEY);
+        let mut key: HKEY = ptr::null_mut();
+        // SAFETY: `subkey` is NUL-terminated UTF-16 and `transaction` is a live handle.
+        let code = unsafe {
+            RegOpenKeyTransactedW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                access,
+                &mut key,
+                transaction.handle,
+                ptr::null(),
+            )
+        };
         match code {
             ERROR_SUCCESS => Ok(Some(Key(key))),
             ERROR_FILE_NOT_FOUND => Ok(None),
@@ -620,32 +589,42 @@ mod system {
         }
 
         fn turn_off(&self, expected: &str) -> io::Result<Removal> {
-            let Some(key) = open(KEY_READ | KEY_SET_VALUE)? else {
-                return Ok(Removal::AlreadyGone);
-            };
-            if !expected.starts_with("v2|") {
-                let legacy = command_line(None)?;
-                if !expected.is_empty() && expected != hex_encode(&legacy) {
-                    return Ok(Removal::NotOurs);
-                }
-                let Some((kind, bytes)) = query_named(&key, LEGACY_VALUE)? else {
+            let transaction = Transaction::begin()?;
+            let removal = (|| {
+                let Some(key) = open_transacted(KEY_READ | KEY_SET_VALUE, &transaction)? else {
                     return Ok(Removal::AlreadyGone);
                 };
-                if kind != REG_SZ || bytes != legacy {
+                if !expected.starts_with("v2|") {
+                    let legacy = command_line(None)?;
+                    if !expected.is_empty() && expected != hex_encode(&legacy) {
+                        return Ok(Removal::NotOurs);
+                    }
+                    let Some((kind, bytes)) = query_named(&key, LEGACY_VALUE)? else {
+                        return Ok(Removal::AlreadyGone);
+                    };
+                    if kind != REG_SZ || bytes != legacy {
+                        return Ok(Removal::NotOurs);
+                    }
+                    return delete_named(&key, LEGACY_VALUE);
+                }
+                let Some((value, bytes_token)) = parse_token(expected) else {
+                    return Ok(Removal::NotOurs);
+                };
+                let Some((kind, bytes)) = query_named(&key, value)? else {
+                    return Ok(Removal::AlreadyGone);
+                };
+                if kind != REG_SZ || hex_encode(&bytes) != bytes_token {
                     return Ok(Removal::NotOurs);
                 }
-                return delete_named(&key, LEGACY_VALUE);
+                delete_named(&key, value)
+            })();
+            match removal {
+                Ok(removal) => {
+                    transaction.commit()?;
+                    Ok(removal)
+                }
+                Err(err) => Err(err),
             }
-            let Some((value, bytes_token)) = parse_token(expected) else {
-                return Ok(Removal::NotOurs);
-            };
-            let Some((kind, bytes)) = query_named(&key, value)? else {
-                return Ok(Removal::AlreadyGone);
-            };
-            if kind != REG_SZ || hex_encode(&bytes) != bytes_token {
-                return Ok(Removal::NotOurs);
-            }
-            delete_named(&key, value)
         }
     }
 }
@@ -675,4 +654,7 @@ mod system {
     }
 }
 
+#[cfg(all(target_os = "macos", not(test)))]
+pub use macos::System;
+#[cfg(not(all(target_os = "macos", not(test))))]
 pub use system::System;

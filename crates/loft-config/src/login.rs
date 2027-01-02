@@ -3,11 +3,11 @@
 //! `<home>/private/login-item`, with a token that identifies the entry Aere
 //! made so a replacement at the same place is never removed.
 //!
-//! macOS asks its own `SMAppService`; Linux writes an XDG autostart entry;
-//! Windows writes the per-user Run value through the registry API. All of them
-//! launch Aere Agents with `--background` (macOS's main-app login item has no
-//! arguments; the app sees `kAELaunchedAsLogInItem` instead). Elsewhere this is
-//! quietly a no-op.
+//! macOS writes a per-install LaunchAgent plist (and removes legacy
+//! `SMAppService` registrations); Linux writes an XDG autostart entry; Windows
+//! writes a per-install Run value through the registry API. All of them launch
+//! Aere Agents with `--background` (a legacy macOS login item opens the app
+//! through `kAELaunchedAsLogInItem`). Elsewhere this is quietly a no-op.
 
 use std::io;
 use std::path::Path;

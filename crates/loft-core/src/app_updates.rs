@@ -488,12 +488,15 @@ pub(crate) fn check_with(
         version: (*newest).clone(),
         version_text: (*newest_text).clone(),
     });
+    let as_of = generated.format("%Y-%m-%d").to_string();
     let check = match newest.cmp(&current_version) {
         Ordering::Greater => UpdateCheck::Available {
             version: (*newest_text).clone(),
+            as_of,
         },
         Ordering::Equal | Ordering::Less => UpdateCheck::UpToDate {
             version: current.to_owned(),
+            as_of,
         },
     };
     CheckOutcome { check, seen }
@@ -616,20 +619,23 @@ mod tests {
         assert_eq!(
             newer.check,
             UpdateCheck::Available {
-                version: "0.0.2".into()
+                version: "0.0.2".into(),
+                as_of: "2027-01-01".into(),
             }
         );
         assert!(newer.seen.is_some());
         assert_eq!(
             check(TEST_FEED, "0.0.2"),
             UpdateCheck::UpToDate {
-                version: "0.0.2".into()
+                version: "0.0.2".into(),
+                as_of: "2027-01-01".into(),
             }
         );
         assert_eq!(
             check(TEST_FEED, "0.0.3"),
             UpdateCheck::UpToDate {
-                version: "0.0.3".into()
+                version: "0.0.3".into(),
+                as_of: "2027-01-01".into(),
             }
         );
     }

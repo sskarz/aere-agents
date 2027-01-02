@@ -950,5 +950,5 @@ fn about_shows_updates_without_calling_out(cx: &mut TestAppContext) {
     assert!(app.sees("about-check-updates"));
     app.reader_presses("Check for Updates…");
     app.draws();
-    assert!(app.tree().has("You’re up to date."));
+    assert!(app.tree().has("You’re up to date as of 2027-01-01."));
 }

@@ -769,8 +769,12 @@ impl UpdateState {
         }
         match self.result.as_ref()? {
             UpdateCheck::NotChecked => None,
-            UpdateCheck::UpToDate { .. } => Some("You\u{2019}re up to date.".into()),
-            UpdateCheck::Available { version } => Some(format!("Version {version} is available.")),
+            UpdateCheck::UpToDate { as_of, .. } => {
+                Some(format!("You\u{2019}re up to date as of {as_of}."))
+            }
+            UpdateCheck::Available { version, as_of } => Some(format!(
+                "Version {version} is available (feed dated {as_of})."
+            )),
             UpdateCheck::Unavailable { message } => Some(message.clone()),
         }
     }
@@ -1916,6 +1920,7 @@ mod update_state_tests {
         state.checking = false;
         state.result = Some(UpdateCheck::UpToDate {
             version: "0.0.1".into(),
+            as_of: "2027-01-01".into(),
         });
         assert!(!state.accepts_status(status_generation));
         assert!(state.accepts_check(check_generation));
@@ -1929,12 +1934,20 @@ mod update_state_tests {
         assert_eq!(state.note(), None);
         state.result = Some(UpdateCheck::UpToDate {
             version: "0.0.1".into(),
+            as_of: "2027-01-01".into(),
         });
-        assert_eq!(state.note().as_deref(), Some("You\u{2019}re up to date."));
+        assert_eq!(
+            state.note().as_deref(),
+            Some("You\u{2019}re up to date as of 2027-01-01.")
+        );
         state.result = Some(UpdateCheck::Available {
             version: "0.0.2".into(),
+            as_of: "2027-01-01".into(),
         });
-        assert_eq!(state.note().as_deref(), Some("Version 0.0.2 is available."));
+        assert_eq!(
+            state.note().as_deref(),
+            Some("Version 0.0.2 is available (feed dated 2027-01-01).")
+        );
         state.result = Some(UpdateCheck::Unavailable {
             message: "Couldn't reach the update feed.".into(),
         });

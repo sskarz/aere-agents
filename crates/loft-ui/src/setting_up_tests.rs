@@ -112,6 +112,7 @@ impl Shown<'_> {
                     Request::CheckForUpdates { .. } => Ok(Response::UpdateCheck {
                         check: UpdateCheck::UpToDate {
                             version: env!("CARGO_PKG_VERSION").to_owned(),
+                            as_of: "2027-01-01".into(),
                         },
                     }),
                     Request::EarlierChats { harness, .. } => {

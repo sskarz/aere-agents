@@ -10,10 +10,11 @@ pub enum UpdateCheck {
     /// No check has run since the engine started.
     #[default]
     NotChecked,
-    /// This is already the newest version in the signed feed.
-    UpToDate { version: String },
-    /// The signed feed has a newer version.
-    Available { version: String },
+    /// This is already the newest version in the signed feed, as of the
+    /// feed's signed date (`YYYY-MM-DD`).
+    UpToDate { version: String, as_of: String },
+    /// The signed feed has a newer version, as of its signed date.
+    Available { version: String, as_of: String },
     /// Nothing could be checked, in words the person can read.
     Unavailable { message: String },
 }
