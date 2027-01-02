@@ -25,6 +25,7 @@ mod dom;
 mod md;
 mod opc;
 pub mod pdf;
+mod pdf_marks;
 pub mod pictures;
 mod pptx;
 pub mod scene;
@@ -265,7 +266,7 @@ pub fn load(path: &Path) -> anyhow::Result<Document> {
         .and_then(|e| e.to_str())
         .unwrap_or_default();
     let mut doc =
-        load_bytes(kind, ext, &bytes).with_context(|| format!("cannot open {}", path.display()))?;
+        load_owned(kind, ext, bytes).with_context(|| format!("cannot open {}", path.display()))?;
     // Plain-text tables carry no sheet name of their own; use the file name.
     if let Document::Spreadsheet(book) = &mut doc
         && matches!(normalize_ext(ext).as_str(), "csv" | "tsv")
@@ -292,6 +293,21 @@ pub fn load_bytes(kind: DocKind, ext: &str, bytes: &[u8]) -> anyhow::Result<Docu
         DocKind::Spreadsheet => sheets::parse(&ext, bytes).map(Document::Spreadsheet),
         DocKind::Slides => pptx::parse(bytes).map(Document::Slides),
         DocKind::Pdf => pdf::parse(bytes.to_vec()).map(Document::Pdf),
+    }));
+    match result {
+        Ok(r) => r,
+        Err(_) => bail!("the document is malformed and could not be parsed"),
+    }
+}
+
+/// Like [`load_bytes`], taking ownership of `bytes` so PDFs are not cloned.
+pub fn load_owned(kind: DocKind, ext: &str, bytes: Vec<u8>) -> anyhow::Result<Document> {
+    if kind != DocKind::Pdf {
+        return load_bytes(kind, ext, &bytes);
+    }
+    check_size(bytes.len() as u64)?;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pdf::parse(bytes).map(Document::Pdf)
     }));
     match result {
         Ok(r) => r,

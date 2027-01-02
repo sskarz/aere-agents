@@ -7,15 +7,23 @@
 //! a file does not embed are replaced by hayro's built-in ones.
 //! Password-protected files are refused.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, bail};
-use hayro::hayro_interpret::InterpreterSettings;
-use hayro::hayro_syntax::Pdf;
+use hayro::hayro_interpret::{
+    BlendMode, ClipPath, Device, DrawMode, DrawProps, Image, ImageDrawProps, InterpreterSettings,
+    SoftMask,
+};
+use hayro::hayro_syntax::{Pdf, PdfData};
 use hayro::vello_cpu::color::palette::css::WHITE;
+use hayro::vello_cpu::peniko::ImageAlphaType;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 use serde::{Deserialize, Serialize};
+
+use crate::pdf_marks::mark_and_encode;
 
 /// Files with more pages than this are cut off.
 const MAX_PAGES: usize = 20_000;
@@ -23,20 +31,34 @@ const MAX_PAGES: usize = 20_000;
 pub const MAX_PAGE_PIXELS: f32 = 8_192.;
 
 /// A PDF file, ready to have its pages drawn.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct PdfDoc {
     /// Width and height of each page in points, as shown (rotation applied).
     pub pages: Vec<(f32, f32)>,
     /// True when the file has more pages than [`pages`](Self::pages) lists.
     pub truncated: bool,
-    data: Arc<Vec<u8>>,
+    pdf: Arc<Pdf>,
+    /// Set if a malformed page panicked inside hayro (which could poison an
+    /// internal lock in `pdf`); subsequent calls fall back to a fresh parse.
+    poisoned: Arc<AtomicBool>,
+}
+
+impl PartialEq for PdfDoc {
+    fn eq(&self, other: &Self) -> bool {
+        let a: &[u8] = self.pdf.data().as_ref();
+        let b: &[u8] = other.pdf.data().as_ref();
+        self.pages == other.pages
+            && self.truncated == other.truncated
+            && (Arc::ptr_eq(&self.pdf, &other.pdf) || a == b)
+    }
 }
 
 impl fmt::Debug for PdfDoc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let data: &[u8] = self.pdf.data().as_ref();
         f.debug_struct("PdfDoc")
             .field("pages", &self.pages.len())
-            .field("data", &format_args!("<{} bytes>", self.data.len()))
+            .field("data", &format_args!("<{} bytes>", data.len()))
             .finish()
     }
 }
@@ -57,8 +79,8 @@ impl fmt::Debug for PageImage {
     }
 }
 
-fn open(data: &Arc<Vec<u8>>) -> anyhow::Result<Pdf> {
-    Pdf::new(data.clone()).map_err(|err| match err {
+fn open(data: impl Into<PdfData>) -> anyhow::Result<Pdf> {
+    Pdf::new(data).map_err(|err| match err {
         hayro::hayro_syntax::LoadPdfError::Decryption(_) => {
             anyhow::anyhow!("the PDF is password-protected")
         }
@@ -95,14 +117,14 @@ fn images_fit(resources: &hayro::hayro_syntax::page::Resources<'_>) -> anyhow::R
                 Some(b"Image") => {
                     let side = |k: &[u8]| dict.get::<i64>(k).unwrap_or(0).max(0) as u64;
                     let mut pixels = side(b"Width").saturating_mul(side(b"Height"));
-                    let filters: Vec<Vec<u8>> = match dict.get::<Name<'_>>(b"Filter") {
-                        Some(name) => vec![name.as_ref().to_vec()],
+                    let is_jbig2 = match dict.get::<Name<'_>>(b"Filter") {
+                        Some(name) => name.as_ref() == b"JBIG2Decode",
                         None => dict
                             .get::<Array<'_>>(b"Filter")
-                            .map(|a| a.iter::<Name<'_>>().map(|n| n.as_ref().to_vec()).collect())
-                            .unwrap_or_default(),
+                            .and_then(|a| a.iter::<Name<'_>>().next())
+                            .is_some_and(|n| n.as_ref() == b"JBIG2Decode"),
                     };
-                    if filters.first().map(Vec::as_slice) == Some(b"JBIG2Decode".as_slice()) {
+                    if is_jbig2 {
                         let data = stream.raw_data();
                         let settings = hayro_jbig2::DecodeSettings { strict: false };
                         if let Ok(page) = hayro_jbig2::Page::new_embedded(&data, None, &settings) {
@@ -140,8 +162,7 @@ fn page_side(points: f32) -> f32 {
 }
 
 pub fn parse(bytes: Vec<u8>) -> anyhow::Result<PdfDoc> {
-    let data = Arc::new(bytes);
-    let pdf = open(&data)?;
+    let pdf = Arc::new(open(bytes)?);
     let all = pdf.pages();
     let pages: Vec<(f32, f32)> = all
         .iter()
@@ -157,7 +178,8 @@ pub fn parse(bytes: Vec<u8>) -> anyhow::Result<PdfDoc> {
     Ok(PdfDoc {
         truncated: all.len() > pages.len(),
         pages,
-        data,
+        pdf,
+        poisoned: Arc::new(AtomicBool::new(false)),
     })
 }
 
@@ -205,9 +227,15 @@ pub struct PageText {
 /// A page keeps at most this many spans of text.
 const MAX_SPANS: usize = 20_000;
 
+/// Text carried by one glyph: single characters avoid a heap allocation per glyph.
+enum GlyphText {
+    Char(char),
+    Many(String),
+}
+
 /// One glyph as the page draws it.
 struct Placed {
-    text: String,
+    text: GlyphText,
     /// Where it starts and ends along its baseline, and the baseline's height.
     x: f64,
     end: f64,
@@ -221,38 +249,20 @@ struct TextCollector {
     glyphs: Vec<Placed>,
 }
 
-impl<'a> hayro::hayro_interpret::Device<'a> for TextCollector {
-    fn draw_path(
-        &mut self,
-        _: &hayro::kurbo::BezPath,
-        _: hayro::hayro_interpret::DrawProps<'a>,
-        _: &hayro::hayro_interpret::DrawMode,
-    ) {
-    }
-    fn push_clip_path(&mut self, _: &hayro::hayro_interpret::ClipPath) {}
-    fn push_transparency_group(
-        &mut self,
-        _: f32,
-        _: Option<hayro::hayro_interpret::SoftMask<'a>>,
-        _: hayro::hayro_interpret::BlendMode,
-    ) {
-    }
-    fn draw_image(
-        &mut self,
-        _: hayro::hayro_interpret::Image<'a, '_>,
-        _: hayro::hayro_interpret::ImageDrawProps<'a>,
-    ) {
-    }
+impl<'a> Device<'a> for TextCollector {
+    fn draw_path(&mut self, _: &hayro::kurbo::BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+    fn push_clip_path(&mut self, _: &ClipPath) {}
+    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
+    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
     fn pop_clip(&mut self) {}
     fn pop_transparency_group(&mut self) {}
 
     fn draw_glyph_run(
         &mut self,
         run: &hayro::hayro_interpret::font::GlyphRun<'_, 'a>,
-        props: hayro::hayro_interpret::DrawProps<'a>,
-        // Text drawn invisibly is still text: it is how a scanned page
-        // carries what it says.
-        _: &hayro::hayro_interpret::DrawMode,
+        props: DrawProps<'a>,
+        // Text drawn invisibly is still text: it is how a scanned page carries what it says.
+        _: &DrawMode,
     ) {
         use hayro::hayro_interpret::font::Glyph;
         use hayro::hayro_interpret::hayro_cmap::BfString;
@@ -264,8 +274,8 @@ impl<'a> hayro::hayro_interpret::Device<'a> for TextCollector {
                 continue;
             };
             let text = match unicode {
-                BfString::Char(c) => c.to_string(),
-                BfString::String(s) => s,
+                BfString::Char(c) => GlyphText::Char(c),
+                BfString::String(s) => GlyphText::Many(s),
             };
             // Glyph space is a thousandth of the font size.
             let [a, b, c, d, e, f] = (props.transform * glyph.transform()).as_coeffs();
@@ -305,12 +315,22 @@ fn spans(glyphs: Vec<Placed>) -> Vec<TextSpan> {
     }
     impl Open {
         /// Adds a glyph's characters, sharing its width between them.
-        fn push(&mut self, text: &str, from: f64, to: f64) {
+        fn push_str(&mut self, text: &str, from: f64, to: f64) {
             let n = text.chars().count().max(1) as f64;
             for (i, _) in text.chars().enumerate() {
                 self.starts.push(from + (to - from) * i as f64 / n);
             }
             self.text.push_str(text);
+        }
+
+        fn push_glyph(&mut self, text: &GlyphText, from: f64, to: f64) {
+            match text {
+                GlyphText::Char(c) => {
+                    self.starts.push(from);
+                    self.text.push(*c);
+                }
+                GlyphText::Many(s) => self.push_str(s, from, to),
+            }
         }
     }
     let mut out = Vec::new();
@@ -356,18 +376,22 @@ fn spans(glyphs: Vec<Placed>) -> Vec<TextSpan> {
                 y: g.y,
                 size: g.size,
             };
-            o.push(&g.text, g.x, g.end.max(g.x));
+            o.push_glyph(&g.text, g.x, g.end.max(g.x));
             open = Some(o);
             continue;
         }
         if let Some(o) = &mut open {
             // A gap the width of a space is one, where the page wrote none.
-            if g.x - o.end > o.size * 0.18 && !o.text.ends_with(' ') && !g.text.starts_with(' ') {
+            let starts_space = match &g.text {
+                GlyphText::Char(c) => *c == ' ',
+                GlyphText::Many(s) => s.starts_with(' '),
+            };
+            if g.x - o.end > o.size * 0.18 && !o.text.ends_with(' ') && !starts_space {
                 let from = o.end;
-                o.push(" ", from, g.x);
+                o.push_str(" ", from, g.x);
             }
             let from = g.x.max(o.starts.last().copied().unwrap_or(g.x));
-            o.push(&g.text, from, g.end.max(from));
+            o.push_glyph(&g.text, from, g.end.max(from));
             o.end = o.end.max(g.end);
         }
     }
@@ -387,138 +411,285 @@ pub struct Pin {
     pub area: Option<[f32; 4]>,
 }
 
+fn draw_page<'a>(
+    pdf: &'a Pdf,
+    cache: &RenderCache<'a>,
+    index: usize,
+    scale: f32,
+) -> anyhow::Result<hayro::vello_cpu::Pixmap> {
+    let page = pdf.pages().get(index).context("no such page")?;
+    images_fit(page.resources())?;
+    Ok(hayro::render(
+        page,
+        cache,
+        &InterpreterSettings::default(),
+        &RenderSettings::default(),
+        &PixmapSettings {
+            x_scale: scale,
+            y_scale: scale,
+            bg_color: WHITE,
+        },
+    ))
+}
+
+fn read_page_text(
+    pdf: &Pdf,
+    index: usize,
+    page_of: &mut Option<HashMap<u32, usize>>,
+) -> anyhow::Result<PageText> {
+    use hayro::hayro_interpret::util::TransformExt as _;
+    use hayro::hayro_interpret::{Context, InterpreterCache, interpret_page};
+    use hayro::hayro_syntax::object::{Array, Dict, MaybeRef, Name, Rect, String as PdfString};
+
+    let page = pdf.pages().get(index).context("no such page")?;
+    // Points from the page's top left, as it is shown.
+    let to_page = page.initial_transform(true).to_kurbo();
+    let (w, h) = page.render_dimensions();
+    let cache = InterpreterCache::new();
+    let mut context = Context::new(
+        to_page,
+        hayro::kurbo::Rect::new(0., 0., w as f64, h as f64),
+        &cache,
+        page.xref(),
+        InterpreterSettings::default(),
+    );
+    let mut collector = TextCollector::default();
+    interpret_page(page, &mut context, &mut collector);
+
+    let mut links = Vec::new();
+    for annot in page
+        .raw()
+        .get::<Array<'_>>(&b"Annots"[..])
+        .into_iter()
+        .flat_map(|a| a.iter::<Dict<'_>>().collect::<Vec<_>>())
+        .take(2_000)
+    {
+        let is_link = annot
+            .get::<Name<'_>>(&b"Subtype"[..])
+            .is_some_and(|n| &*n == b"Link");
+        let Some(rect) = annot.get::<Rect>(&b"Rect"[..]).filter(|_| is_link) else {
+            continue;
+        };
+        let action = annot.get::<Dict<'_>>(&b"A"[..]);
+        let url = action
+            .as_ref()
+            .and_then(|a| a.get::<PdfString<'_>>(&b"URI"[..]))
+            .map(|u| String::from_utf8_lossy(u.as_bytes()).trim().to_string())
+            .and_then(|u| crate::docx::safe_url(&u))
+            .map(LinkTo::Url);
+        // Or a place in this document: build the page-number index lazily so
+        // pages without internal links don't scan all pages of a large PDF.
+        let to = url.or_else(|| {
+            let dest = annot
+                .get::<Array<'_>>(&b"Dest"[..])
+                .or_else(|| action.as_ref()?.get::<Array<'_>>(&b"D"[..]))?;
+            let obj = match dest.raw_iter().next()? {
+                MaybeRef::Ref(r) => r.obj_number,
+                MaybeRef::NotRef(_) => return None,
+            };
+            let map = page_of.get_or_insert_with(|| {
+                pdf.pages()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| Some((p.raw().obj_id()?.obj_number, i)))
+                    .collect()
+            });
+            map.get(&obj).copied().map(LinkTo::Page)
+        });
+        let Some(to) = to else {
+            continue;
+        };
+        let a = to_page * hayro::kurbo::Point::new(rect.x0, rect.y0);
+        let b = to_page * hayro::kurbo::Point::new(rect.x1, rect.y1);
+        links.push(Link {
+            x: a.x.min(b.x) as f32,
+            y: a.y.min(b.y) as f32,
+            w: (a.x - b.x).abs() as f32,
+            h: (a.y - b.y).abs() as f32,
+            to,
+        });
+    }
+    Ok(PageText {
+        spans: spans(collector.glyphs),
+        links,
+    })
+}
+
+fn pixmap_to_page_image(pixmap: hayro::vello_cpu::Pixmap) -> PageImage {
+    let (width, height) = (pixmap.width() as u32, pixmap.height() as u32);
+    // Opaque WHITE background: premultiplied RGBA equals straight RGBA (zero copy).
+    let rgba = pixmap.take_rgba8(ImageAlphaType::AlphaPremultiplied);
+    PageImage {
+        width,
+        height,
+        rgba,
+    }
+}
+
+fn with_fresh_or_cached<T>(
+    doc: &PdfDoc,
+    err: &'static str,
+    f: impl FnOnce(&Pdf) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let fresh = doc.poisoned.load(Ordering::Relaxed);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let owned;
+        let pdf: &Pdf = if fresh {
+            owned = open(doc.pdf.data().clone())?;
+            &owned
+        } else {
+            &doc.pdf
+        };
+        f(pdf)
+    })) {
+        Ok(res) => res,
+        Err(_) => {
+            doc.poisoned.store(true, Ordering::Relaxed);
+            bail!("{err}")
+        }
+    }
+}
+
+/// Reset hayro's `RenderCache` after this many rendered pages or cumulative
+/// rendered pixels so long PDFs with distinct per-page resources cannot grow
+/// retained memory without bound inside the reader subprocess.
+const MAX_CACHED_RENDERS: usize = 16;
+const MAX_CACHED_PIXELS: u64 = 64_000_000;
+
+/// Single-threaded rendering session for a [`PdfDoc`]: reuses hayro's font,
+/// glyph and outline cache (within a bounded budget) and the internal-link
+/// page map across pages.
+pub struct PdfSession<'a> {
+    doc: &'a PdfDoc,
+    cache: RenderCache<'a>,
+    cached_renders: usize,
+    cached_pixels: u64,
+    page_of: Option<HashMap<u32, usize>>,
+}
+
+impl<'a> PdfSession<'a> {
+    fn reset_cache(&mut self) {
+        self.cache = RenderCache::new();
+        self.cached_renders = 0;
+        self.cached_pixels = 0;
+    }
+
+    fn draw(&mut self, index: usize, scale: f32) -> anyhow::Result<hayro::vello_cpu::Pixmap> {
+        if self.doc.poisoned.load(Ordering::Relaxed) {
+            return self.doc.draw(index, scale);
+        }
+        let scale = match self.doc.clamped_scale(index, scale) {
+            Ok(scale) => scale,
+            Err(err) => {
+                self.reset_cache();
+                return Err(err);
+            }
+        };
+        if self.cached_renders >= MAX_CACHED_RENDERS || self.cached_pixels >= MAX_CACHED_PIXELS {
+            self.reset_cache();
+        }
+        let pdf: &'a Pdf = &self.doc.pdf;
+        let cache = &self.cache;
+        let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            draw_page(pdf, cache, index, scale)
+        })) {
+            Ok(res) => res,
+            Err(_) => {
+                self.doc.poisoned.store(true, Ordering::Relaxed);
+                self.reset_cache();
+                bail!("the page could not be drawn")
+            }
+        };
+        match res {
+            Ok(pixmap) => {
+                self.cached_renders += 1;
+                self.cached_pixels = self
+                    .cached_pixels
+                    .saturating_add(u64::from(pixmap.width()) * u64::from(pixmap.height()));
+                Ok(pixmap)
+            }
+            Err(err) => {
+                self.reset_cache();
+                Err(err)
+            }
+        }
+    }
+
+    pub fn page_text(&mut self, index: usize) -> anyhow::Result<PageText> {
+        if self.doc.poisoned.load(Ordering::Relaxed) {
+            return self.doc.page_text(index);
+        }
+        self.doc.page_text_into(index, &mut self.page_of)
+    }
+
+    pub fn render(&mut self, index: usize, scale: f32) -> anyhow::Result<PageImage> {
+        self.draw(index, scale).map(pixmap_to_page_image)
+    }
+
+    pub fn render_marked_png(
+        &mut self,
+        index: usize,
+        width: u32,
+        pins: &[Pin],
+    ) -> anyhow::Result<Vec<u8>> {
+        let &(w, _) = self.doc.pages.get(index).context("no such page")?;
+        mark_and_encode(self.draw(index, width as f32 / w)?, pins)
+    }
+}
+
 impl PdfDoc {
-    fn draw(&self, index: usize, scale: f32) -> anyhow::Result<hayro::vello_cpu::Pixmap> {
+    /// Start a single-threaded session that caches fonts, glyphs and link maps
+    /// across multiple page renders and text extractions.
+    pub fn session(&self) -> PdfSession<'_> {
+        PdfSession {
+            doc: self,
+            cache: RenderCache::new(),
+            cached_renders: 0,
+            cached_pixels: 0,
+            page_of: None,
+        }
+    }
+
+    fn clamped_scale(&self, index: usize, scale: f32) -> anyhow::Result<f32> {
         let &(w, h) = self.pages.get(index).context("no such page")?;
-        let scale = scale
+        Ok(scale
             .min(MAX_PAGE_PIXELS / w)
             .min(MAX_PAGE_PIXELS / h)
-            .max(0.01);
-        let data = self.data.clone();
+            .max(0.01))
+    }
+
+    fn draw(&self, index: usize, scale: f32) -> anyhow::Result<hayro::vello_cpu::Pixmap> {
+        let scale = self.clamped_scale(index, scale)?;
         // hayro reads whatever a file claims to be a PDF; a panic on a broken
         // one is an error here, as for the other document kinds.
-        let drawn = std::panic::catch_unwind(move || -> anyhow::Result<_> {
-            let pdf = open(&data)?;
-            let page = pdf.pages().get(index).context("no such page")?;
-            images_fit(page.resources())?;
+        with_fresh_or_cached(self, "the page could not be drawn", |pdf| {
             let cache = RenderCache::new();
-            Ok(hayro::render(
-                page,
-                &cache,
-                &InterpreterSettings::default(),
-                &RenderSettings::default(),
-                &PixmapSettings {
-                    x_scale: scale,
-                    y_scale: scale,
-                    bg_color: WHITE,
-                },
-            ))
-        });
-        match drawn {
-            Ok(pixmap) => pixmap,
-            Err(_) => bail!("the page could not be drawn"),
+            draw_page(pdf, &cache, index, scale)
+        })
+    }
+
+    fn page_text_into(
+        &self,
+        index: usize,
+        page_of: &mut Option<HashMap<u32, usize>>,
+    ) -> anyhow::Result<PageText> {
+        if index >= self.pages.len() {
+            bail!("no such page");
         }
+        with_fresh_or_cached(self, "the page's text could not be read", |pdf| {
+            read_page_text(pdf, index, page_of)
+        })
     }
 
     /// What page `index` (from 0) says and links to.
     pub fn page_text(&self, index: usize) -> anyhow::Result<PageText> {
-        use hayro::hayro_interpret::util::TransformExt as _;
-        use hayro::hayro_interpret::{Context, InterpreterCache, interpret_page};
-        use hayro::hayro_syntax::object::{Array, Dict, MaybeRef, Name, Rect, String as PdfString};
-        if index >= self.pages.len() {
-            bail!("no such page");
-        }
-        let data = self.data.clone();
-        let read = std::panic::catch_unwind(move || -> anyhow::Result<PageText> {
-            let pdf = open(&data)?;
-            let page = pdf.pages().get(index).context("no such page")?;
-            // Points from the page's top left, as it is shown.
-            let to_page = page.initial_transform(true).to_kurbo();
-            let (w, h) = page.render_dimensions();
-            let cache = InterpreterCache::new();
-            let mut context = Context::new(
-                to_page,
-                hayro::kurbo::Rect::new(0., 0., w as f64, h as f64),
-                &cache,
-                page.xref(),
-                InterpreterSettings::default(),
-            );
-            let mut collector = TextCollector::default();
-            interpret_page(page, &mut context, &mut collector);
-
-            // Pages by their object numbers, for links from one to another.
-            let page_of: std::collections::HashMap<u32, usize> = pdf
-                .pages()
-                .iter()
-                .enumerate()
-                .filter_map(|(i, p)| Some((p.raw().obj_id()?.obj_number, i)))
-                .collect();
-            let mut links = Vec::new();
-            for annot in page
-                .raw()
-                .get::<Array<'_>>(&b"Annots"[..])
-                .into_iter()
-                .flat_map(|a| a.iter::<Dict<'_>>().collect::<Vec<_>>())
-                .take(2_000)
-            {
-                let is_link = annot
-                    .get::<Name<'_>>(&b"Subtype"[..])
-                    .is_some_and(|n| &*n == b"Link");
-                let Some(rect) = annot.get::<Rect>(&b"Rect"[..]).filter(|_| is_link) else {
-                    continue;
-                };
-                let action = annot.get::<Dict<'_>>(&b"A"[..]);
-                let url = action
-                    .as_ref()
-                    .and_then(|a| a.get::<PdfString<'_>>(&b"URI"[..]))
-                    .map(|u| String::from_utf8_lossy(u.as_bytes()).trim().to_string())
-                    .and_then(|u| crate::docx::safe_url(&u))
-                    .map(LinkTo::Url);
-                // Or a place in this document: a destination whose first
-                // entry is the page it is on.
-                let page_link = || {
-                    let dest = annot
-                        .get::<Array<'_>>(&b"Dest"[..])
-                        .or_else(|| action.as_ref()?.get::<Array<'_>>(&b"D"[..]))?;
-                    match dest.raw_iter().next()? {
-                        MaybeRef::Ref(r) => page_of.get(&r.obj_number).copied(),
-                        MaybeRef::NotRef(_) => None,
-                    }
-                    .map(LinkTo::Page)
-                };
-                let Some(to) = url.or_else(page_link) else {
-                    continue;
-                };
-                let a = to_page * hayro::kurbo::Point::new(rect.x0, rect.y0);
-                let b = to_page * hayro::kurbo::Point::new(rect.x1, rect.y1);
-                links.push(Link {
-                    x: a.x.min(b.x) as f32,
-                    y: a.y.min(b.y) as f32,
-                    w: (a.x - b.x).abs() as f32,
-                    h: (a.y - b.y).abs() as f32,
-                    to,
-                });
-            }
-            Ok(PageText {
-                spans: spans(collector.glyphs),
-                links,
-            })
-        });
-        match read {
-            Ok(text) => text,
-            Err(_) => bail!("the page's text could not be read"),
-        }
+        self.page_text_into(index, &mut None)
     }
 
     /// Draws page `index` (from 0) at `scale` pixels per point. The scale is
     /// lowered when the page would come out larger than [`MAX_PAGE_PIXELS`].
     pub fn render(&self, index: usize, scale: f32) -> anyhow::Result<PageImage> {
-        let pixmap = self.draw(index, scale)?;
-        Ok(PageImage {
-            width: pixmap.width() as u32,
-            height: pixmap.height() as u32,
-            rgba: pixmap.data_as_u8_slice().to_vec(),
-        })
+        self.draw(index, scale).map(pixmap_to_page_image)
     }
 
     /// Page `index` as a PNG `width` pixels wide with `pins` drawn on it: a
@@ -530,124 +701,50 @@ impl PdfDoc {
         pins: &[Pin],
     ) -> anyhow::Result<Vec<u8>> {
         let &(w, _) = self.pages.get(index).context("no such page")?;
-        let mut pixmap = self.draw(index, width as f32 / w)?;
-        let (pw, ph) = (pixmap.width() as usize, pixmap.height() as usize);
-        let radius = (pw as f32 / 60.).clamp(9., 22.);
-        let buf = pixmap.data_as_u8_slice_mut();
-        for pin in pins {
-            if let Some([x, y, w, h]) = pin.area {
-                let (x0, y0) = (x.clamp(0., 1.) * pw as f32, y.clamp(0., 1.) * ph as f32);
-                let x1 = (x + w).clamp(0., 1.) * pw as f32;
-                let y1 = (y + h).clamp(0., 1.) * ph as f32;
-                draw_outline(buf, (pw, ph), (x0, y0, x1, y1), (radius * 0.22).max(2.));
-            }
-        }
-        for pin in pins {
-            let cx = pin.x.clamp(0., 1.) * pw as f32;
-            let cy = pin.y.clamp(0., 1.) * ph as f32;
-            draw_pin(buf, (pw, ph), (cx, cy), radius, pin.n);
-        }
-        pixmap.into_png().context("cannot encode the page picture")
-    }
-}
-
-/// The pin's colour: a red that shows on paper and on dark pages alike.
-const PIN: [u8; 3] = [0xE5, 0x3E, 0x3E];
-
-/// Digits 0–9, five rows of three bits each, top row first.
-const DIGITS: [[u8; 5]; 10] = [
-    [0b111, 0b101, 0b101, 0b101, 0b111],
-    [0b010, 0b110, 0b010, 0b010, 0b111],
-    [0b111, 0b001, 0b111, 0b100, 0b111],
-    [0b111, 0b001, 0b111, 0b001, 0b111],
-    [0b101, 0b101, 0b111, 0b001, 0b001],
-    [0b111, 0b100, 0b111, 0b001, 0b111],
-    [0b111, 0b100, 0b111, 0b101, 0b111],
-    [0b111, 0b001, 0b010, 0b010, 0b010],
-    [0b111, 0b101, 0b111, 0b101, 0b111],
-    [0b111, 0b101, 0b111, 0b001, 0b111],
-];
-
-/// A rectangle's outline `thick` pixels wide in the pin's colour, onto opaque
-/// RGBA.
-fn draw_outline(
-    buf: &mut [u8],
-    (w, h): (usize, usize),
-    (x0, y0, x1, y1): (f32, f32, f32, f32),
-    thick: f32,
-) {
-    let t = thick.round().max(1.) as i64;
-    let (x0, y0) = (x0.round() as i64, y0.round() as i64);
-    let (x1, y1) = (x1.round() as i64, y1.round() as i64);
-    for y in y0..=y1 {
-        for x in x0..=x1 {
-            let on_edge = x < x0 + t || x > x1 - t || y < y0 + t || y > y1 - t;
-            if !on_edge || x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
-                continue;
-            }
-            let i = (y as usize * w + x as usize) * 4;
-            if let Some(px) = buf.get_mut(i..i + 4) {
-                px[..3].copy_from_slice(&PIN);
-                px[3] = 255;
-            }
-        }
-    }
-}
-
-/// A filled disc with a white rim and the number in white, onto opaque RGBA.
-fn draw_pin(buf: &mut [u8], (w, h): (usize, usize), (cx, cy): (f32, f32), r: f32, n: u32) {
-    let mut put = |x: i64, y: i64, rgb: [u8; 3], cover: f32| {
-        if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 || cover <= 0. {
-            return;
-        }
-        let i = (y as usize * w + x as usize) * 4;
-        let Some(px) = buf.get_mut(i..i + 4) else {
-            return;
-        };
-        let a = cover.min(1.);
-        for c in 0..3 {
-            px[c] = (px[c] as f32 * (1. - a) + rgb[c] as f32 * a).round() as u8;
-        }
-        px[3] = 255;
-    };
-    let rim = (r * 0.14).max(1.5);
-    let reach = (r + rim + 1.).ceil() as i64;
-    for dy in -reach..=reach {
-        for dx in -reach..=reach {
-            let (x, y) = (cx.floor() as i64 + dx, cy.floor() as i64 + dy);
-            let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
-            // White out to the rim, then the disc over it, edges softened.
-            put(x, y, [255, 255, 255], r + rim + 0.5 - d);
-            put(x, y, PIN, r + 0.5 - d);
-        }
-    }
-    let digits: Vec<usize> = n.to_string().bytes().map(|b| (b - b'0') as usize).collect();
-    // Each digit is 3 cells wide with one cell between; fit them in the disc.
-    let cells = digits.len() * 4 - 1;
-    let cell = ((r * 1.3) / cells.max(5) as f32).max(1.);
-    let (tw, th) = (cells as f32 * cell, 5. * cell);
-    let (left, top) = (cx - tw / 2., cy - th / 2.);
-    for (i, d) in digits.iter().enumerate() {
-        for (row, bits) in DIGITS[*d].iter().enumerate() {
-            for col in 0..3 {
-                if bits & (0b100 >> col) == 0 {
-                    continue;
-                }
-                let x0 = left + (i * 4 + col) as f32 * cell;
-                let y0 = top + row as f32 * cell;
-                for y in y0.floor() as i64..(y0 + cell).ceil() as i64 {
-                    for x in x0.floor() as i64..(x0 + cell).ceil() as i64 {
-                        put(x, y, [255, 255, 255], 1.);
-                    }
-                }
-            }
-        }
+        mark_and_encode(self.draw(index, width as f32 / w)?, pins)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn minimal_pdf(pages: usize) -> Vec<u8> {
+        let mut objects = vec!["<< /Type /Catalog /Pages 2 0 R >>".to_owned()];
+        let kids: String = (0..pages).map(|i| format!("{} 0 R ", i + 3)).collect();
+        objects.push(format!("<< /Type /Pages /Kids [{kids}] /Count {pages} >>"));
+        for _ in 0..pages {
+            objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>".to_owned());
+        }
+        let mut out = "%PDF-1.4\n".to_owned();
+        let mut table = String::new();
+        for (i, obj) in objects.iter().enumerate() {
+            table.push_str(&format!("{:010} 00000 n \n", out.len()));
+            out.push_str(&format!("{} 0 obj\n{obj}\nendobj\n", i + 1));
+        }
+        let (start, size) = (out.len(), objects.len() + 1);
+        out.push_str(&format!(
+            "xref\n0 {size}\n0000000000 65535 f \n{table}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
+        ));
+        out.into_bytes()
+    }
+
+    #[test]
+    fn session_resets_cache_at_budget_and_on_error() {
+        let doc = parse(minimal_pdf(MAX_CACHED_RENDERS + 2)).unwrap();
+        let mut session = doc.session();
+        for i in 0..MAX_CACHED_RENDERS {
+            assert!(session.render(i, 1.).is_ok());
+        }
+        assert_eq!(session.cached_renders, MAX_CACHED_RENDERS);
+        // Next render exceeds the page-count budget and starts from a fresh cache.
+        assert!(session.render(MAX_CACHED_RENDERS, 1.).is_ok());
+        assert_eq!(session.cached_renders, 1);
+        // A failing render also clears the cache; subsequent renders succeed.
+        assert!(session.render(999, 1.).is_err());
+        assert_eq!(session.cached_renders, 0);
+        assert!(session.render(0, 1.).is_ok());
+    }
 
     #[test]
     fn a_page_has_a_size_that_can_be_drawn() {

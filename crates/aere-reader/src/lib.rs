@@ -45,7 +45,7 @@ mod svg;
 mod tile;
 
 #[cfg(not(target_family = "wasm"))]
-pub use memory::Memory;
+pub use memory::{Memory, release_unused};
 #[cfg(not(target_family = "wasm"))]
 pub use process::{Limits, Program, Svgs, is_reader, read_in_own_process, serve};
 
@@ -134,7 +134,7 @@ pub async fn open(kind: DocKind, ext: &str, bytes: Vec<u8>) -> anyhow::Result<Op
     if let Some(program) = process::program() {
         return program.open(kind, ext, bytes).await;
     }
-    loft_docs::load_bytes(kind, ext, &bytes).map(Opened::from)
+    loft_docs::load_owned(kind, ext, bytes).map(Opened::from)
 }
 
 /// Draw an SVG. Not for a window's own thread, as [`open`].

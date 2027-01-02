@@ -146,6 +146,15 @@ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
+## gpui-pre-apple
+
+`vendor/gpui-pre-apple` is a copy of `gpui-pre-apple` 0.3.11 (Apache-2.0,
+Zed's `gpui_apple` crate snapshot `f816e1f9263e3a8ef63c4baaa02e1441ce1c6038`,
+from https://github.com/zed-industries/zed) patched for lower Metal GPU memory
+usage and precompiled Metal shaders when `xcrun metal` / `metallib` are
+available; its `AERE.md` lists the changes and `LICENSE-APACHE` carries its
+full license notice. It is used on macOS builds only.
+
 ## Mermaid
 
 - Used in: `crates/aere-artifacts/assets/mermaid.min.js`, which draws the diagrams that agents write

@@ -1,25 +1,21 @@
 # Aere Agents app icon
 
-Final icon: **Cue**, the index card with two eyes on warm paper with a faint dot grid and a red stripe — Aere Agents' icon, taken from Aere Agents for iPhone (`phone/Aere Agents/Assets.xcassets/AppIcon.appiconset/AppIcon.png` in `aere-browser`). On this computer's icons it sits on the macOS icon grid: an 824×824 rounded tile inset 100 on a 1024 canvas (corner radius 185.4), transparent outside.
+Locked-in direction (**A · Peeking Cue**): Cue peeking up at `-6°` on warm dot-grid paper (`#FBFBF9`) with a checkered halftone shadow, heavy ink stroke (`#111111`), and Aere red rule (`#C92A2A`). Icons at `<= 32 px` use a dedicated optical small cut (no dot grid or checkerboard shadow, heavier ink stroke, wider accent rule, and larger eyes for 16–32 px legibility).
 
 | File | Use |
 |---|---|
-| `icon-1024.png` | Master, 1024×1024 RGBA with a transparent margin. Regenerate everything else from this. |
+| `generate.py` | Source generator for every icon asset below (Chrome headless + macOS `iconutil`, zero Python deps) |
+| `icon-1024.png` | macOS 1024×1024 master (824×824 Apple squircle inset 100, transparent margin) |
 | `AppIcon.icns` | macOS bundle icon (`CFBundleIconFile` = `AppIcon`), 16–512@2x |
-| `AppIcon.iconset/` | Source for the `.icns` (`iconutil -c icns AppIcon.iconset`) |
-| `aere-agents.ico` | Windows (16, 24, 32, 48, 64, 128, 256) |
-| `png/aere-agents-{16,24,32,48,64,128,256,512,1024}.png` | Linux hicolor theme, docs/README, in-app use (e.g. About window, sidebar header), web favicon |
-| `dev/` | The same icon with its red stripe turned blue, for dev bundles and `cargo run`, so they can't be taken for the installed app in the Dock |
+| `AppIcon.iconset/` | Source PNGs for `AppIcon.icns` (optical small cut at 16, 16@2x, 32) |
+| `aere-agents.ico` | Windows multi-size icon (16, 24, 32, 48, 64, 128, 256) with freeform checker shadow & ink rim |
+| `aere-agents.svg` | Scalable light icon (Linux hicolor `scalable/apps/`, docs) |
+| `aere-agents-dark.svg` | Scalable dark-mode icon |
+| `png/aere-agents-{16..1024}.png` | Linux hicolor PNGs, web favicon (`128`), in-app brand (`256`), runtime Dock icon (`512`) |
+| `dev/` | Dev build variant with blue accent stripe (`#0B74C4`) so dev builds never look like the installed app |
 
 ## Regenerate (macOS)
 
-Resize `icon-1024.png` (or `dev/icon-1024.png`) with `sips`, then:
-
 ```sh
-cd assets/icon
-for s in 16 32 128 256 512; do
-  sips -z $s $s icon-1024.png --out AppIcon.iconset/icon_${s}x${s}.png
-  sips -z $((s*2)) $((s*2)) icon-1024.png --out AppIcon.iconset/icon_${s}x${s}@2x.png
-done
-iconutil -c icns AppIcon.iconset -o AppIcon.icns
+python3 assets/icon/generate.py
 ```

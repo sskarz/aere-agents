@@ -17,7 +17,10 @@
 //!   something to show, and nothing opens by itself.
 
 use super::views::clip;
-use super::{Browser, Event, For, Page, Pages, State, bad, fit, internal, lock, metrics};
+use super::{
+    Browser, Event, For, Page, Pages, STILL_QUALITY, State, bad, fingerprint, fit, internal, lock,
+    metrics,
+};
 use crate::BusMsg;
 use aere_artifacts::{Answer, EYES_TELL, EYES_WORLD, LIBRARIES, Response, Shown, eyes_script};
 use base64::Engine as _;
@@ -106,6 +109,11 @@ const CANVAS_TELL: &str = "aereCanvasHost";
 
 /// Said of one that is closed because it doesn't answer.
 const STUCK: &str = "The artifact stopped answering.";
+/// Timeout for each pipelined page-setup wave (matches `Browser::ask`).
+const SETUP_PATIENCE: Duration = Duration::from_secs(8);
+/// Grace period for `Page.startScreencast` to deliver the first painted frame
+/// once an artifact finishes loading before taking an immediate first screenshot.
+const FIRST_FRAME_GRACE: Duration = Duration::from_millis(15);
 
 type Answering = Pin<Box<dyn Future<Output = Answer> + Send>>;
 
@@ -706,15 +714,49 @@ impl Browser {
             .await?;
         let context = id(&context, "browserContextId")?;
         let mut unused = Context(Some((self.clone(), context.clone())));
-        self.refuse_devices(json!({ "browserContextId": context }))
+        // Cancellation-safe pipelined batch: all denials and the blank target
+        // are written atomically and awaited to completion before attaching or
+        // cleaning up on failure (`unused` disposes the whole context on Err).
+        let replies = self
+            .cdp
+            .send_batch_ok(
+                vec![
+                    (
+                        "Browser.setPermission",
+                        json!({
+                            "browserContextId": context,
+                            "setting": "denied",
+                            "permission": { "name": "microphone" },
+                        }),
+                        None,
+                    ),
+                    (
+                        "Browser.setPermission",
+                        json!({
+                            "browserContextId": context,
+                            "setting": "denied",
+                            "permission": { "name": "camera" },
+                        }),
+                        None,
+                    ),
+                    (
+                        "Browser.setDownloadBehavior",
+                        json!({ "behavior": "deny", "browserContextId": context }),
+                        None,
+                    ),
+                    (
+                        "Target.createTarget",
+                        json!({ "url": "about:blank", "browserContextId": context }),
+                        None,
+                    ),
+                ],
+                super::cdp::COMMAND_TIMEOUT,
+            )
             .await?;
-        let downloads = json!({ "behavior": "deny", "browserContextId": context });
-        self.cdp
-            .send("Browser.setDownloadBehavior", downloads, None)
-            .await?;
-        let target = json!({ "url": "about:blank", "browserContextId": context });
-        let target = self.cdp.send("Target.createTarget", target, None).await?;
-        let target = id(&target, "targetId")?;
+        let target = replies
+            .get(3)
+            .ok_or_else(|| "the browser gave no targetId".to_owned())?;
+        let target = id(target, "targetId")?;
         let attach = json!({ "targetId": target, "flatten": true });
         let session = self.cdp.send("Target.attachToTarget", attach, None).await?;
         let session = id(&session, "sessionId")?;
@@ -777,37 +819,81 @@ impl Browser {
         // It goes with the page from here on.
         unused.0 = None;
         let mut opening = Closing(Some((self.clone(), page.id.clone())));
-        tokio::spawn(self.clone().replay_input(page.clone(), inputs));
-        tokio::spawn(self.clone().close_when_left(page.clone()));
+        if is_open {
+            tokio::spawn(self.clone().replay_input(page.clone(), inputs));
+            tokio::spawn(self.clone().close_when_left(page.clone()));
+        }
 
-        // `Page.enable` too.
-        self.wall_in(&page.session, page.guard()).await?;
-        let bypass = json!({ "bypass": true });
-        let eyes = json!({ "source": eyes_script(), "worldName": EYES_WORLD });
-        let tell = json!({ "name": EYES_TELL, "executionContextName": EYES_WORLD });
-        if page.artifact.as_ref().is_some_and(|it| it.is_typed_in()) {
+        // Wave 1: enable domains, request interception, auto-attach, and
+        // emulation in one cancellation-safe pipelined batch; every command is
+        // awaited to completion before Wave 2 or cleanup.
+        let is_typed_in = page.artifact.as_ref().is_some_and(|it| it.is_typed_in());
+        let s = Some(page.session.as_str());
+        self.cdp
+            .send_batch_ok(
+                vec![
+                    ("Page.enable", json!({}), s),
+                    ("Runtime.enable", json!({}), s),
+                    (
+                        "Fetch.enable",
+                        json!({ "patterns": [{ "urlPattern": "*" }] }),
+                        s,
+                    ),
+                    (
+                        "Target.setAutoAttach",
+                        json!({
+                            "autoAttach": true,
+                            "waitForDebuggerOnStart": true,
+                            "flatten": true,
+                        }),
+                        s,
+                    ),
+                    (
+                        "Network.setBypassServiceWorker",
+                        json!({ "bypass": true }),
+                        s,
+                    ),
+                    ("Emulation.setDeviceMetricsOverride", metrics(&info), s),
+                    (
+                        "Emulation.setFocusEmulationEnabled",
+                        json!({ "enabled": true }),
+                        s,
+                    ),
+                    (
+                        "Emulation.setScrollbarsHidden",
+                        json!({ "hidden": !is_open }),
+                        s,
+                    ),
+                    ("Emulation.setEmulatedMedia", look(req.is_dark), s),
+                ],
+                SETUP_PATIENCE,
+            )
+            .await?;
+
+        // Wave 2: install guard/eyes scripts and bindings once `Page.enable`
+        // and `Runtime.enable` are confirmed, before `Page.navigate` begins.
+        let mut scripts = vec![
+            (
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": page.guard(), "runImmediately": true }),
+                s,
+            ),
+            (
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": eyes_script(), "worldName": EYES_WORLD }),
+                s,
+            ),
+            (
+                "Runtime.addBinding",
+                json!({ "name": EYES_TELL, "executionContextName": EYES_WORLD }),
+                s,
+            ),
+        ];
+        if is_typed_in {
             // (Of an agent's scripts none runs in that page.)
-            let canvas = json!({ "name": CANVAS_TELL });
-            self.ask(&page, "Runtime.addBinding", canvas).await?;
+            scripts.push(("Runtime.addBinding", json!({ "name": CANVAS_TELL }), s));
         }
-        for (method, params) in [
-            ("Network.setBypassServiceWorker", bypass),
-            ("Runtime.enable", json!({})),
-            ("Runtime.addBinding", tell),
-            ("Page.addScriptToEvaluateOnNewDocument", eyes),
-            ("Emulation.setDeviceMetricsOverride", metrics(&info)),
-            (
-                "Emulation.setFocusEmulationEnabled",
-                json!({ "enabled": true }),
-            ),
-            (
-                "Emulation.setScrollbarsHidden",
-                json!({ "hidden": !is_open }),
-            ),
-            ("Emulation.setEmulatedMedia", look(req.is_dark)),
-        ] {
-            self.ask(&page, method, params).await?;
-        }
+        self.cdp.send_batch_ok(scripts, SETUP_PATIENCE).await?;
         self.go_to_artifact(&page).await?;
         if let Some(artifact) = &page.artifact {
             lock(&artifact.inner).is_set_up = true;
@@ -963,6 +1049,7 @@ impl Browser {
             "Page.frameStoppedLoading" => {
                 if params["frameId"] == page.target.as_str() && lock(&artifact.inner).is_there {
                     artifact.has_loaded.send_replace(true);
+                    self.ensure_first_artifact_frame(page);
                 }
                 return false;
             }
@@ -1137,6 +1224,60 @@ impl Browser {
             }
             Ok(Err(_)) | Err(_) => None,
         }
+    }
+
+    /// Ensure a watched, loaded artifact delivers its first frame promptly even
+    /// if Chrome's screencast doesn't emit a frame immediately after a static paint.
+    pub(super) fn ensure_first_artifact_frame(self: &Arc<Self>, page: &Arc<Page>) {
+        if page
+            .artifact
+            .as_ref()
+            .is_none_or(|a| !a.is_open || !*a.has_loaded.borrow())
+        {
+            return;
+        }
+        {
+            let mut state = lock(&page.state);
+            if state.viewers == 0 || state.frame.is_some() || state.picturing {
+                return;
+            }
+            state.picturing = true;
+        }
+        let (browser, page) = (self.clone(), page.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(FIRST_FRAME_GRACE).await;
+            let should_capture = !browser.dead.load(Ordering::Relaxed)
+                && lock(&browser.pages).contains_key(&page.id)
+                && {
+                    let state = lock(&page.state);
+                    state.viewers > 0 && state.frame.is_none()
+                };
+            if !should_capture {
+                lock(&page.state).picturing = false;
+                return;
+            }
+            let shot = browser.screenshot(&page, STILL_QUALITY).await;
+            let seq = {
+                let mut state = lock(&page.state);
+                state.picturing = false;
+                if state.frame.is_some() || state.viewers == 0 {
+                    None
+                } else if let Some(jpeg) = shot {
+                    state.last_cast = fingerprint(&jpeg);
+                    state.seq += 1;
+                    state.frame = Some(Arc::new(jpeg));
+                    Some(state.seq)
+                } else {
+                    None
+                }
+            };
+            if let Some(seq) = seq {
+                let _ = browser.bus.send(BusMsg::PageFrame {
+                    id: page.id.clone(),
+                    seq,
+                });
+            }
+        });
     }
 
     /// Wait until the page has loaded, and Aere's own view has drawn its
@@ -1356,6 +1497,14 @@ impl Page {
 }
 
 impl ArtifactPage {
+    pub(super) fn is_open(&self) -> bool {
+        self.is_open
+    }
+
+    pub(super) fn has_loaded(&self) -> bool {
+        *self.has_loaded.borrow()
+    }
+
     fn is_canvas(&self) -> bool {
         self.shown.is_canvas()
     }

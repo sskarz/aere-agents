@@ -18,7 +18,8 @@ if [ "${1:-install}" = "uninstall" ]; then
   rm -rf "$dest"
   rm -f "$prefix/bin/$APP_EXECUTABLE" "$prefix/bin/$APP_DAEMON"
   rm -f "$prefix/share/applications/$APP_BUNDLE_ID.desktop"
-  for icon in "$prefix"/share/icons/hicolor/*/apps/"$APP_BUNDLE_ID".png; do
+  for icon in "$prefix"/share/icons/hicolor/*/apps/"$APP_BUNDLE_ID".png \
+    "$prefix/share/icons/hicolor/scalable/apps/$APP_BUNDLE_ID.svg"; do
     [ -e "$icon" ] && rm -f "$icon"
   done
   if [ -n "${APP_DATA_DIR:-}" ]; then
@@ -57,6 +58,11 @@ for icon in "$here"/share/icons/hicolor/*/apps/"$APP_BUNDLE_ID".png; do
   mkdir -p "$prefix/share/icons/hicolor/$size/apps"
   cp "$icon" "$prefix/share/icons/hicolor/$size/apps/"
 done
+if [ -f "$here/share/icons/hicolor/scalable/apps/$APP_BUNDLE_ID.svg" ]; then
+  mkdir -p "$prefix/share/icons/hicolor/scalable/apps"
+  cp "$here/share/icons/hicolor/scalable/apps/$APP_BUNDLE_ID.svg" \
+    "$prefix/share/icons/hicolor/scalable/apps/$APP_BUNDLE_ID.svg"
+fi
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$prefix/share/applications" 2>/dev/null || true
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q "$prefix/share/icons/hicolor" 2>/dev/null || true
 
