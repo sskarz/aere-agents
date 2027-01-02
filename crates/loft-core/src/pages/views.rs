@@ -455,27 +455,27 @@ impl Browser {
         // No WebRTC, no windows (`loft_view::GUARD_JS`), in every document
         // and same-process frame from now on, and the one there already.
         // (Without `Page.enable` the script is taken and never run.)
-        // Pipeline the independent enables, then register the guard script once
-        // `Page.enable` has been confirmed.
-        let page = self.ask_on(session, "Page.enable", json!({}));
-        let fetch = self.ask_on(
-            session,
-            "Fetch.enable",
-            json!({ "patterns": [{ "urlPattern": "*" }] }),
-        );
-        // A frame in a process of its own (Chrome gives a sandboxed frame
-        // one) has a session of its own and sees none of the above. It
-        // waits, blank, until it has them too (`on_view_frame`).
-        let auto_attach = self.ask_on(
-            session,
-            "Target.setAutoAttach",
-            json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true }),
-        );
-        tokio::try_join!(page, fetch, auto_attach)?;
+        self.ask_on(session, "Page.enable", json!({})).await?;
         self.ask_on(
             session,
             "Page.addScriptToEvaluateOnNewDocument",
             json!({ "source": guard, "runImmediately": true }),
+        )
+        .await?;
+        // Every request stops at `on_view_request`.
+        self.ask_on(
+            session,
+            "Fetch.enable",
+            json!({ "patterns": [{ "urlPattern": "*" }] }),
+        )
+        .await?;
+        // A frame in a process of its own (Chrome gives a sandboxed frame
+        // one) has a session of its own and sees none of the above. It
+        // waits, blank, until it has them too (`on_view_frame`).
+        self.ask_on(
+            session,
+            "Target.setAutoAttach",
+            json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true }),
         )
         .await?;
         Ok(())

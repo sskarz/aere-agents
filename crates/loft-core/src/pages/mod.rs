@@ -1377,27 +1377,67 @@ impl Browser {
 
     /// What there is to say to it before the first page opens.
     async fn get_ready(&self) -> Result<(), ErrorBody> {
-        let failed = |e: String| internal(format!("the browser didn't start: {e}"));
-        // Hear about titles, and about windows pages open; nothing loads
-        // unasked (`holds.rs`), no devices are granted, and nothing lands on
-        // disk because a page said so — pipelined in one round-trip.
-        let discover = self.cdp.send(
-            "Target.setDiscoverTargets",
-            json!({ "discover": true }),
-            None,
-        );
-        let fetch = self.cdp.send("Fetch.enable", holds::patterns(), None);
-        let devices = self.refuse_devices(json!({}));
-        let downloads = self.cdp.send(
-            "Browser.setDownloadBehavior",
-            json!({ "behavior": "deny" }),
-            None,
-        );
-        let (required, _) = tokio::join!(
-            async { tokio::try_join!(discover, fetch, devices) },
-            downloads
-        );
-        required.map_err(failed)?;
+        if self.is_for == For::Artifacts {
+            let failed = |e: String| internal(format!("the browser didn't start: {e}"));
+            let outcomes = self
+                .cdp
+                .send_batch(
+                    vec![
+                        (
+                            "Target.setDiscoverTargets",
+                            json!({ "discover": true }),
+                            None,
+                        ),
+                        ("Fetch.enable", holds::patterns(), None),
+                        (
+                            "Browser.setPermission",
+                            json!({ "setting": "denied", "permission": { "name": "microphone" } }),
+                            None,
+                        ),
+                        (
+                            "Browser.setPermission",
+                            json!({ "setting": "denied", "permission": { "name": "camera" } }),
+                            None,
+                        ),
+                        (
+                            "Browser.setDownloadBehavior",
+                            json!({ "behavior": "deny" }),
+                            None,
+                        ),
+                    ],
+                    cdp::COMMAND_TIMEOUT,
+                )
+                .await
+                .map_err(failed)?;
+            // First four are required; `Browser.setDownloadBehavior` is best-effort.
+            for outcome in outcomes.into_iter().take(4) {
+                outcome.map_err(failed)?;
+            }
+            return Ok(());
+        }
+        // Hear about titles, and about windows pages open; and nothing loads
+        // unasked (`holds.rs`), or there is no browser.
+        for (method, params) in [
+            ("Target.setDiscoverTargets", json!({ "discover": true })),
+            ("Fetch.enable", holds::patterns()),
+        ] {
+            self.cdp
+                .send(method, params, None)
+                .await
+                .map_err(|e| internal(format!("the browser didn't start: {e}")))?;
+        }
+        self.refuse_devices(json!({}))
+            .await
+            .map_err(|e| internal(format!("the browser didn't start: {e}")))?;
+        // Nothing lands on this machine's disk because a page said so.
+        let _ = self
+            .cdp
+            .send(
+                "Browser.setDownloadBehavior",
+                json!({ "behavior": "deny" }),
+                None,
+            )
+            .await;
         Ok(())
     }
 
@@ -1407,13 +1447,12 @@ impl Browser {
     /// from asking (`--use-fake-device-for-media-stream` in `chrome.rs`).
     async fn refuse_devices(&self, mut params: Value) -> Result<(), String> {
         params["setting"] = "denied".into();
-        let mut mic = params.clone();
-        mic["permission"] = json!({ "name": "microphone" });
-        params["permission"] = json!({ "name": "camera" });
-        tokio::try_join!(
-            self.cdp.send("Browser.setPermission", mic, None),
-            self.cdp.send("Browser.setPermission", params, None),
-        )?;
+        for name in ["microphone", "camera"] {
+            params["permission"] = json!({ "name": name });
+            self.cdp
+                .send("Browser.setPermission", params.clone(), None)
+                .await?;
+        }
         Ok(())
     }
 
@@ -2002,15 +2041,27 @@ impl Browser {
 
     /// Ask Chrome for pictures of the page. It refuses for a moment while a
     /// navigation is being committed ("not attached to an active page"), so
-    /// a refusal is tried again quickly with backoff while someone is watching.
+    /// a refusal is tried again while someone is still watching (with faster
+    /// initial backoff for artifact pages).
     async fn start_pictures(self: &Arc<Self>, page: &Arc<Page>) {
         if self.try_pictures(page).await.is_ok() {
             return;
         }
+        let is_artifact = page.artifact.is_some();
+        let attempts = if is_artifact {
+            START_PICTURES_ATTEMPTS
+        } else {
+            20
+        };
         let (browser, page) = (self.clone(), page.clone());
         tokio::spawn(async move {
-            for attempt in 0..START_PICTURES_ATTEMPTS {
-                tokio::time::sleep(start_pictures_delay(attempt)).await;
+            for attempt in 0..attempts {
+                let delay = if is_artifact {
+                    start_pictures_delay(attempt)
+                } else {
+                    Duration::from_millis(150)
+                };
+                tokio::time::sleep(delay).await;
                 if browser.dead.load(Ordering::Relaxed) || lock(&page.state).viewers == 0 {
                     return;
                 }
@@ -2537,7 +2588,7 @@ impl Browser {
         let (check_every, limit) = if page.artifact.is_some() {
             (IDLE_ARTIFACT_CHECK, IDLE_ARTIFACT)
         } else if page.preview {
-            (IDLE_ARTIFACT_CHECK, IDLE_PREVIEW)
+            (UNUSED_CHECK, IDLE_PREVIEW)
         } else {
             (UNUSED_CHECK, UNUSED_TAB)
         };
@@ -2681,16 +2732,22 @@ impl Browser {
             let Some(jpeg) = browser.screenshot(&page, STILL_QUALITY).await else {
                 return;
             };
-            let print = fingerprint(&jpeg);
+            let is_artifact = page.artifact.is_some();
+            let print = is_artifact.then(|| fingerprint(&jpeg));
             let seq = {
                 let mut state = lock(&page.state);
                 if state.motion != motion {
                     return;
                 }
-                if state.last_cast == print && state.frame.is_some() {
+                if let Some(print) = print
+                    && state.last_cast == print
+                    && state.frame.is_some()
+                {
                     None
                 } else {
-                    state.last_cast = print;
+                    if let Some(print) = print {
+                        state.last_cast = print;
+                    }
                     state.seq += 1;
                     state.frame = Some(Arc::new(jpeg));
                     Some(state.seq)

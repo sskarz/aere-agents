@@ -160,13 +160,8 @@ pub fn args(profile: &Path, sound: bool, kept_from: &[String], is_for: For) -> V
         "--disable-background-networking".into(),
         "--disable-sync".into(),
         "--disable-component-update".into(),
-        "--disable-component-extensions-with-background-pages".into(),
         "--disable-default-apps".into(),
-        "--disable-domain-reliability".into(),
-        "--disable-client-side-phishing-detection".into(),
         "--disable-search-engine-choice-screen".into(),
-        "--metrics-recording-only".into(),
-        "--no-pings".into(),
         // Nothing of the browser's own chrome over or beside the page: no
         // "restore pages?" after it was stopped, no notice bars.
         "--hide-crash-restore-bubble".into(),
@@ -202,36 +197,42 @@ pub fn args(profile: &Path, sound: bool, kept_from: &[String], is_for: For) -> V
         // YouTube stops a video after about 40 seconds for one that says so.
         "--disable-blink-features=AutomationControlled".into(),
     ];
-    let mut off = String::from(
-        "--disable-features=Translate,MediaRouter,OptimizationHints,\
-         SpareRendererForSitePerProcess,AutofillServerCommunication,\
-         CertificateTransparencyComponentUpdater,DialMediaRouteProvider,\
-         GlobalMediaControls,InterestFeedContentSuggestions,\
-         OptimizationGuideModelDownloading,OptimizationHintsFetching,\
-         OptimizationTargetPrediction,PaintHolding",
-    );
+    let mut off = String::from("--disable-features=Translate,MediaRouter,OptimizationHints");
     if is_for == For::Artifacts {
         // A sandboxed frame in a process of its own runs before DevTools can
         // put anything in it (ADR-0018, "What's left"). These pages come
         // from nowhere but here, so they need no process each; and with no
         // proxy that is there, WebRTC has no way out.
-        off += ",IsolateSandboxedIframes";
+        off += ",IsolateSandboxedIframes,\
+                SpareRendererForSitePerProcess,AutofillServerCommunication,\
+                CertificateTransparencyComponentUpdater,DialMediaRouteProvider,\
+                GlobalMediaControls,InterestFeedContentSuggestions,\
+                OptimizationGuideModelDownloading,OptimizationHintsFetching,\
+                OptimizationTargetPrediction,PaintHolding";
         args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
         // Artifacts are served from SQLite and rendered into screenshots/screencasts:
-        // software compositing avoids the heavy hardware GPU process & per-page
-        // Metal/VRAM surface bloat, while keeping the OS process sandbox intact.
+        // disable component/background subsystems and hardware GPU surfaces while
+        // keeping the OS process sandbox intact. Ordinary `For::Tabs` browsers are
+        // untouched.
+        args.push("--disable-component-extensions-with-background-pages".into());
+        args.push("--disable-domain-reliability".into());
+        args.push("--disable-client-side-phishing-detection".into());
+        args.push("--metrics-recording-only".into());
+        args.push("--no-pings".into());
         args.push("--disable-gpu".into());
         args.push("--disk-cache-size=1".into());
         args.push("--media-cache-size=1".into());
         args.push("--js-flags=--max-old-space-size=256".into());
+        if !sound {
+            args.push("--disable-extensions".into());
+        }
     }
     args.push(off);
-    if sound {
-        args.push("--enable-unsafe-extension-debugging".into());
+    args.push(if sound {
+        "--enable-unsafe-extension-debugging".into()
     } else {
-        args.push("--mute-audio".into());
-        args.push("--disable-extensions".into());
-    }
+        "--mute-audio".into()
+    });
     let rules = kept_from.iter().map(|host| format!("MAP {host} ~NOTFOUND"));
     // Tests need sites that aren't this computer's own to the browser. The
     // first rule that fits counts, and so does only one such argument.
@@ -325,19 +326,26 @@ mod tests {
             let first = off.next().unwrap();
             assert!(off.next().is_none(), "only the last one would count");
             assert!(first.contains("MediaRouter"));
-            assert!(first.contains("SpareRendererForSitePerProcess"));
-            assert!(first.contains("PaintHolding"));
+            assert_eq!(
+                first.contains("SpareRendererForSitePerProcess"),
+                is_for == For::Artifacts
+            );
+            assert_eq!(first.contains("PaintHolding"), is_for == For::Artifacts);
             assert_eq!(!first.contains("IsolateSandboxedIframes"), isolates);
         }
     }
 
     #[test]
-    fn artifacts_browser_is_slim_and_keeps_sandbox() {
+    fn artifacts_browser_is_slim_and_tabs_stay_unchanged() {
         let artifacts = args(Path::new("/tmp/profile"), false, &[], For::Artifacts);
         for flag in [
             "--disable-gpu",
             "--disable-extensions",
             "--disable-component-extensions-with-background-pages",
+            "--disable-domain-reliability",
+            "--disable-client-side-phishing-detection",
+            "--metrics-recording-only",
+            "--no-pings",
             "--disk-cache-size=1",
             "--media-cache-size=1",
             "--js-flags=--max-old-space-size=256",
@@ -358,13 +366,26 @@ mod tests {
             );
         }
 
-        let tabs = args(Path::new("/tmp/profile"), true, &[], For::Tabs);
-        assert!(tabs.iter().any(|a| a == "--window-size=1280,800"));
-        assert!(
-            tabs.iter()
-                .any(|a| a == "--disable-component-extensions-with-background-pages")
-        );
-        assert!(!tabs.iter().any(|a| a == "--disable-gpu"));
-        assert!(!tabs.iter().any(|a| a == "--disable-extensions"));
+        for sound in [true, false] {
+            let tabs = args(Path::new("/tmp/profile"), sound, &[], For::Tabs);
+            assert!(tabs.iter().any(|a| a == "--window-size=1280,800"));
+            for artifact_only in [
+                "--disable-gpu",
+                "--disable-extensions",
+                "--disable-component-extensions-with-background-pages",
+                "--disable-domain-reliability",
+                "--disable-client-side-phishing-detection",
+                "--metrics-recording-only",
+                "--no-pings",
+                "--disk-cache-size=1",
+                "--media-cache-size=1",
+                "--js-flags=--max-old-space-size=256",
+            ] {
+                assert!(
+                    !tabs.iter().any(|a| a == artifact_only),
+                    "ordinary tabs should not receive {artifact_only}"
+                );
+            }
+        }
     }
 }

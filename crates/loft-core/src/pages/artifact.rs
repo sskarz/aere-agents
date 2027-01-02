@@ -109,6 +109,8 @@ const CANVAS_TELL: &str = "aereCanvasHost";
 
 /// Said of one that is closed because it doesn't answer.
 const STUCK: &str = "The artifact stopped answering.";
+/// Timeout for each pipelined page-setup wave (matches `Browser::ask`).
+const SETUP_PATIENCE: Duration = Duration::from_secs(8);
 /// Grace period for `Page.startScreencast` to deliver the first painted frame
 /// once an artifact finishes loading before taking an immediate first screenshot.
 const FIRST_FRAME_GRACE: Duration = Duration::from_millis(15);
@@ -712,17 +714,49 @@ impl Browser {
             .await?;
         let context = id(&context, "browserContextId")?;
         let mut unused = Context(Some((self.clone(), context.clone())));
-        let downloads = json!({ "behavior": "deny", "browserContextId": context });
-        let target_params = json!({ "url": "about:blank", "browserContextId": context });
-        // Pipeline context policies and blank target creation in one round-trip;
-        // every denial is confirmed before attaching or navigating.
-        let (_, _, target) = tokio::try_join!(
-            self.refuse_devices(json!({ "browserContextId": context })),
-            self.cdp
-                .send("Browser.setDownloadBehavior", downloads, None),
-            self.cdp.send("Target.createTarget", target_params, None),
-        )?;
-        let target = id(&target, "targetId")?;
+        // Cancellation-safe pipelined batch: all denials and the blank target
+        // are written atomically and awaited to completion before attaching or
+        // cleaning up on failure (`unused` disposes the whole context on Err).
+        let replies = self
+            .cdp
+            .send_batch_ok(
+                vec![
+                    (
+                        "Browser.setPermission",
+                        json!({
+                            "browserContextId": context,
+                            "setting": "denied",
+                            "permission": { "name": "microphone" },
+                        }),
+                        None,
+                    ),
+                    (
+                        "Browser.setPermission",
+                        json!({
+                            "browserContextId": context,
+                            "setting": "denied",
+                            "permission": { "name": "camera" },
+                        }),
+                        None,
+                    ),
+                    (
+                        "Browser.setDownloadBehavior",
+                        json!({ "behavior": "deny", "browserContextId": context }),
+                        None,
+                    ),
+                    (
+                        "Target.createTarget",
+                        json!({ "url": "about:blank", "browserContextId": context }),
+                        None,
+                    ),
+                ],
+                super::cdp::COMMAND_TIMEOUT,
+            )
+            .await?;
+        let target = replies
+            .get(3)
+            .ok_or_else(|| "the browser gave no targetId".to_owned())?;
+        let target = id(target, "targetId")?;
         let attach = json!({ "targetId": target, "flatten": true });
         let session = self.cdp.send("Target.attachToTarget", attach, None).await?;
         let session = id(&session, "sessionId")?;
@@ -790,63 +824,76 @@ impl Browser {
             tokio::spawn(self.clone().close_when_left(page.clone()));
         }
 
-        // Wave 1: enable domains, request interception, auto-attach, and emulation
-        // in one pipelined burst.
+        // Wave 1: enable domains, request interception, auto-attach, and
+        // emulation in one cancellation-safe pipelined batch; every command is
+        // awaited to completion before Wave 2 or cleanup.
         let is_typed_in = page.artifact.as_ref().is_some_and(|it| it.is_typed_in());
-        tokio::try_join!(
-            self.ask(&page, "Page.enable", json!({})),
-            self.ask(&page, "Runtime.enable", json!({})),
-            self.ask(
-                &page,
-                "Fetch.enable",
-                json!({ "patterns": [{ "urlPattern": "*" }] }),
-            ),
-            self.ask(
-                &page,
-                "Target.setAutoAttach",
-                json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true }),
-            ),
-            self.ask(
-                &page,
-                "Network.setBypassServiceWorker",
-                json!({ "bypass": true }),
-            ),
-            self.ask(&page, "Emulation.setDeviceMetricsOverride", metrics(&info)),
-            self.ask(
-                &page,
-                "Emulation.setFocusEmulationEnabled",
-                json!({ "enabled": true }),
-            ),
-            self.ask(
-                &page,
-                "Emulation.setScrollbarsHidden",
-                json!({ "hidden": !is_open }),
-            ),
-            self.ask(&page, "Emulation.setEmulatedMedia", look(req.is_dark)),
-        )?;
+        let s = Some(page.session.as_str());
+        self.cdp
+            .send_batch_ok(
+                vec![
+                    ("Page.enable", json!({}), s),
+                    ("Runtime.enable", json!({}), s),
+                    (
+                        "Fetch.enable",
+                        json!({ "patterns": [{ "urlPattern": "*" }] }),
+                        s,
+                    ),
+                    (
+                        "Target.setAutoAttach",
+                        json!({
+                            "autoAttach": true,
+                            "waitForDebuggerOnStart": true,
+                            "flatten": true,
+                        }),
+                        s,
+                    ),
+                    (
+                        "Network.setBypassServiceWorker",
+                        json!({ "bypass": true }),
+                        s,
+                    ),
+                    ("Emulation.setDeviceMetricsOverride", metrics(&info), s),
+                    (
+                        "Emulation.setFocusEmulationEnabled",
+                        json!({ "enabled": true }),
+                        s,
+                    ),
+                    (
+                        "Emulation.setScrollbarsHidden",
+                        json!({ "hidden": !is_open }),
+                        s,
+                    ),
+                    ("Emulation.setEmulatedMedia", look(req.is_dark), s),
+                ],
+                SETUP_PATIENCE,
+            )
+            .await?;
 
-        // Wave 2: install guard/eyes scripts and bindings once `Page.enable` and
-        // `Runtime.enable` are active, before `Page.navigate` begins.
-        let guard_script = json!({ "source": page.guard(), "runImmediately": true });
-        let eyes = json!({ "source": eyes_script(), "worldName": EYES_WORLD });
-        let tell = json!({ "name": EYES_TELL, "executionContextName": EYES_WORLD });
-        let canvas_tell = async {
-            if is_typed_in {
-                // (Of an agent's scripts none runs in that page.)
-                let canvas = json!({ "name": CANVAS_TELL });
-                self.ask(&page, "Runtime.addBinding", canvas)
-                    .await
-                    .map(|_| ())
-            } else {
-                Ok(())
-            }
-        };
-        tokio::try_join!(
-            self.ask(&page, "Page.addScriptToEvaluateOnNewDocument", guard_script),
-            self.ask(&page, "Page.addScriptToEvaluateOnNewDocument", eyes),
-            self.ask(&page, "Runtime.addBinding", tell),
-            canvas_tell,
-        )?;
+        // Wave 2: install guard/eyes scripts and bindings once `Page.enable`
+        // and `Runtime.enable` are confirmed, before `Page.navigate` begins.
+        let mut scripts = vec![
+            (
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": page.guard(), "runImmediately": true }),
+                s,
+            ),
+            (
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": eyes_script(), "worldName": EYES_WORLD }),
+                s,
+            ),
+            (
+                "Runtime.addBinding",
+                json!({ "name": EYES_TELL, "executionContextName": EYES_WORLD }),
+                s,
+            ),
+        ];
+        if is_typed_in {
+            // (Of an agent's scripts none runs in that page.)
+            scripts.push(("Runtime.addBinding", json!({ "name": CANVAS_TELL }), s));
+        }
+        self.cdp.send_batch_ok(scripts, SETUP_PATIENCE).await?;
         self.go_to_artifact(&page).await?;
         if let Some(artifact) = &page.artifact {
             lock(&artifact.inner).is_set_up = true;
