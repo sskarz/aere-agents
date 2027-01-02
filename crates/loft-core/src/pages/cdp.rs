@@ -341,7 +341,7 @@ impl Cdp {
         if commands.is_empty() {
             return Ok(Vec::new());
         }
-        let (meta, bytes) = encode_batch(&self.next, commands)?;
+        let EncodedBatch { meta, bytes } = encode_batch(&self.next, commands)?;
         let mut waiters = Vec::with_capacity(meta.len());
         let mut ids = Vec::with_capacity(meta.len());
         {
@@ -436,11 +436,16 @@ impl Drop for PendingIds<'_> {
     }
 }
 
+struct EncodedBatch {
+    meta: Vec<(u64, String)>,
+    bytes: Vec<u8>,
+}
+
 /// Encode a batch of CDP commands as contiguous NUL-terminated JSON frames.
 fn encode_batch(
     next: &AtomicU64,
     commands: Vec<(&str, Value, Option<&str>)>,
-) -> Result<(Vec<(u64, String)>, Vec<u8>), String> {
+) -> Result<EncodedBatch, String> {
     let mut meta = Vec::with_capacity(commands.len());
     let mut bytes = Vec::new();
     for (method, params, session) in commands {
@@ -453,7 +458,7 @@ fn encode_batch(
         bytes.push(0);
         meta.push((id, method.to_owned()));
     }
-    Ok((meta, bytes))
+    Ok(EncodedBatch { meta, bytes })
 }
 
 async fn end(child: &tokio::sync::Mutex<Option<tokio::process::Child>>) {
@@ -645,7 +650,7 @@ mod tests {
     #[test]
     fn batch_commands_encode_as_ordered_nul_frames() {
         let next = AtomicU64::new(10);
-        let (meta, bytes) = encode_batch(
+        let EncodedBatch { meta, bytes } = encode_batch(
             &next,
             vec![
                 ("Page.enable", json!({}), Some("s1")),
