@@ -796,6 +796,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         secret_asked: HashMap::new(),
         handovers: 0,
         dirty: HashSet::new(),
+        flush_at: None,
         resolves_after: false,
         is_persons: true,
         is_in_their_words: false,
@@ -1020,6 +1021,8 @@ struct ThreadActor {
     handovers: usize,
     /// Streaming items whose live text hasn't been snapshotted yet.
     dirty: HashSet<ItemId>,
+    /// Next coalesced checkpoint deadline for `dirty` items (`None` when clean).
+    flush_at: Option<tokio::time::Instant>,
     /// It was stopped to be resolved: that comes with the end of the turn.
     resolves_after: bool,
     /// The running turn's message is the person's own.
@@ -1128,8 +1131,6 @@ impl Core {
 
 impl ThreadActor {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<ThreadCmd>) {
-        let mut flush = tokio::time::interval(self.core.opts().flush_interval);
-        flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         self.begin_choosing_again();
         // The first command may be what ends the wait.
         self.free_the_line();
@@ -1298,10 +1299,10 @@ impl ThreadActor {
                     }
                     None => self.on_session_lost(None, String::new()),
                 },
-                // Only while there is live text to save: an idle thread's
-                // actor sleeps until a command or an event, instead of
-                // waking four times a second for as long as the daemon runs.
-                _ = flush.tick(), if !self.dirty.is_empty() => self.flush_dirty(),
+                // Coalesce streaming delta writes into a single checkpoint
+                // after `flush_interval` from the first dirty delta, instead
+                // of firing an immediate SQLite write on every delta.
+                () = reached(self.flush_at), if !self.dirty.is_empty() => self.flush_dirty(),
                 () = reached(word_by) => {}
                 () = reached(look_at) => {
                     // What came at the same moment goes first.
@@ -6650,6 +6651,9 @@ impl ThreadActor {
                     },
                 };
                 self.dirty.remove(&item_id);
+                if self.dirty.is_empty() {
+                    self.flush_at = None;
+                }
                 // Pictures an earlier answer (`ToolOutput`) brought stay
                 // unless this one has its own.
                 let unsaid = body.is_none();
@@ -6902,6 +6906,9 @@ impl ThreadActor {
             offset
         };
         self.dirty.insert(item_id.clone());
+        if self.flush_at.is_none() {
+            self.flush_at = Some(tokio::time::Instant::now() + self.core.opts().flush_interval);
+        }
         self.core.publish_delta(Delta {
             thread_id: self.thread.id.clone(),
             item_id,
@@ -7000,6 +7007,7 @@ impl ThreadActor {
             }
             self.items.clear();
             self.dirty.clear();
+            self.flush_at = None;
         }
         self.left_open.clear();
         self.subagents.clear();
@@ -7142,6 +7150,9 @@ impl ThreadActor {
             events.push(Event::ItemUpserted { item });
         }
         self.dirty.retain(|id| keep.values().any(|k| k == id));
+        if self.dirty.is_empty() {
+            self.flush_at = None;
+        }
         self.items = keep;
         for (native_id, item_id) in left_open {
             self.leave_open(native_id, item_id);
@@ -7852,6 +7863,7 @@ impl ThreadActor {
     }
 
     fn flush_dirty(&mut self) {
+        self.flush_at = None;
         if self.dirty.is_empty() {
             return;
         }
@@ -7862,12 +7874,7 @@ impl ThreadActor {
                 .filter_map(|id| live.get(&id).cloned())
                 .collect()
         };
-        let _ = self.core.with_store(|s| {
-            for item in &items {
-                s.snapshot_item(item)?;
-            }
-            Ok(())
-        });
+        let _ = self.core.with_store(|s| s.snapshot_items(&items));
     }
 
     fn save_thread(&mut self) -> CoreResult<()> {
@@ -8239,6 +8246,36 @@ fn masked_reply(
     reply
 }
 
+impl Core {
+    /// Assemble a length-prefixed `ServerMsg::Snapshot` frame for `Topic::Thread`
+    /// straight from SQLite when the thread fits in a single page and has no
+    /// in-flight live streaming items. Falls back to [`Core::snapshot`] otherwise.
+    pub fn thread_snapshot_raw_frame(
+        &self,
+        sub_id: u64,
+        id: &loft_protocol::ThreadId,
+    ) -> CoreResult<loft_store::RawThreadSnapshot> {
+        let raw = self.with_store(|s| {
+            s.thread_snapshot_raw_frame(sub_id, id, crate::item_pages::WHOLE_UP_TO)
+        })?;
+        if matches!(raw, loft_store::RawThreadSnapshot::Ready { .. })
+            && self.live().values().any(|item| item.thread_id == *id)
+        {
+            return Ok(loft_store::RawThreadSnapshot::Fallback);
+        }
+        Ok(raw)
+    }
+
+    /// Release unused SQLite page-cache and scratch memory when the daemon settles
+    /// or goes idle.
+    pub fn shrink_store_memory(&self) {
+        let _ = self.with_store(|s| {
+            s.shrink_memory();
+            Ok(())
+        });
+    }
+}
+
 #[cfg(test)]
 mod reply_tests {
     use super::*;
@@ -8291,5 +8328,111 @@ mod reply_tests {
         );
         assert_eq!(kept.answers[0].answers, ["SQLite"]);
         assert_eq!(kept.answers[1].answers, ["•••"]);
+    }
+
+    #[test]
+    fn raw_thread_snapshot_falls_back_only_for_live_items_of_that_thread() {
+        let core = Core::new(
+            loft_store::Store::open_in_memory().unwrap(),
+            vec![],
+            crate::CoreOptions::default(),
+        );
+        let project = loft_protocol::Project {
+            id: loft_protocol::ProjectId::new(),
+            name: "p".into(),
+            root_path: "/tmp/p".into(),
+            created_at_ms: 1,
+            folders: Vec::new(),
+            stamp: Default::default(),
+            is_archived: false,
+            defaults: Default::default(),
+            icon: None,
+            is_muted: false,
+        };
+        let make_thread = || -> Thread {
+            serde_json::from_value(serde_json::json!({
+                "id": loft_protocol::ThreadId::new(),
+                "project_id": project.id,
+                "title": "t",
+                "harness": "fake",
+                "cwd": "/tmp/p",
+                "model": null,
+                "permission_mode": null,
+                "native_session_id": null,
+                "status": "idle",
+                "created_at_ms": 1,
+                "updated_at_ms": 1
+            }))
+            .unwrap()
+        };
+        let (t1, t2) = (make_thread(), make_thread());
+        let item1 = Item {
+            id: ItemId::new(),
+            thread_id: t1.id.clone(),
+            turn_id: None,
+            ordinal: 0,
+            status: ItemStatus::Completed,
+            body: ItemBody::AssistantMessage {
+                text: "done".into(),
+            },
+            updated_at_ms: 2,
+            parent_id: None,
+            started_at_ms: Some(1),
+        };
+        core.commit(vec![
+            Event::ProjectAdded { project },
+            Event::ThreadCreated { thread: t1.clone() },
+            Event::ThreadCreated { thread: t2.clone() },
+            Event::ItemUpserted {
+                item: item1.clone(),
+            },
+        ])
+        .unwrap();
+
+        // No live items -> Ready frame matches Core::snapshot exactly.
+        let loft_store::RawThreadSnapshot::Ready { seq, frame } =
+            core.thread_snapshot_raw_frame(7, &t1.id).unwrap()
+        else {
+            panic!("expected Ready");
+        };
+        let decoded: loft_protocol::ServerMsg = serde_json::from_slice(&frame[4..]).unwrap();
+        let expected = loft_protocol::ServerMsg::Snapshot {
+            sub_id: 7,
+            snapshot: core
+                .snapshot(&loft_protocol::Topic::Thread(t1.id.clone()))
+                .unwrap(),
+        };
+        assert_eq!(decoded, expected);
+        assert!(seq > 0);
+
+        // Live item on t2 does NOT block t1's fast path.
+        let live_t2 = Item {
+            id: ItemId::new(),
+            thread_id: t2.id.clone(),
+            turn_id: None,
+            ordinal: 0,
+            status: ItemStatus::InProgress,
+            body: ItemBody::AssistantMessage {
+                text: "streaming".into(),
+            },
+            updated_at_ms: 3,
+            parent_id: None,
+            started_at_ms: Some(3),
+        };
+        core.live().insert(live_t2.id.clone(), live_t2);
+        assert!(matches!(
+            core.thread_snapshot_raw_frame(7, &t1.id).unwrap(),
+            loft_store::RawThreadSnapshot::Ready { .. }
+        ));
+
+        // Live item on t1 forces Fallback so in-flight text is overlaid.
+        let mut live_t1 = item1;
+        live_t1.status = ItemStatus::InProgress;
+        core.live().insert(live_t1.id.clone(), live_t1);
+        assert_eq!(
+            core.thread_snapshot_raw_frame(7, &t1.id).unwrap(),
+            loft_store::RawThreadSnapshot::Fallback
+        );
+        core.shrink_store_memory();
     }
 }

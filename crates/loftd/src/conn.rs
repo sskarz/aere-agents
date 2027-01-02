@@ -28,7 +28,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
-use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
 
 /// What every connection needs from the daemon.
 #[derive(Clone)]
@@ -103,7 +103,7 @@ pub(crate) async fn serve_local(stream: ServerStream, hub: Hub, app_key: Arc<Sec
         next = Some(Bytes::from(said));
     }
     let (hears, mut says) = tokio::io::split(stream);
-    let (out_tx, waiting) = outbox_of(agent.as_ref());
+    let core_on_exit = hub.core.clone();
     let mut inbox = match &agent {
         Some(agent) => Inbox::of_an_agent(hears, agent.unheard()),
         None => Inbox::of_the_app(hears),
@@ -134,14 +134,25 @@ pub(crate) async fn serve_local(stream: ServerStream, hub: Hub, app_key: Arc<Sec
         });
         let frames = futures::stream::iter(next).chain(frames);
         let frames = pin!(frames);
-        let mut write = pin!(write_all(waiting, says));
-        tokio::select! {
-            () = run(frames, out_tx, hub, peer) => write.await,
-            // Nothing more reaches the client: end the connection rather
-            // than keep it half alive (requests heard, never answered).
-            // Dropping the handler drops its subscriptions and the socket,
-            // and the client reconnects and catches up from fresh snapshots.
-            () = &mut write => {}
+        if let Some(agent) = agent.as_ref() {
+            let (out_tx, waiting) = outbox_of(Some(agent));
+            let mut write = pin!(write_all(waiting, says));
+            tokio::select! {
+                () = run(frames, out_tx, hub, peer) => write.await,
+                () = &mut write => {}
+            }
+        } else {
+            let (local_out, local_waiting) = LocalOutbox::new(MAX_FRAME_LEN);
+            let (door_out, door_waiting) = outbox_of(None);
+            let mut write = pin!(write_all_local(local_waiting, door_waiting, says));
+            tokio::select! {
+                () = run_conn(frames, ConnOut::Local(local_out), door_out, hub, peer) => write.await,
+                // Nothing more reaches the client: end the connection rather
+                // than keep it half alive (requests heard, never answered).
+                // Dropping the handler drops its subscriptions and the socket,
+                // and the client reconnects and catches up from fresh snapshots.
+                () = &mut write => {}
+            }
         }
     };
     tokio::select! {
@@ -154,6 +165,9 @@ pub(crate) async fn serve_local(stream: ServerStream, hub: Hub, app_key: Arc<Sec
             }
         } => {}
     }
+    if agent.is_none() && !core_on_exit.is_busy() {
+        core_on_exit.shrink_store_memory();
+    }
     tracing::debug!("client disconnected");
 }
 
@@ -162,6 +176,213 @@ fn outbox_of(agent: Option<&AgentPass>) -> (Outbox, Queue) {
     match agent {
         Some(agent) => Outbox::sharing(agent.unread(), MAX_AGENT_FRAME_LEN),
         None => Outbox::new(MAX_FRAME_LEN),
+    }
+}
+
+/// Backpressure constants matching `crate::outbox`.
+const LOCAL_ROOM: usize = loft_core::MAX_UNREAD;
+const LOCAL_OVERHEAD: usize = 256;
+
+/// One already-framed (`[u32 be len][JSON]`) message waiting to be written on
+/// a local socket, holding its backpressure permit until written.
+struct LocalWaiting {
+    framed: Vec<u8>,
+    _room: OwnedSemaphorePermit,
+}
+
+/// Pre-framed local-socket outbox: avoids `.concat()` copies and lets
+/// `Topic::Thread` snapshots pass raw SQLite JSON frames straight to the socket.
+#[derive(Clone)]
+struct LocalOutbox {
+    queue: mpsc::UnboundedSender<Option<LocalWaiting>>,
+    room: Arc<Semaphore>,
+    longest: usize,
+}
+
+struct LocalQueue(mpsc::UnboundedReceiver<Option<LocalWaiting>>);
+
+/// The local client connection has closed or cannot accept more frames.
+struct LocalGone;
+
+impl LocalOutbox {
+    fn new(longest: usize) -> (Self, LocalQueue) {
+        let (queue, waiting) = mpsc::unbounded_channel();
+        let outbox = Self {
+            queue,
+            room: Arc::new(Semaphore::new(LOCAL_ROOM)),
+            longest,
+        };
+        (outbox, LocalQueue(waiting))
+    }
+
+    async fn send(&self, msg: ServerMsg) -> Result<(), LocalGone> {
+        let framed = match encode_framed(&msg, self.longest) {
+            EncodedFrame::Ready(bytes) => bytes,
+            EncodedFrame::Skip => return Ok(()),
+            EncodedFrame::TooBig => {
+                let _ = self.queue.send(None);
+                return Err(LocalGone);
+            }
+        };
+        drop(msg);
+        self.send_framed(framed).await
+    }
+
+    async fn send_framed(&self, framed: Vec<u8>) -> Result<(), LocalGone> {
+        if framed.len().saturating_sub(4) > self.longest {
+            tracing::error!(
+                len = framed.len().saturating_sub(4),
+                "a framed message is too large to send; closing the connection"
+            );
+            let _ = self.queue.send(None);
+            return Err(LocalGone);
+        }
+        let places = (framed.len() + LOCAL_OVERHEAD).min(LOCAL_ROOM) as u32;
+        let room = tokio::select! {
+            biased;
+            room = self.room.clone().acquire_many_owned(places) => room.map_err(|_| LocalGone)?,
+            () = self.queue.closed() => return Err(LocalGone),
+        };
+        self.queue
+            .send(Some(LocalWaiting {
+                framed,
+                _room: room,
+            }))
+            .map_err(|_| LocalGone)
+    }
+}
+
+enum EncodedFrame {
+    Ready(Vec<u8>),
+    Skip,
+    TooBig,
+}
+
+/// Serialize `msg` directly into a length-prefixed (`[u32 be len][JSON]`) buffer
+/// in a single allocation.
+fn encode_framed(msg: &ServerMsg, limit: usize) -> EncodedFrame {
+    let mut buf = Vec::with_capacity(256);
+    buf.extend_from_slice(&[0u8; 4]);
+    if let Err(err) = serde_json::to_writer(&mut buf, msg) {
+        tracing::error!(%err, "a message for a client doesn't serialize");
+        return EncodedFrame::Skip;
+    }
+    let len = buf.len() - 4;
+    if len <= limit {
+        let Ok(wire_len) = u32::try_from(len) else {
+            return EncodedFrame::TooBig;
+        };
+        buf[..4].copy_from_slice(&wire_len.to_be_bytes());
+        return EncodedFrame::Ready(buf);
+    }
+    match msg {
+        ServerMsg::Response { id, .. } => {
+            tracing::error!(len, "an answer is too large to send; it fails instead");
+            let failed = ServerMsg::Response {
+                id: *id,
+                result: Err(ErrorBody::new(
+                    ErrorCode::Internal,
+                    format!(
+                        "The answer is too large to send ({} MB).",
+                        len.div_ceil(1024 * 1024)
+                    ),
+                )),
+            };
+            let mut err_buf = Vec::with_capacity(128);
+            err_buf.extend_from_slice(&[0u8; 4]);
+            if serde_json::to_writer(&mut err_buf, &failed).is_err() {
+                return EncodedFrame::Skip;
+            }
+            let Ok(err_len) = u32::try_from(err_buf.len() - 4) else {
+                return EncodedFrame::Skip;
+            };
+            err_buf[..4].copy_from_slice(&err_len.to_be_bytes());
+            EncodedFrame::Ready(err_buf)
+        }
+        _ => {
+            tracing::error!(
+                len,
+                "a message is too large to send; closing the connection"
+            );
+            EncodedFrame::TooBig
+        }
+    }
+}
+
+/// Outgoing message sink for `run_conn`: pre-framed for local app sockets,
+/// shared [`Outbox`] for web and agent connections.
+#[derive(Clone)]
+enum ConnOut {
+    Local(LocalOutbox),
+    Shared(Outbox),
+}
+
+impl ConnOut {
+    async fn send(&self, msg: ServerMsg) -> Result<(), LocalGone> {
+        match self {
+            Self::Local(local) => local.send(msg).await,
+            Self::Shared(shared) => shared.send(msg).await.map_err(|_| LocalGone),
+        }
+    }
+
+    async fn answer(&self, id: u64, result: Result<Response, ErrorBody>) -> Result<(), LocalGone> {
+        match self {
+            Self::Local(local) => local.send(ServerMsg::Response { id, result }).await,
+            Self::Shared(shared) => shared.answer(id, result).await.map_err(|_| LocalGone),
+        }
+    }
+}
+
+/// Write pre-framed local messages (and any door subscription frames) until
+/// both queues close or writing fails.
+async fn write_all_local(mut local: LocalQueue, mut door: Queue, mut to: impl AsyncWrite + Unpin) {
+    let (mut local_open, mut door_open) = (true, true);
+    while local_open || door_open {
+        tokio::select! {
+            biased;
+            msg = local.0.recv(), if local_open => match msg {
+                Some(Some(msg)) => {
+                    if let Err(err) = to.write_all(&msg.framed).await {
+                        tracing::warn!(%err, "couldn't write to a client; closing its connection");
+                        return;
+                    }
+                    loop {
+                        match local.0.try_recv() {
+                            Ok(Some(next)) => {
+                                if let Err(err) = to.write_all(&next.framed).await {
+                                    tracing::warn!(%err, "couldn't write to a client; closing its connection");
+                                    return;
+                                }
+                            }
+                            Ok(None) => {
+                                let _ = to.flush().await;
+                                return;
+                            }
+                            Err(mpsc::error::TryRecvError::Empty) => break,
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                local_open = false;
+                                break;
+                            }
+                        }
+                    }
+                    if let Err(err) = to.flush().await {
+                        tracing::warn!(%err, "couldn't flush to a client; closing its connection");
+                        return;
+                    }
+                }
+                Some(None) => return,
+                None => local_open = false,
+            },
+            msg = door.next(), if door_open => match msg {
+                Some(msg) => {
+                    if let Err(err) = write_message(&msg.bytes, &mut to).await {
+                        tracing::warn!(%err, "couldn't write to a client; closing its connection");
+                        return;
+                    }
+                }
+                None => door_open = false,
+            },
+        }
     }
 }
 
@@ -185,7 +406,10 @@ pub(crate) async fn write_message(
     let length = length.to_be_bytes();
     if message.len() < PIECE {
         // Most are short: one write, not two.
-        to.write_all(&[&length[..], message].concat()).await?;
+        let mut framed = Vec::with_capacity(4 + message.len());
+        framed.extend_from_slice(&length);
+        framed.extend_from_slice(message);
+        to.write_all(&framed).await?;
     } else {
         to.write_all(&length).await?;
         to.write_all(message).await?;
@@ -295,7 +519,14 @@ impl Drop for Registered {
 
 /// Run one connection: `frames` are the client's messages (ending when it
 /// goes away), `out_tx` takes ours. Returns when the client is gone.
-pub(crate) async fn run<S>(mut frames: S, out_tx: Outbox, hub: Hub, peer: Peer)
+pub(crate) async fn run<S>(frames: S, out_tx: Outbox, hub: Hub, peer: Peer)
+where
+    S: Stream<Item = Bytes> + Unpin,
+{
+    run_conn(frames, ConnOut::Shared(out_tx.clone()), out_tx, hub, peer).await;
+}
+
+async fn run_conn<S>(mut frames: S, out_tx: ConnOut, door_out: Outbox, hub: Hub, peer: Peer)
 where
     S: Stream<Item = Bytes> + Unpin,
 {
@@ -574,28 +805,37 @@ where
                             door,
                             is_page,
                             sub_id,
-                            out_tx.clone(),
+                            door_out.clone(),
                         ))
                     }
                     Topic::DoorAsks => {
                         let door = hub.door.clone();
-                        tokio::spawn(crate::door::forward_asks(door, sub_id, out_tx.clone()))
+                        tokio::spawn(crate::door::forward_asks(door, sub_id, door_out.clone()))
                     }
                     // (Only the app on this computer: anybody else is
                     // told by the core that there is no such thing.)
                     Topic::Machines if remote.is_none() => {
                         let door = hub.door.clone();
-                        tokio::spawn(crate::door::forward_machines(door, sub_id, out_tx.clone()))
+                        tokio::spawn(crate::door::forward_machines(
+                            door,
+                            sub_id,
+                            door_out.clone(),
+                        ))
                     }
                     // It is there before anything is typed in it.
                     Topic::TerminalThere(look) if remote.is_none() => {
                         let there = crate::door::terminal_there(&hub.door, look).await;
-                        let out = out_tx.clone();
+                        let out = door_out.clone();
                         tokio::spawn(crate::door::forward_terminal(there, sub_id, out))
                     }
                     Topic::Thread(id) if remote.is_none() && id.is_there().is_some() => {
                         let door = hub.door.clone();
-                        tokio::spawn(crate::door::forward_chat(door, id, sub_id, out_tx.clone()))
+                        tokio::spawn(crate::door::forward_chat(
+                            door,
+                            id,
+                            sub_id,
+                            door_out.clone(),
+                        ))
                     }
                     Topic::AgentSetup => {
                         tokio::spawn(forward_agents(core.clone(), sub_id, out_tx.clone()))
@@ -635,7 +875,7 @@ where
 }
 
 /// Answer that there is no place for one more request.
-async fn too_many(id: u64, out: &Outbox) {
+async fn too_many(id: u64, out: &ConnOut) {
     let _ = out
         .send(ServerMsg::Response {
             id,
@@ -832,7 +1072,7 @@ async fn forward(
     core: Arc<Core>,
     sub_id: u64,
     topic: Topic,
-    out: Outbox,
+    out: ConnOut,
     pages: bool,
     has_window: bool,
 ) {
@@ -840,43 +1080,69 @@ async fn forward(
     loop {
         // Subscribe before snapshotting so nothing falls in between.
         let mut bus = core.subscribe();
-        let snapshot = match core.snapshot(&topic) {
-            Ok(s) => s,
-            // It was closed in this moment, maybe from another device: that
-            // is no reason to end the connection.
-            Err(_) if matches!(&topic, Topic::Terminal(_)) => {
-                if let Topic::Terminal(id) = topic {
-                    let (code, exited) = (None, out);
-                    let _ = exited
-                        .send(ServerMsg::TerminalExited { sub_id, id, code })
-                        .await;
+        let mut raw_seq = None;
+        if let (Topic::Thread(id), ConnOut::Local(local)) = (&topic, &out) {
+            match core.thread_snapshot_raw_frame(sub_id, id) {
+                Ok(loft_store::RawThreadSnapshot::Ready { seq, frame }) => {
+                    if local.send_framed(frame).await.is_err() {
+                        return;
+                    }
+                    raw_seq = Some(seq);
                 }
-                return;
+                Ok(loft_store::RawThreadSnapshot::Missing) => {
+                    let err = ErrorBody::new(ErrorCode::NotFound, "thread not found");
+                    let _ = out.send(ServerMsg::Fatal(err)).await;
+                    return;
+                }
+                Ok(loft_store::RawThreadSnapshot::Fallback) => {}
+                Err(err) => {
+                    let _ = out.send(ServerMsg::Fatal(err)).await;
+                    return;
+                }
             }
-            Err(err) => {
-                let _ = out.send(ServerMsg::Fatal(err)).await;
-                return;
-            }
-        };
-        let mut seq = match &snapshot {
-            Snapshot::Workspace { seq, .. }
-            | Snapshot::Thread { seq, .. }
-            | Snapshot::Terminal { seq, .. }
-            | Snapshot::Page { seq, .. }
-            | Snapshot::Device { seq, .. } => *seq,
-            Snapshot::Devices { .. }
-            | Snapshot::Door { .. }
-            | Snapshot::Machines { .. }
-            | Snapshot::MachineChat { .. }
-            | Snapshot::AgentSetup { .. } => 0,
-        };
-        if out
-            .send(ServerMsg::Snapshot { sub_id, snapshot })
-            .await
-            .is_err()
-        {
-            return;
         }
+        let mut seq = if let Some(seq) = raw_seq {
+            seq
+        } else {
+            let snapshot = match core.snapshot(&topic) {
+                Ok(s) => s,
+                // It was closed in this moment, maybe from another device: that
+                // is no reason to end the connection.
+                Err(_) if matches!(&topic, Topic::Terminal(_)) => {
+                    if let Topic::Terminal(id) = topic {
+                        let (code, exited) = (None, out);
+                        let _ = exited
+                            .send(ServerMsg::TerminalExited { sub_id, id, code })
+                            .await;
+                    }
+                    return;
+                }
+                Err(err) => {
+                    let _ = out.send(ServerMsg::Fatal(err)).await;
+                    return;
+                }
+            };
+            let seq = match &snapshot {
+                Snapshot::Workspace { seq, .. }
+                | Snapshot::Thread { seq, .. }
+                | Snapshot::Terminal { seq, .. }
+                | Snapshot::Page { seq, .. }
+                | Snapshot::Device { seq, .. } => *seq,
+                Snapshot::Devices { .. }
+                | Snapshot::Door { .. }
+                | Snapshot::Machines { .. }
+                | Snapshot::MachineChat { .. }
+                | Snapshot::AgentSetup { .. } => 0,
+            };
+            if out
+                .send(ServerMsg::Snapshot { sub_id, snapshot })
+                .await
+                .is_err()
+            {
+                return;
+            }
+            seq
+        };
         if topic == Topic::Workspace && has_window && listens.is_none() {
             listens = Some(core.window_listens());
         }
@@ -1134,7 +1400,7 @@ async fn forward_page(
     (conn_id, plays_sound): (u64, bool),
     sub_id: u64,
     page: loft_protocol::PageId,
-    out: Outbox,
+    out: ConnOut,
     mut acks: watch::Receiver<u64>,
 ) {
     // Subscribe before snapshotting so nothing falls in between.
@@ -1277,7 +1543,7 @@ fn matches_topic(topic: &Topic, event: &loft_protocol::Event) -> bool {
 
 /// A subscriber of the agents that are being set up: those now, then again
 /// whenever that changes.
-async fn forward_agents(core: Arc<Core>, sub_id: u64, out: Outbox) {
+async fn forward_agents(core: Arc<Core>, sub_id: u64, out: ConnOut) {
     let mut setups = core.agent_setups();
     loop {
         let agents = setups.borrow_and_update().clone();
@@ -1292,7 +1558,7 @@ async fn forward_agents(core: Arc<Core>, sub_id: u64, out: Outbox) {
 /// A subscriber of the list of simulators and emulators (ADR-0020): the
 /// list now, then again whenever it changes. The list is read again every
 /// few seconds while anyone subscribes.
-async fn forward_devices(core: Arc<Core>, sub_id: u64, out: Outbox) {
+async fn forward_devices(core: Arc<Core>, sub_id: u64, out: ConnOut) {
     let mut bus = core.subscribe();
     let devices = core.devices().clone();
     devices.watching_list(true);
@@ -1343,7 +1609,7 @@ async fn forward_device(
     core: Arc<Core>,
     sub_id: u64,
     device: loft_protocol::DeviceId,
-    out: Outbox,
+    out: ConnOut,
     mut acks: watch::Receiver<u64>,
 ) {
     let mut bus = core.subscribe();
@@ -1570,5 +1836,38 @@ mod tests {
         ] {
             assert_eq!(asked(frame), (id, op.map(str::to_owned)));
         }
+    }
+
+    #[test]
+    fn local_encode_framed_prefixes_exact_length_and_handles_oversized() {
+        let ok = pong(9);
+        let EncodedFrame::Ready(framed) = encode_framed(&ok, 1024) else {
+            panic!("expected Ready");
+        };
+        let len = u32::from_be_bytes(framed[..4].try_into().unwrap()) as usize;
+        assert_eq!(len, framed.len() - 4);
+        assert_eq!(
+            serde_json::from_slice::<ServerMsg>(&framed[4..]).unwrap(),
+            ok
+        );
+
+        let big_resp = ServerMsg::Response {
+            id: 11,
+            result: Ok(Response::Text {
+                text: "x".repeat(4096),
+            }),
+        };
+        let EncodedFrame::Ready(err_framed) = encode_framed(&big_resp, 1024) else {
+            panic!("expected error Response");
+        };
+        let err_len = u32::from_be_bytes(err_framed[..4].try_into().unwrap()) as usize;
+        assert_eq!(err_len, err_framed.len() - 4);
+        assert!(matches!(
+            serde_json::from_slice::<ServerMsg>(&err_framed[4..]).unwrap(),
+            ServerMsg::Response {
+                id: 11,
+                result: Err(_)
+            }
+        ));
     }
 }

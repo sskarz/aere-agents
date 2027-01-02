@@ -4,7 +4,7 @@
 
 use crate::{Client, ClientEvent, Pending, disconnect, dispatch};
 use anyhow::{Context as _, Result, bail};
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use futures::stream::SplitSink;
 use futures::{SinkExt as _, StreamExt as _};
 use loft_config::Paths;
@@ -141,36 +141,56 @@ impl Client {
         let writer_pending = pending.clone();
         tokio::spawn(async move {
             let _writing = writing;
+            let mut buf = BytesMut::with_capacity(512);
             loop {
-                let msg = tokio::select! {
+                let first = tokio::select! {
                     msg = out_rx.recv() => msg,
                     _ = &mut reader_done => break,
                 };
-                let Some(msg) = msg else {
+                let Some(first) = first else {
                     break;
                 };
-                let Ok(bytes) = serde_json::to_vec(&msg) else {
-                    continue;
-                };
-                if bytes.len() > longest {
-                    // Too large to send: that request fails, nothing else.
-                    tracing::warn!(len = bytes.len(), "a request is too large to send");
-                    if let ClientMsg::Request { id, .. } = msg {
-                        crate::fail(
-                            &writer_pending,
-                            id,
-                            ErrorBody::new(
-                                ErrorCode::BadRequest,
-                                format!(
-                                    "This is too large to send ({} MB).",
-                                    bytes.len().div_ceil(1024 * 1024)
-                                ),
-                            ),
-                        );
+                let mut pending_flush = false;
+                let mut current = Some(first);
+                let mut write_failed = false;
+                while let Some(msg) = current {
+                    buf.clear();
+                    if serde_json::to_writer(BufMut::writer(&mut buf), &msg).is_ok() {
+                        if buf.len() > longest {
+                            // Too large to send: that request fails, nothing else.
+                            tracing::warn!(len = buf.len(), "a request is too large to send");
+                            if let ClientMsg::Request { id, .. } = msg {
+                                crate::fail(
+                                    &writer_pending,
+                                    id,
+                                    ErrorBody::new(
+                                        ErrorCode::BadRequest,
+                                        format!(
+                                            "This is too large to send ({} MB).",
+                                            buf.len().div_ceil(1024 * 1024)
+                                        ),
+                                    ),
+                                );
+                            }
+                        } else {
+                            let frame = buf.split().freeze();
+                            if let Err(err) = sink.feed(frame).await {
+                                tracing::warn!(%err, "couldn't write to aere-agentsd; reconnecting");
+                                write_failed = true;
+                                break;
+                            }
+                            pending_flush = true;
+                        }
                     }
-                    continue;
+                    if buf.capacity() > 64 * 1024 {
+                        buf = BytesMut::with_capacity(512);
+                    }
+                    current = out_rx.try_recv().ok();
                 }
-                if let Err(err) = sink.send(Bytes::from(bytes)).await {
+                if write_failed {
+                    break;
+                }
+                if pending_flush && let Err(err) = sink.flush().await {
                     tracing::warn!(%err, "couldn't write to aere-agentsd; reconnecting");
                     break;
                 }

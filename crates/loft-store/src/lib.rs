@@ -243,6 +243,20 @@ pub struct InboxWrite {
     pub done: Option<u64>,
 }
 
+/// Result of assembling a length-prefixed `ServerMsg::Snapshot` wire frame for
+/// `Topic::Thread` directly from SQLite's stored JSON blobs.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RawThreadSnapshot {
+    /// The thread does not exist or is currently set aside.
+    Missing,
+    /// The thread exceeds `max_whole` items or contains a row that requires
+    /// full structured deserialization; fall back to `Core::snapshot`.
+    Fallback,
+    /// Complete `[u32 be len][JSON]` wire frame for `ServerMsg::Snapshot`,
+    /// paired with the consistent database sequence number `seq`.
+    Ready { seq: u64, frame: Vec<u8> },
+}
+
 /// How long the copy made before an upgrade is kept.
 const KEEP_COPY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// The most messages one search looks at.
@@ -454,14 +468,15 @@ impl Store {
     }
 
     fn init(conn: Connection, copy: Option<PathBuf>) -> Result<Self> {
+        conn.set_prepared_statement_cache_capacity(64);
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              PRAGMA foreign_keys=ON;
              PRAGMA busy_timeout=5000;
              PRAGMA temp_store=MEMORY;
-             PRAGMA cache_size=-64000;
-             PRAGMA mmap_size=268435456;
+             PRAGMA cache_size=-4000;
+             PRAGMA mmap_size=33554432;
              PRAGMA secure_delete=ON;",
         )?;
         let mut store = Self {
@@ -472,7 +487,14 @@ impl Store {
             life: Life::default(),
         };
         store.migrate()?;
+        store.shrink_memory();
         Ok(store)
+    }
+
+    /// Ask SQLite to release unused page-cache and scratch memory back to the
+    /// allocator (called after startup migrations/recovery and on idle).
+    pub fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
     }
 
     fn migrate(&mut self) -> Result<()> {
@@ -599,23 +621,24 @@ impl Store {
         self.life.check()?;
         let tx = self.conn.transaction()?;
         for write in inboxes {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO project_work(project_id, inbox, done) VALUES (?1, ?2, COALESCE(?3, 0))
                  ON CONFLICT(project_id) DO UPDATE SET
                      inbox = COALESCE(?2, inbox), done = MAX(done, COALESCE(?3, 0))",
-                params![
-                    write.project.as_str(),
-                    write.saved,
-                    write.done.map(|n| n as i64)
-                ],
-            )?;
+            )?
+            .execute(params![
+                write.project.as_str(),
+                write.saved,
+                write.done.map(|n| n as i64)
+            ])?;
         }
         let mut out = Vec::with_capacity(events.len());
         let (mut deleted, mut finished) = (false, Vec::new());
-        let mut aside = Aside {
+        let tracks_aside = !self.aside.is_empty() || events.iter().any(changes_aside);
+        let mut aside = tracks_aside.then(|| Aside {
             threads: self.aside.threads.clone(),
             projects: self.aside.projects.clone(),
-        };
+        });
         for event in events {
             let has_thread = match (&event, event.thread_id()) {
                 (Event::ThreadCreated { .. } | Event::ThreadDeleted { .. }, _) | (_, None) => true,
@@ -633,14 +656,21 @@ impl Store {
             );
             finished.extend(note_use(&tx, &event)?);
             apply(&tx, &event)?;
-            aside.hear(&event);
-            if !aside.hides(&tx, &event)? {
+            let hidden = if let Some(aside) = &mut aside {
+                aside.hear(&event);
+                aside.hides(&tx, &event)?
+            } else {
+                false
+            };
+            if !hidden {
                 out.push(numbered(&tx, event)?);
             }
         }
         say_how_they_stand(&tx, &mut out, &finished)?;
         tx.commit()?;
-        self.aside = aside;
+        if let Some(aside) = aside {
+            self.aside = aside;
+        }
         #[cfg(feature = "test-support")]
         self.life.wrote();
         if deleted {
@@ -710,13 +740,13 @@ impl Store {
     /// A project's inbox as it was last written, and the number of the last
     /// step that was done.
     pub fn inbox(&self, project: &ProjectId) -> Result<(Option<Vec<u8>>, u64)> {
-        let row = self
+        let mut stmt = self
             .conn
-            .query_row(
-                "SELECT inbox, done FROM project_work WHERE project_id = ?1",
-                [project.as_str()],
-                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)),
-            )
+            .prepare_cached("SELECT inbox, done FROM project_work WHERE project_id = ?1")?;
+        let row = stmt
+            .query_row([project.as_str()], |r| {
+                Ok((r.get(0)?, r.get::<_, i64>(1)? as u64))
+            })
             .optional()?;
         Ok(row.unwrap_or_default())
     }
@@ -726,10 +756,11 @@ impl Store {
     pub fn put_inbox_aside(&self, project: &ProjectId) -> Result<()> {
         #[cfg(feature = "test-support")]
         self.life.check()?;
-        self.conn.execute(
-            "UPDATE project_work SET unreadable = inbox, inbox = NULL WHERE project_id = ?1",
-            [project.as_str()],
-        )?;
+        self.conn
+            .prepare_cached(
+                "UPDATE project_work SET unreadable = inbox, inbox = NULL WHERE project_id = ?1",
+            )?
+            .execute([project.as_str()])?;
         Ok(())
     }
 
@@ -738,13 +769,14 @@ impl Store {
     pub fn new_thread_number(&self, project: &ProjectId) -> Result<u32> {
         #[cfg(feature = "test-support")]
         self.life.check()?;
-        Ok(self.conn.query_row(
-            "INSERT INTO project_work(project_id, threads) VALUES (?1, 1)
-             ON CONFLICT(project_id) DO UPDATE SET threads = threads + 1
-             RETURNING threads",
-            [project.as_str()],
-            |r| r.get(0),
-        )?)
+        Ok(self
+            .conn
+            .prepare_cached(
+                "INSERT INTO project_work(project_id, threads) VALUES (?1, 1)
+                 ON CONFLICT(project_id) DO UPDATE SET threads = threads + 1
+                 RETURNING threads",
+            )?
+            .query_row([project.as_str()], |r| r.get(0))?)
     }
 
     /// Projection-only update for a streaming item (it gets no number).
@@ -757,11 +789,43 @@ impl Store {
         upsert_item(&self.conn, item)
     }
 
+    /// Projection-only batch update for streaming items in a single transaction.
+    pub fn snapshot_items(&mut self, items: &[Item]) -> Result<()> {
+        match items {
+            [] => Ok(()),
+            [one] => self.snapshot_item(one),
+            many => {
+                let mut alive: HashSet<&ThreadId> = HashSet::new();
+                for item in many {
+                    if !alive.contains(&item.thread_id)
+                        && thread_exists(&self.conn, &item.thread_id)?
+                    {
+                        alive.insert(&item.thread_id);
+                    }
+                }
+                if alive.is_empty() {
+                    return Ok(());
+                }
+                #[cfg(feature = "test-support")]
+                self.life.check()?;
+                let tx = self.conn.transaction()?;
+                for item in many {
+                    if alive.contains(&item.thread_id) {
+                        upsert_item(&tx, item)?;
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            }
+        }
+    }
+
     pub fn record_process(&self, pid: u32, kind: &str, thread_id: Option<&ThreadId>) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO processes(pid, started_at_ms, kind, thread_id) VALUES (?1, ?2, ?3, ?4)",
-            params![pid, now_ms(), kind, thread_id.map(|t| t.as_str())],
-        )?;
+        self.conn
+            .prepare_cached(
+                "INSERT OR REPLACE INTO processes(pid, started_at_ms, kind, thread_id) VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![pid, now_ms(), kind, thread_id.map(|t| t.as_str())])?;
         Ok(())
     }
 
@@ -769,16 +833,18 @@ impl Store {
     /// the process now holding its pid).
     #[doc(hidden)]
     pub fn record_process_at(&self, pid: u32, kind: &str, at_ms: i64) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO processes(pid, started_at_ms, kind, thread_id) VALUES (?1, ?2, ?3, NULL)",
-            params![pid, at_ms, kind],
-        )?;
+        self.conn
+            .prepare_cached(
+                "INSERT OR REPLACE INTO processes(pid, started_at_ms, kind, thread_id) VALUES (?1, ?2, ?3, NULL)",
+            )?
+            .execute(params![pid, at_ms, kind])?;
         Ok(())
     }
 
     pub fn forget_process(&self, pid: u32) -> Result<()> {
         self.conn
-            .execute("DELETE FROM processes WHERE pid = ?1", params![pid])?;
+            .prepare_cached("DELETE FROM processes WHERE pid = ?1")?
+            .execute(params![pid])?;
         Ok(())
     }
 
@@ -788,24 +854,27 @@ impl Store {
         #[cfg(feature = "test-support")]
         self.life.check()?;
         match command {
-            Some(command) => self.conn.execute(
-                "INSERT INTO setups(thread_id, command) VALUES (?1, ?2)
-                 ON CONFLICT(thread_id) DO UPDATE SET command = excluded.command",
-                params![thread.as_str(), command],
-            )?,
-            None => self.conn.execute(
-                "DELETE FROM setups WHERE thread_id = ?1",
-                params![thread.as_str()],
-            )?,
+            Some(command) => self
+                .conn
+                .prepare_cached(
+                    "INSERT INTO setups(thread_id, command) VALUES (?1, ?2)
+                     ON CONFLICT(thread_id) DO UPDATE SET command = excluded.command",
+                )?
+                .execute(params![thread.as_str(), command])?,
+            None => self
+                .conn
+                .prepare_cached("DELETE FROM setups WHERE thread_id = ?1")?
+                .execute(params![thread.as_str()])?,
         };
         Ok(())
     }
 
     pub fn setup(&self, thread: &ThreadId) -> Result<Option<String>> {
-        let command = "SELECT command FROM setups WHERE thread_id = ?1";
-        Ok(self
+        let mut stmt = self
             .conn
-            .query_row(command, params![thread.as_str()], |r| r.get(0))
+            .prepare_cached("SELECT command FROM setups WHERE thread_id = ?1")?;
+        Ok(stmt
+            .query_row(params![thread.as_str()], |r| r.get(0))
             .optional()?)
     }
 
@@ -819,12 +888,13 @@ impl Store {
         if !thread_exists(&self.conn, thread)? {
             return Ok(());
         }
-        self.conn.execute(
-            "INSERT INTO view_state(thread_id, item_id, updated_at_ms, data) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(thread_id, item_id) DO UPDATE SET
-                 updated_at_ms = excluded.updated_at_ms, data = excluded.data",
-            params![thread.as_str(), item.as_str(), now_ms(), json(state)?],
-        )?;
+        self.conn
+            .prepare_cached(
+                "INSERT INTO view_state(thread_id, item_id, updated_at_ms, data) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(thread_id, item_id) DO UPDATE SET
+                     updated_at_ms = excluded.updated_at_ms, data = excluded.data",
+            )?
+            .execute(params![thread.as_str(), item.as_str(), now_ms(), json(state)?])?;
         Ok(())
     }
 
@@ -834,15 +904,16 @@ impl Store {
         thread: &ThreadId,
         item: &loft_protocol::ItemId,
     ) -> Result<Option<serde_json::Value>> {
-        let data: Option<String> = self
+        let mut stmt = self
             .conn
-            .query_row(
-                "SELECT data FROM view_state WHERE thread_id = ?1 AND item_id = ?2",
-                params![thread.as_str(), item.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(data.and_then(|d| serde_json::from_str(&d).ok()))
+            .prepare_cached("SELECT data FROM view_state WHERE thread_id = ?1 AND item_id = ?2")?;
+        let parsed = stmt
+            .query_row(params![thread.as_str(), item.as_str()], |r| {
+                Ok(serde_json::from_slice(r.get_ref(0)?.as_bytes().unwrap_or_default()).ok())
+            })
+            .optional()?
+            .flatten();
+        Ok(parsed)
     }
 
     /// Recorded agent processes: pid, kind, and when each was recorded.
@@ -865,8 +936,119 @@ impl Store {
     pub fn max_seq(&self) -> Result<u64> {
         let seq: i64 = self
             .conn
-            .query_row("SELECT seq FROM last_event", [], |r| r.get(0))?;
+            .prepare_cached("SELECT seq FROM last_event")?
+            .query_row([], |r| r.get(0))?;
         Ok(seq as u64)
+    }
+
+    /// Assemble a length-prefixed (`[u32 be len][JSON]`) `ServerMsg::Snapshot`
+    /// wire frame for `Topic::Thread` straight from SQLite's stored JSON blobs,
+    /// avoiding deserialize+reserialize churn when the thread fits in one page.
+    pub fn thread_snapshot_raw_frame(
+        &self,
+        sub_id: u64,
+        id: &ThreadId,
+        max_whole: usize,
+    ) -> Result<RawThreadSnapshot> {
+        use std::io::Write as _;
+
+        if self.aside.threads.contains(id) {
+            return Ok(RawThreadSnapshot::Missing);
+        }
+        let seq = self.max_seq()?;
+        let mut buf = Vec::with_capacity(16 * 1024);
+        buf.extend_from_slice(&[0u8; 4]);
+        write!(
+            &mut buf,
+            r#"{{"type":"snapshot","sub_id":{sub_id},"snapshot":{{"kind":"thread","seq":{seq},"thread":"#
+        )?;
+        let thread_state = {
+            let mut thread_stmt = self
+                .conn
+                .prepare_cached("SELECT project_id, data FROM threads WHERE id = ?1")?;
+            thread_stmt
+                .query_row([id.as_str()], |row| {
+                    if !self.aside.projects.is_empty() {
+                        let project = row.get_ref(0)?.as_str()?;
+                        if self.aside.projects.contains(&ProjectId(project.to_owned())) {
+                            return Ok(Some(false));
+                        }
+                    }
+                    let Some(bytes) = raw_json_object(row.get_ref(1)?) else {
+                        return Ok(None);
+                    };
+                    buf.extend_from_slice(bytes);
+                    Ok(Some(true))
+                })
+                .optional()?
+        };
+        match thread_state {
+            None | Some(Some(false)) => return Ok(RawThreadSnapshot::Missing),
+            Some(None) => return Ok(RawThreadSnapshot::Fallback),
+            Some(Some(true)) => {}
+        }
+
+        buf.extend_from_slice(br#","turns":["#);
+        if !append_raw_json_rows(
+            &self.conn,
+            "SELECT data FROM turns WHERE thread_id = ?1 ORDER BY ordinal",
+            id.as_str(),
+            None,
+            &mut buf,
+        )? {
+            return Ok(RawThreadSnapshot::Fallback);
+        }
+
+        buf.extend_from_slice(br#"],"items":["#);
+        if !append_raw_json_rows(
+            &self.conn,
+            "SELECT data FROM items WHERE thread_id = ?1 ORDER BY ordinal",
+            id.as_str(),
+            Some(max_whole),
+            &mut buf,
+        )? {
+            return Ok(RawThreadSnapshot::Fallback);
+        }
+
+        buf.extend_from_slice(br#"],"requests":["#);
+        if !append_raw_json_rows(
+            &self.conn,
+            "SELECT data FROM requests WHERE thread_id = ?1",
+            id.as_str(),
+            None,
+            &mut buf,
+        )? {
+            return Ok(RawThreadSnapshot::Fallback);
+        }
+        buf.push(b']');
+
+        let mut queue_stmt = self
+            .conn
+            .prepare_cached("SELECT data FROM queues WHERE thread_id = ?1")?;
+        let queue_ok = queue_stmt
+            .query_row([id.as_str()], |row| {
+                let Some(bytes) = raw_json_array(row.get_ref(0)?) else {
+                    return Ok(false);
+                };
+                let non_empty = bytes.len() > 2
+                    && bytes[1..bytes.len() - 1]
+                        .iter()
+                        .any(|b| !b.is_ascii_whitespace());
+                if non_empty {
+                    buf.extend_from_slice(br#","queue":"#);
+                    buf.extend_from_slice(bytes);
+                }
+                Ok(true)
+            })
+            .optional()?;
+        if queue_ok == Some(false) {
+            return Ok(RawThreadSnapshot::Fallback);
+        }
+
+        buf.extend_from_slice(b"}}");
+        let payload_len = u32::try_from(buf.len() - 4).context("thread snapshot exceeds u32")?;
+        buf[..4].copy_from_slice(&payload_len.to_be_bytes());
+        Ok(RawThreadSnapshot::Ready { seq, frame: buf })
     }
 
     /// All but those set aside, as in everything here that doesn't say
@@ -1138,14 +1320,10 @@ impl Store {
 
     /// One item of a thread, by id.
     pub fn item(&self, thread: &ThreadId, id: &ItemId) -> Result<Option<Item>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT data FROM items WHERE id = ?1 AND thread_id = ?2")?;
-        let data: Option<String> = stmt
-            .query_row([id.as_str(), thread.as_str()], |r| r.get(0))
-            .optional()?;
-        data.map(|d| serde_json::from_str(&d).map_err(Into::into))
-            .transpose()
+        self.query_one(
+            "SELECT data FROM items WHERE id = ?1 AND thread_id = ?2",
+            [id.as_str(), thread.as_str()],
+        )
     }
 
     /// A thread's items from the newest back, one at a time, until `pick`
@@ -1223,10 +1401,11 @@ impl Store {
     pub fn shell_left(&mut self, thread: &ThreadId) -> Result<()> {
         #[cfg(feature = "test-support")]
         self.life.check()?;
-        self.conn.execute(
-            "INSERT OR IGNORE INTO shells_left SELECT id FROM threads WHERE id = ?1",
-            [thread.as_str()],
-        )?;
+        self.conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO shells_left SELECT id FROM threads WHERE id = ?1",
+            )?
+            .execute([thread.as_str()])?;
         #[cfg(feature = "test-support")]
         self.life.wrote();
         Ok(())
@@ -1319,20 +1498,18 @@ impl Store {
     }
 
     pub fn next_item_ordinal(&self, thread: &ThreadId) -> Result<u64> {
-        let max: Option<i64> = self.conn.query_row(
-            "SELECT MAX(ordinal) FROM items WHERE thread_id = ?1",
-            [thread.as_str()],
-            |r| r.get(0),
-        )?;
+        let max: Option<i64> = self
+            .conn
+            .prepare_cached("SELECT MAX(ordinal) FROM items WHERE thread_id = ?1")?
+            .query_row([thread.as_str()], |r| r.get(0))?;
         Ok(max.map(|m| m as u64 + 1).unwrap_or(0))
     }
 
     pub fn next_turn_ordinal(&self, thread: &ThreadId) -> Result<u32> {
-        let max: Option<i64> = self.conn.query_row(
-            "SELECT MAX(ordinal) FROM turns WHERE thread_id = ?1",
-            [thread.as_str()],
-            |r| r.get(0),
-        )?;
+        let max: Option<i64> = self
+            .conn
+            .prepare_cached("SELECT MAX(ordinal) FROM turns WHERE thread_id = ?1")?
+            .query_row([thread.as_str()], |r| r.get(0))?;
         Ok(max.map(|m| m as u32 + 1).unwrap_or(1))
     }
 
@@ -1357,9 +1534,13 @@ impl Store {
         p: P,
     ) -> Result<Option<T>> {
         let mut stmt = self.conn.prepare_cached(sql)?;
-        let data: Option<String> = stmt.query_row(p, |r| r.get(0)).optional()?;
-        data.map(|d| serde_json::from_str(&d).map_err(Into::into))
-            .transpose()
+        stmt.query_row(p, |r| {
+            let bytes = r.get_ref(0)?.as_bytes().unwrap_or_default();
+            Ok(serde_json::from_slice(bytes))
+        })
+        .optional()?
+        .transpose()
+        .map_err(Into::into)
     }
 }
 
@@ -1483,12 +1664,14 @@ fn say_how_they_stand(
                 _ => None,
             })
             .collect();
-        let stored = match own.last() {
-            Some(thread) => Some((**thread).clone()),
-            None => stored_thread(conn, &id)?,
+        let (stored, check_exists) = match own.last() {
+            Some(thread) => (Some((**thread).clone()), true),
+            None => (stored_thread(conn, &id)?, false),
         };
         // (Or deleted in the same stroke.)
-        let Some(mut thread) = stored.filter(|_| thread_exists(conn, &id).unwrap_or(false)) else {
+        let Some(mut thread) =
+            stored.filter(|_| !check_exists || thread_exists(conn, &id).unwrap_or(false))
+        else {
             continue;
         };
         let waits = waits_for_person(conn, &thread)?;
@@ -1610,54 +1793,113 @@ fn json<T: Serialize>(v: &T) -> rusqlite::Result<String> {
     serde_json::to_string(v).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
 }
 
+fn changes_aside(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::ThreadAside { .. }
+            | Event::ThreadBack { .. }
+            | Event::ThreadDeleted { .. }
+            | Event::ProjectAside { .. }
+            | Event::ProjectBack { .. }
+            | Event::ProjectRemoved { .. }
+    )
+}
+
+fn raw_json_object(data: ValueRef<'_>) -> Option<&[u8]> {
+    let bytes = match data {
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes.trim_ascii(),
+        _ => return None,
+    };
+    (bytes.starts_with(b"{") && bytes.ends_with(b"}") && std::str::from_utf8(bytes).is_ok())
+        .then_some(bytes)
+}
+
+fn raw_json_array(data: ValueRef<'_>) -> Option<&[u8]> {
+    let bytes = match data {
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes.trim_ascii(),
+        _ => return None,
+    };
+    (bytes.starts_with(b"[") && bytes.ends_with(b"]") && std::str::from_utf8(bytes).is_ok())
+        .then_some(bytes)
+}
+
+fn append_raw_json_rows(
+    conn: &Connection,
+    sql: &str,
+    thread_id: &str,
+    limit: Option<usize>,
+    buf: &mut Vec<u8>,
+) -> Result<bool> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut rows = stmt.query([thread_id])?;
+    let mut count = 0usize;
+    while let Some(row) = rows.next()? {
+        count += 1;
+        if limit.is_some_and(|max| count > max) {
+            return Ok(false);
+        }
+        let Some(bytes) = raw_json_object(row.get_ref(0)?) else {
+            return Ok(false);
+        };
+        if count > 1 {
+            buf.push(b',');
+        }
+        buf.extend_from_slice(bytes);
+    }
+    Ok(true)
+}
+
 /// Apply one event to the projection tables.
 fn apply(conn: &Connection, event: &Event) -> Result<()> {
     match event {
         Event::ProjectAdded { project } => {
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT INTO projects(id, root_path, created_at_ms, data) VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    project.id.as_str(),
-                    project.root_path,
-                    project.created_at_ms,
-                    json(project)?
-                ],
-            )?;
+            )?
+            .execute(params![
+                project.id.as_str(),
+                project.root_path,
+                project.created_at_ms,
+                json(project)?
+            ])?;
         }
         Event::ProjectUpdated { project } => {
-            conn.execute(
-                "UPDATE projects SET data = ?2, root_path = ?3 WHERE id = ?1",
-                params![project.id.as_str(), json(project)?, project.root_path],
-            )?;
+            conn.prepare_cached("UPDATE projects SET data = ?2, root_path = ?3 WHERE id = ?1")?
+                .execute(params![
+                    project.id.as_str(),
+                    json(project)?,
+                    project.root_path
+                ])?;
         }
         Event::ProjectRemoved { project_id } => {
-            conn.execute(
-                "DELETE FROM projects WHERE id = ?1",
-                params![project_id.as_str()],
-            )?;
-            conn.execute(
-                "DELETE FROM project_work WHERE project_id = ?1",
-                params![project_id.as_str()],
-            )?;
+            conn.prepare_cached("DELETE FROM projects WHERE id = ?1")?
+                .execute(params![project_id.as_str()])?;
+            conn.prepare_cached("DELETE FROM project_work WHERE project_id = ?1")?
+                .execute(params![project_id.as_str()])?;
         }
         Event::ThreadCreated { thread } | Event::ThreadUpdated { thread } => {
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT INTO threads(id, project_id, updated_at_ms, data) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(id) DO UPDATE SET updated_at_ms = excluded.updated_at_ms, data = excluded.data",
-                params![thread.id.as_str(), thread.project_id.as_str(), thread.updated_at_ms, json(thread)?],
-            )?;
+            )?
+            .execute(params![
+                thread.id.as_str(),
+                thread.project_id.as_str(),
+                thread.updated_at_ms,
+                json(thread)?
+            ])?;
         }
         Event::TurnStarted { turn } | Event::TurnUpdated { turn } => {
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT INTO turns(id, thread_id, ordinal, data) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(id) DO UPDATE SET data = excluded.data",
-                params![
-                    turn.id.as_str(),
-                    turn.thread_id.as_str(),
-                    turn.ordinal,
-                    json(turn)?
-                ],
-            )?;
+            )?
+            .execute(params![
+                turn.id.as_str(),
+                turn.thread_id.as_str(),
+                turn.ordinal,
+                json(turn)?
+            ])?;
         }
         Event::ItemUpserted { item } => upsert_item(conn, item)?,
         Event::ThreadDeleted { thread_id } => {
@@ -1673,50 +1915,46 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
                 "DELETE FROM shells_left WHERE thread_id = ?1",
                 "DELETE FROM threads WHERE id = ?1",
             ] {
-                conn.execute(sql, params![id])?;
+                conn.prepare_cached(sql)?.execute(params![id])?;
             }
         }
         Event::RequestOpened { request } | Event::RequestUpdated { request } => {
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT INTO requests(id, thread_id, data) VALUES (?1, ?2, ?3)
                  ON CONFLICT(id) DO UPDATE SET data = excluded.data",
-                params![
-                    request.id.as_str(),
-                    request.thread_id.as_str(),
-                    json(request)?
-                ],
-            )?;
+            )?
+            .execute(params![
+                request.id.as_str(),
+                request.thread_id.as_str(),
+                json(request)?
+            ])?;
         }
         Event::QueueUpdated { thread_id, queue } => {
             if queue.is_empty() {
-                conn.execute(
-                    "DELETE FROM queues WHERE thread_id = ?1",
-                    params![thread_id.as_str()],
-                )?;
+                conn.prepare_cached("DELETE FROM queues WHERE thread_id = ?1")?
+                    .execute(params![thread_id.as_str()])?;
             } else {
-                conn.execute(
+                conn.prepare_cached(
                     "INSERT INTO queues(thread_id, data) VALUES (?1, ?2)
                      ON CONFLICT(thread_id) DO UPDATE SET data = excluded.data",
-                    params![thread_id.as_str(), json(queue)?],
-                )?;
+                )?
+                .execute(params![thread_id.as_str(), json(queue)?])?;
             }
         }
         Event::AutomationUpdated { automation } => {
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT INTO automations(id, created_at_ms, data) VALUES (?1, ?2, ?3)
                  ON CONFLICT(id) DO UPDATE SET data = excluded.data",
-                params![
-                    automation.id.as_str(),
-                    automation.created_at_ms,
-                    json(automation)?
-                ],
-            )?;
+            )?
+            .execute(params![
+                automation.id.as_str(),
+                automation.created_at_ms,
+                json(automation)?
+            ])?;
         }
         Event::AutomationDeleted { automation_id } => {
-            conn.execute(
-                "DELETE FROM automations WHERE id = ?1",
-                params![automation_id.as_str()],
-            )?;
+            conn.prepare_cached("DELETE FROM automations WHERE id = ?1")?
+                .execute(params![automation_id.as_str()])?;
         }
         // Only in memory ([`Aside`]).
         Event::ThreadAside { .. }
@@ -1740,16 +1978,16 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
 }
 
 fn upsert_item(conn: &Connection, item: &Item) -> Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO items(id, thread_id, ordinal, data) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(id) DO UPDATE SET data = excluded.data",
-        params![
-            item.id.as_str(),
-            item.thread_id.as_str(),
-            item.ordinal as i64,
-            json(item)?
-        ],
-    )?;
+    )?
+    .execute(params![
+        item.id.as_str(),
+        item.thread_id.as_str(),
+        item.ordinal as i64,
+        json(item)?
+    ])?;
     Ok(())
 }
 
@@ -3272,5 +3510,189 @@ mod tests {
             }])
             .unwrap();
         assert!(store.queue(&t.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn raw_thread_snapshot_matches_structured_500_rows() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = project();
+        let t = thread(&p);
+        let mut events = vec![
+            Event::ProjectAdded { project: p.clone() },
+            Event::ThreadCreated { thread: t.clone() },
+        ];
+        for turn_ord in 1..=250u32 {
+            let mut trn = turn(&t, turn_ord);
+            trn.status = TurnStatus::Completed;
+            trn.ended_at_ms = Some(trn.started_at_ms + 50);
+            let turn_id = trn.id.clone();
+            events.push(Event::TurnStarted { turn: trn });
+            let base_ord = u64::from(turn_ord - 1) * 2;
+            let mut user = item(&t, base_ord, "");
+            user.turn_id = Some(turn_id.clone());
+            user.body = ItemBody::UserMessage {
+                text: format!("Prompt {turn_ord}: \"quoted\" & `code`\n- line 2"),
+                attachments: vec![],
+                from: None,
+            };
+            let mut reply = item(
+                &t,
+                base_ord + 1,
+                &format!("## Turn {turn_ord}\n```rust\nfn f_{turn_ord}() {{}}\n```\n"),
+            );
+            reply.turn_id = Some(turn_id);
+            events.push(Event::ItemUpserted { item: user });
+            events.push(Event::ItemUpserted { item: reply });
+        }
+        let req = RuntimeRequest {
+            id: RequestId("req-1".into()),
+            thread_id: t.id.clone(),
+            turn_id: None,
+            item_id: None,
+            kind: RequestKind::Question,
+            title: "Continue?".into(),
+            detail: serde_json::json!({"ok": true}),
+            options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
+            status: RequestStatus::Open,
+            decision: None,
+            opened_at_ms: 99,
+            reply: None,
+        };
+        events.push(Event::RequestOpened { request: req });
+        events.push(Event::QueueUpdated {
+            thread_id: t.id.clone(),
+            queue: vec![QueuedMessage {
+                id: 7,
+                text: "next up".into(),
+                attachments: vec![],
+                queued_at_ms: 100,
+                from: None,
+                most: None,
+                is_held: false,
+            }],
+        });
+        store.commit(events).unwrap();
+
+        let sub_id = 42u64;
+        let RawThreadSnapshot::Ready { seq, frame } = store
+            .thread_snapshot_raw_frame(sub_id, &t.id, 1500)
+            .unwrap()
+        else {
+            panic!("expected RawThreadSnapshot::Ready");
+        };
+        let expected_len = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+        assert_eq!(expected_len, frame.len() - 4);
+        let decoded: ServerMsg = serde_json::from_slice(&frame[4..]).unwrap();
+        let expected = ServerMsg::Snapshot {
+            sub_id,
+            snapshot: Snapshot::Thread {
+                seq: store.max_seq().unwrap(),
+                thread: store.thread(&t.id).unwrap().unwrap(),
+                turns: store.turns(&t.id).unwrap(),
+                items: store.items(&t.id).unwrap(),
+                requests: store.requests(&t.id).unwrap(),
+                queue: store.queue(&t.id).unwrap(),
+                older: false,
+                outline: Vec::new(),
+            },
+        };
+        assert_eq!(seq, store.max_seq().unwrap());
+        assert_eq!(decoded, expected);
+
+        // Over max_whole falls back cleanly for paging.
+        assert_eq!(
+            store.thread_snapshot_raw_frame(sub_id, &t.id, 499).unwrap(),
+            RawThreadSnapshot::Fallback
+        );
+        // Unknown and aside threads return Missing.
+        assert_eq!(
+            store
+                .thread_snapshot_raw_frame(sub_id, &ThreadId::new(), 1500)
+                .unwrap(),
+            RawThreadSnapshot::Missing
+        );
+        store
+            .commit(vec![Event::ThreadAside {
+                thread_id: t.id.clone(),
+            }])
+            .unwrap();
+        assert_eq!(
+            store
+                .thread_snapshot_raw_frame(sub_id, &t.id, 1500)
+                .unwrap(),
+            RawThreadSnapshot::Missing
+        );
+        store
+            .commit(vec![Event::ThreadBack {
+                thread: store.thread_even_aside(&t.id).unwrap().unwrap(),
+            }])
+            .unwrap();
+        // Corrupt row triggers Fallback rather than emitting invalid JSON.
+        store
+            .conn
+            .execute(
+                "UPDATE items SET data = 'not-json' WHERE thread_id = ?1 AND ordinal = 0",
+                [t.id.as_str()],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .thread_snapshot_raw_frame(sub_id, &t.id, 1500)
+                .unwrap(),
+            RawThreadSnapshot::Fallback
+        );
+    }
+
+    #[test]
+    fn snapshot_items_batches_streaming_updates_without_data_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("streaming.sqlite");
+        let p = project();
+        let t = thread(&p);
+        let ghost = ThreadId::new();
+        let mut first = item(&t, 0, "hello");
+        first.status = ItemStatus::InProgress;
+        let mut second = item(&t, 1, "world");
+        second.status = ItemStatus::InProgress;
+        let mut stray = item(&t, 2, "stray");
+        stray.thread_id = ghost;
+
+        {
+            let mut store = Store::open(&path).unwrap();
+            store
+                .commit(vec![
+                    Event::ProjectAdded { project: p },
+                    Event::ThreadCreated { thread: t.clone() },
+                    Event::ItemUpserted {
+                        item: first.clone(),
+                    },
+                    Event::ItemUpserted {
+                        item: second.clone(),
+                    },
+                ])
+                .unwrap();
+            // Empty batch is a no-op.
+            store.snapshot_items(&[]).unwrap();
+            // Single-item update.
+            first.body = ItemBody::AssistantMessage {
+                text: "hello streaming".into(),
+            };
+            store.snapshot_items(std::slice::from_ref(&first)).unwrap();
+            // Multi-item batch persists valid thread items and ignores deleted/unknown threads.
+            first.body = ItemBody::AssistantMessage {
+                text: "hello streaming final".into(),
+            };
+            second.body = ItemBody::AssistantMessage {
+                text: "world streaming final".into(),
+            };
+            store
+                .snapshot_items(&[first.clone(), stray, second.clone()])
+                .unwrap();
+            store.shrink_memory();
+        }
+
+        let reopened = Store::open(&path).unwrap();
+        let items = reopened.items(&t.id).unwrap();
+        assert_eq!(items, vec![first, second]);
     }
 }
