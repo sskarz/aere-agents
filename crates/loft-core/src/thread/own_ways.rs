@@ -3,7 +3,7 @@
 //! message for the turn goes in, whether what waits goes at once after a stop, and whether it goes as one message. An agent
 //! whose ways aren't known keeps to the queue's own rules.
 
-use super::{PersonStop, ThreadActor};
+use super::ThreadActor;
 use crate::CoreResult;
 use aere_box::Agent;
 use aere_box::queue::Style;

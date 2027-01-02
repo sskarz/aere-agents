@@ -1591,7 +1591,7 @@ impl ThreadActor {
                 }
                 let is_time = self
                     .reset
-                    .retry_at()
+                    .retry_at
                     .is_none_or(|at| at <= tokio::time::Instant::now());
                 #[cfg(test)]
                 let is_time = self.core.plan_use.is_reset_time().unwrap_or(is_time);
