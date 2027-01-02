@@ -268,100 +268,25 @@ impl HomeBefore {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Coordinator,
+/// Fixed facts of a chat of a project.
+#[derive(Clone, Copy, Default)]
+struct KnownFlags {
+    is_coordinator: bool,
+    /// The inbox was told that it started.
+    is_started: bool,
     /// A coordinator that the person deleted and can still take back: its
     /// project hears nothing of it.
-    Aside,
-    Thread,
-    /// The inbox was told that it started.
-    StartedThread,
+    is_aside: bool,
 }
 
-impl Kind {
-    fn is_coordinator(self) -> bool {
-        matches!(self, Self::Coordinator | Self::Aside)
-    }
-
-    fn is_aside(self) -> bool {
-        matches!(self, Self::Aside)
-    }
-
-    fn set_aside(&mut self) {
-        if matches!(self, Self::Coordinator) {
-            *self = Self::Aside;
-        }
-    }
-
-    fn take_aside(&mut self) -> bool {
-        if matches!(self, Self::Aside) {
-            *self = Self::Coordinator;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn mark_started(&mut self) -> bool {
-        match self {
-            Self::Thread => {
-                *self = Self::StartedThread;
-                false
-            }
-            Self::StartedThread => true,
-            _ => false,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Resolution {
-    Open,
-    Resolved,
-}
-
-impl Resolution {
-    fn from_bool(resolved: bool) -> Self {
-        if resolved { Self::Resolved } else { Self::Open }
-    }
-
-    fn is_resolved(self) -> bool {
-        matches!(self, Self::Resolved)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Availability {
-    Ready,
-    StartsAgain,
-    UsedUp,
-    StartsAgainUsedUp,
-}
-
-impl Availability {
-    fn new(starts_again: bool, is_used_up: bool) -> Self {
-        match (starts_again, is_used_up) {
-            (false, false) => Self::Ready,
-            (true, false) => Self::StartsAgain,
-            (false, true) => Self::UsedUp,
-            (true, true) => Self::StartsAgainUsedUp,
-        }
-    }
-
-    fn starts_again(self) -> bool {
-        matches!(self, Self::StartsAgain | Self::StartsAgainUsedUp)
-    }
-
-    fn is_used_up(self) -> bool {
-        matches!(self, Self::UsedUp | Self::StartsAgainUsedUp)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Author {
-    Person,
-    Other,
+/// Whether it is resolved and whether its agent has to start again.
+#[derive(Clone, Copy, Default)]
+struct KnownWork {
+    is_resolved: bool,
+    /// Its agent has to start again, and takes no message before.
+    starts_again: bool,
+    /// It is at its limit.
+    is_used_up: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -371,34 +296,26 @@ enum TurnKind {
     Own,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PlanAnswer {
-    Undecided,
-    Declined,
-}
-
-struct EndedTurn {
-    kind: TurnKind,
-    plan: PlanAnswer,
-}
-
 #[derive(Clone)]
 enum TurnPhase {
     Idle {
-        author: Author,
+        is_persons: bool,
+        told_uncommitted: bool,
     },
     Running {
         id: TurnId,
-        author: Author,
+        is_persons: bool,
         kind: TurnKind,
-        plan: PlanAnswer,
+        declined_plan: bool,
+        told_uncommitted: bool,
     },
 }
 
 impl TurnPhase {
     fn idle() -> Self {
         Self::Idle {
-            author: Author::Other,
+            is_persons: false,
+            told_uncommitted: false,
         }
     }
 
@@ -413,10 +330,25 @@ impl TurnPhase {
         }
     }
 
-    fn author(&self) -> Author {
+    fn is_persons(&self) -> bool {
         match self {
-            Self::Idle { author } | Self::Running { author, .. } => *author,
+            Self::Idle { is_persons, .. } | Self::Running { is_persons, .. } => *is_persons,
         }
+    }
+
+    /// Whether this is the first time in this turn that it is asked.
+    fn first_uncommitted(&mut self) -> bool {
+        let told = match self {
+            Self::Idle {
+                told_uncommitted, ..
+            }
+            | Self::Running {
+                told_uncommitted, ..
+            } => told_uncommitted,
+        };
+        let first = !*told;
+        *told = true;
+        first
     }
 
     fn is_own(&self) -> bool {
@@ -429,114 +361,101 @@ impl TurnPhase {
         )
     }
 
-    fn start(&mut self, id: TurnId, author: Author, kind: TurnKind) {
+    fn start(&mut self, id: TurnId, is_persons: bool, kind: TurnKind) {
         *self = Self::Running {
             id,
-            author,
+            is_persons,
             kind,
-            plan: PlanAnswer::Undecided,
+            declined_plan: false,
+            told_uncommitted: false,
         };
     }
 
-    fn set_author(&mut self, author: Author) {
-        match self {
-            Self::Idle { author: current }
-            | Self::Running {
-                author: current, ..
-            } => {
-                *current = author;
+    fn start_keeping_note(&mut self, id: TurnId, is_persons: bool, kind: TurnKind) {
+        let told_uncommitted = match self {
+            Self::Idle {
+                told_uncommitted, ..
             }
+            | Self::Running {
+                told_uncommitted, ..
+            } => *told_uncommitted,
+        };
+        *self = Self::Running {
+            id,
+            is_persons,
+            kind,
+            declined_plan: false,
+            told_uncommitted,
+        };
+    }
+
+    fn set_persons(&mut self, is_persons: bool) {
+        match self {
+            Self::Idle {
+                is_persons: current,
+                ..
+            }
+            | Self::Running {
+                is_persons: current,
+                ..
+            } => *current = is_persons,
         }
     }
 
     fn clear_plan(&mut self) {
-        if let Self::Running { plan, .. } = self {
-            *plan = PlanAnswer::Undecided;
+        if let Self::Running { declined_plan, .. } = self {
+            *declined_plan = false;
         }
     }
 
     fn decline_plan(&mut self, declined: bool) {
-        if let Self::Running { plan, .. } = self {
-            *plan = if declined {
-                PlanAnswer::Declined
-            } else {
-                PlanAnswer::Undecided
-            };
+        if let Self::Running { declined_plan, .. } = self {
+            *declined_plan = declined;
         }
     }
 
     fn end(&mut self) {
-        let author = self.author();
-        *self = Self::Idle { author };
-    }
-
-    fn finish(&mut self) -> EndedTurn {
-        let ended = match self {
-            Self::Running { kind, plan, .. } => EndedTurn {
-                kind: *kind,
-                plan: *plan,
-            },
-            Self::Idle { .. } => EndedTurn {
-                kind: TurnKind::Message,
-                plan: PlanAnswer::Undecided,
-            },
+        let values = match self {
+            Self::Running {
+                is_persons,
+                told_uncommitted,
+                ..
+            } => (*is_persons, *told_uncommitted),
+            Self::Idle { .. } => return,
         };
-        let author = self.author();
-        *self = Self::Idle { author };
-        ended
+        *self = Self::Idle {
+            is_persons: values.0,
+            told_uncommitted: values.1,
+        };
     }
-}
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WaitingBy {
-    Other,
-    Person,
-}
-
-impl Default for WaitingBy {
-    fn default() -> Self {
-        Self::Other
+    fn finish(&mut self) -> (TurnKind, bool) {
+        let ended = match self {
+            Self::Running {
+                kind,
+                declined_plan,
+                ..
+            } => (*kind, *declined_plan),
+            Self::Idle { .. } => (TurnKind::Message, false),
+        };
+        self.end();
+        ended
     }
 }
 
 #[derive(Clone, Copy, Default)]
 struct InLine {
     count: usize,
-    persons: WaitingBy,
+    /// The person wrote one that waits.
+    persons_wait: bool,
 }
 
 impl InLine {
     fn of(queue: &[QueuedMessage]) -> Self {
         Self {
             count: in_line(queue),
-            persons: if queue.iter().any(|m| m.from.is_none()) {
-                WaitingBy::Person
-            } else {
-                WaitingBy::Other
-            },
+            persons_wait: queue.iter().any(|m| m.from.is_none()),
         }
-    }
-
-    fn is_empty(self) -> bool {
-        self.count == 0
-    }
-
-    fn has_persons(self) -> bool {
-        matches!(self.persons, WaitingBy::Person)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Uncommitted {
-    No,
-    Yes,
-}
-
-impl Uncommitted {
-    fn take(&mut self) -> bool {
-        let was = matches!(self, Self::Yes);
-        *self = Self::No;
-        was
     }
 }
 
@@ -545,22 +464,19 @@ impl Uncommitted {
 struct Known {
     project: ProjectId,
     id: Id,
-    kind: Kind,
+    flags: KnownFlags,
     agent: HarnessId,
     title: String,
     /// Where it works.
     folder: String,
-    resolved: Resolution,
+    work: KnownWork,
     tasks: usize,
     tasks_ended: Option<Duration>,
-    availability: Availability,
     turn: TurnPhase,
     /// A coordinator's last turn failed, or the person stopped it: no news
     /// for it until its next turn.
     rests: Option<Rest>,
     line: InLine,
-    /// Its agent was told, in this turn, that it left changes uncommitted.
-    told_uncommitted: Uncommitted,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -603,7 +519,7 @@ pub(crate) fn is_back_in_line(turn: &Turn) -> bool {
 /// deleted, and can still come back, isn't.)
 fn its_chat(chats: &HashMap<ThreadId, Known>, project: &ProjectId) -> Option<ThreadId> {
     let mut its = chats.iter().filter(|(_, known)| {
-        known.is_coordinator() && !known.is_aside() && known.project == *project
+        known.flags.is_coordinator && !known.flags.is_aside && known.project == *project
     });
     its.next().map(|(id, _)| id.clone())
 }
@@ -1086,39 +1002,32 @@ fn is_housekeeping(text: &str) -> bool {
 
 impl Known {
     fn of(thread: &Thread) -> Option<Self> {
-        let is_coordinator = thread.role? == ThreadRole::Coordinator;
         Some(Self {
             project: thread.project_id.clone(),
             id: wire(thread.id.as_str())?,
-            kind: if is_coordinator {
-                Kind::Coordinator
-            } else {
-                Kind::Thread
+            flags: KnownFlags {
+                is_coordinator: thread.role? == ThreadRole::Coordinator,
+                is_started: false,
+                is_aside: false,
             },
             agent: thread.harness.clone(),
             title: thread.title.clone(),
             folder: thread.cwd.clone(),
-            resolved: Resolution::from_bool(is_put_away(thread)),
+            work: KnownWork {
+                is_resolved: is_put_away(thread),
+                starts_again: false,
+                is_used_up: thread.limit.is_some(),
+            },
             tasks: 0,
             tasks_ended: None,
-            availability: Availability::new(false, thread.limit.is_some()),
             turn: TurnPhase::idle(),
             rests: None,
             line: InLine::default(),
-            told_uncommitted: Uncommitted::No,
         })
     }
 
-    fn is_coordinator(&self) -> bool {
-        self.kind.is_coordinator()
-    }
-
-    fn is_aside(&self) -> bool {
-        self.kind.is_aside()
-    }
-
     fn chat(&self) -> Chat {
-        if self.kind.is_coordinator() {
+        if self.flags.is_coordinator {
             Chat::Coordinator
         } else {
             Chat::Thread(self.id)
@@ -1127,9 +1036,9 @@ impl Known {
 
     /// Something is in line, and nothing brings it on.
     fn waits(&self) -> bool {
-        !self.line.is_empty()
+        self.line.count > 0
             && !self.turn.is_running()
-            && !self.resolved.is_resolved()
+            && !self.work.is_resolved
             && self.rests != Some(Rest::Stopped)
     }
 
@@ -1144,12 +1053,12 @@ impl Known {
             return aere_inbox::Event::CoordinatorBusy;
         }
         // What is in line then waits too.
-        if self.rests.is_some() || self.availability.is_used_up() {
+        if self.rests.is_some() || self.work.is_used_up {
             return aere_inbox::Event::CoordinatorRests {
                 is_stopped: self.rests == Some(Rest::Stopped),
             };
         }
-        if self.availability.starts_again() || !self.line.is_empty() {
+        if self.work.starts_again || self.line.count > 0 {
             return aere_inbox::Event::CoordinatorBusy;
         }
         aere_inbox::Event::CoordinatorFree
@@ -1377,7 +1286,7 @@ impl State {
                     if !matches!(item.body, ItemBody::UserMessage { .. })
                         && !(is_said(item)
                             && (self.chats.get(&item.thread_id))
-                                .is_some_and(Known::is_coordinator)) =>
+                                .is_some_and(|known| known.flags.is_coordinator)) =>
                 {
                     continue;
                 }
@@ -1494,9 +1403,9 @@ impl State {
                         continue;
                     };
                     let is_seen = self.on_screen.contains_key(id);
-                    if known.is_aside() {
+                    if known.flags.is_aside {
                         in_old_coordinator(known, event);
-                    } else if known.is_coordinator() {
+                    } else if known.flags.is_coordinator {
                         let project =
                             by_other_side(known, event).then(|| wire(known.project.as_str()));
                         if let Some(project) = project.flatten() {
@@ -1522,7 +1431,7 @@ impl State {
         if let Some(known) = self.chats.get(coordinator)
             && let Some(home) = self.homes.get_mut(&known.project)
         {
-            if known.is_aside() {
+            if known.flags.is_aside {
                 return;
             }
             home.inbox.hear(now, known.stands());
@@ -1538,10 +1447,10 @@ impl State {
         }
         let mut started_alone = None;
         let home = self.home(&thread.project_id);
-        if known.is_coordinator() {
+        if known.flags.is_coordinator {
             home.coordinator = Some(thread.id.clone());
         } else if let Some(about) = about(thread).filter(|a| a.origin == Origin::Coordinator) {
-            known.kind.mark_started();
+            known.flags.is_started = true;
             let started = aere_inbox::Event::ThreadStarted {
                 thread: known.id,
                 about,
@@ -1567,14 +1476,14 @@ impl State {
         let chats = self.chats.values();
         // The other of the two while one can still be had back: the empty one
         // that took its place goes when it is.
-        let has_other = known.is_coordinator()
-            && !known.is_aside()
-            && (chats.clone()).any(|one| one.is_coordinator() && one.project == known.project);
+        let has_other = known.flags.is_coordinator
+            && !known.flags.is_aside
+            && (chats.clone()).any(|one| one.flags.is_coordinator && one.project == known.project);
         if let Some(home) = self.homes.get_mut(&known.project) {
-            if known.is_aside() {
+            if known.flags.is_aside {
                 home.rests = HomeRests::No;
                 home.inbox.hear(now, aere_inbox::Event::CoordinatorDeleted);
-            } else if known.is_coordinator() {
+            } else if known.flags.is_coordinator {
                 home.coordinator = its_chat(&self.chats, &known.project);
                 if !has_other {
                     home.inbox.hear(now, aere_inbox::Event::CoordinatorAside);
@@ -1596,14 +1505,14 @@ impl State {
         let Some(home) = self.homes.get_mut(&known.project) else {
             return;
         };
-        if !known.is_coordinator() {
+        if !known.flags.is_coordinator {
             let hidden = aere_inbox::Event::Hidden {
                 thread: known.id,
                 is: true,
             };
             return home.inbox.hear(now, hidden);
         }
-        known.kind.set_aside();
+        known.flags.is_aside = true;
         let project = known.project.clone();
         home.coordinator = its_chat(&self.chats, &project);
         home.latest = None;
@@ -1627,14 +1536,14 @@ impl State {
         let Some(home) = self.homes.get_mut(&known.project) else {
             return;
         };
-        if !known.is_coordinator() {
+        if !known.flags.is_coordinator {
             let shown = aere_inbox::Event::Hidden {
                 thread: known.id,
                 is: false,
             };
             return home.inbox.hear(now, shown);
         }
-        if known.kind.take_aside() {
+        if std::mem::take(&mut known.flags.is_aside) {
             home.coordinator = Some(id.clone());
             home.rests = HomeRests::No;
         }
@@ -1686,8 +1595,10 @@ impl State {
 fn in_old_coordinator(known: &mut Known, event: &Event) {
     match event {
         Event::TurnStarted { turn } => {
-            let author = known.turn.author();
-            known.turn.start(turn.id.clone(), author, TurnKind::Message);
+            let is_persons = known.turn.is_persons();
+            known
+                .turn
+                .start_keeping_note(turn.id.clone(), is_persons, TurnKind::Message);
         }
         Event::TurnUpdated { turn }
             if known.turn.is_turn(Some(&turn.id)) && turn.status.is_terminal() =>
@@ -1696,7 +1607,8 @@ fn in_old_coordinator(known: &mut Known, event: &Event) {
             known.rests = Rest::after(turn);
         }
         Event::ThreadUpdated { thread } => {
-            known.availability = Availability::new(thread.starts_again, thread.limit.is_some());
+            known.work.starts_again = thread.starts_again;
+            known.work.is_used_up = thread.limit.is_some();
         }
         Event::QueueUpdated { queue, .. } => known.line = InLine::of(queue),
         _ => {}
@@ -1724,7 +1636,7 @@ fn in_coordinator(now: Duration, known: &mut Known, home: &mut Home, event: &Eve
             home.tell = Again::default();
             known
                 .turn
-                .start(turn.id.clone(), Author::Other, TurnKind::Message);
+                .start_keeping_note(turn.id.clone(), false, TurnKind::Message);
             true
         }
         Event::ItemUpserted { item } => {
@@ -1736,12 +1648,9 @@ fn in_coordinator(now: Duration, known: &mut Known, home: &mut Home, event: &Eve
                 && known.turn.is_turn(item.turn_id.as_ref())
                 && !is_lost(item)
             {
-                let author = if matches!(from, None | Some(MessageFrom::Reply { .. })) {
-                    Author::Person
-                } else {
-                    Author::Other
-                };
-                known.turn.set_author(author);
+                known
+                    .turn
+                    .set_persons(matches!(from, None | Some(MessageFrom::Reply { .. })));
                 known.rests = None;
                 match from {
                     None | Some(MessageFrom::Reply { .. }) => {
@@ -1796,9 +1705,9 @@ fn in_coordinator(now: Duration, known: &mut Known, home: &mut Home, event: &Eve
             true
         }
         Event::ThreadUpdated { thread } => {
-            let is = Availability::new(thread.starts_again, thread.limit.is_some());
-            let was = known.availability;
-            known.availability = is;
+            let is = (thread.starts_again, thread.limit.is_some());
+            let was = (known.work.starts_again, known.work.is_used_up);
+            (known.work.starts_again, known.work.is_used_up) = is;
             is != was
         }
         Event::QueueUpdated { queue, .. } => {
@@ -1849,10 +1758,9 @@ fn in_thread(
                 let title = is.title.clone();
                 home.inbox.hear(now, Says::ThreadNamed { thread, title });
             }
-            let is_resolved = Resolution::from_bool(is_put_away(is));
-            if known.resolved != is_resolved {
-                known.resolved = is_resolved;
-                let is = known.resolved.is_resolved();
+            if known.work.is_resolved != is_put_away(is) {
+                known.work.is_resolved = is_put_away(is);
+                let is = known.work.is_resolved;
                 if is {
                     home.inbox.hear(now, Says::TurnUnqueued { thread });
                 }
@@ -1870,8 +1778,8 @@ fn in_thread(
             }
         }
         Event::QueueUpdated { queue, .. } => {
-            let waited = !std::mem::replace(&mut known.line, InLine::of(queue)).is_empty();
-            if !known.turn.is_running() && waited != !known.line.is_empty() {
+            let waited = std::mem::replace(&mut known.line, InLine::of(queue)).count > 0;
+            if !known.turn.is_running() && waited != (known.line.count > 0) {
                 let queued = if waited {
                     Says::TurnUnqueued { thread }
                 } else {
@@ -1890,7 +1798,6 @@ fn in_thread(
                 }
                 _ => None,
             });
-            known.told_uncommitted = Uncommitted::No;
             // Another agent goes on with the turn that ended.
             let goes_on = all.iter().any(|event| {
                 let Event::ItemUpserted { item } = event else {
@@ -1901,7 +1808,7 @@ fn in_thread(
             });
             let is_quiet =
                 message.is_some_and(|(text, from)| from.is_none() && is_housekeeping(text));
-            let is_persons = goes_on && known.turn.author() == Author::Person
+            let is_persons = goes_on && known.turn.is_persons()
                 || message.is_some_and(|(_, from)| {
                     matches!(from, None | Some(MessageFrom::Forwarded { note: None, .. }))
                 });
@@ -1914,19 +1821,11 @@ fn in_thread(
             } else {
                 TurnKind::Message
             };
-            known.turn.start(
-                turn.id.clone(),
-                if is_persons {
-                    Author::Person
-                } else {
-                    Author::Other
-                },
-                kind,
-            );
+            known.turn.start(turn.id.clone(), is_persons, kind);
             if goes_on {
                 home.inbox.hear(now, Says::GoesOn { thread });
             }
-            if !known.kind.mark_started() {
+            if !std::mem::replace(&mut known.flags.is_started, true) {
                 let is = all.iter().rev().find_map(|event| match event {
                     Event::ThreadUpdated { thread } if thread.id == turn.thread_id => Some(thread),
                     _ => None,
@@ -1966,8 +1865,8 @@ fn in_thread(
         Event::TurnUpdated { turn }
             if known.turn.is_turn(Some(&turn.id)) && turn.status.is_terminal() =>
         {
-            let ended_turn = known.turn.finish();
-            if ended_turn.kind == TurnKind::Own {
+            let (kind, declined_plan) = known.turn.finish();
+            if kind == TurnKind::Own {
                 if turn.status == TurnStatus::Failed {
                     // Its agent has to have been at something.
                     let for_person = false;
@@ -2001,18 +1900,18 @@ fn in_thread(
                 }
                 TurnStatus::Interrupted if was_held(turn) => TurnEnd::Held,
                 TurnStatus::Interrupted => TurnEnd::Stopped,
-                _ if ended_turn.plan == PlanAnswer::Declined => TurnEnd::PlanDeclined,
+                _ if declined_plan => TurnEnd::PlanDeclined,
                 _ => TurnEnd::Finished,
             };
             let ended = Says::TurnEnded {
                 thread,
                 how,
-                is_quiet: ended_turn.kind == TurnKind::Housekeeping,
+                is_quiet: kind == TurnKind::Housekeeping,
             };
             home.inbox.hear(now, ended);
             // What waited behind that turn waits for its own now. After one
             // that ended badly nothing goes on by itself.
-            if !known.line.is_empty() && turn.status == TurnStatus::Completed {
+            if known.line.count > 0 && turn.status == TurnStatus::Completed {
                 home.inbox.hear(now, Says::TurnQueued { thread });
             }
         }
@@ -2394,11 +2293,9 @@ impl State {
             known.line = InLine::of(&store.queue(&thread.id)?);
             let turn = running.iter().find(|turn| turn.thread_id == thread.id);
             if let Some(turn) = turn {
-                known
-                    .turn
-                    .start(turn.id.clone(), Author::Other, TurnKind::Message);
+                known.turn.start(turn.id.clone(), false, TurnKind::Message);
             }
-            if known.is_coordinator() {
+            if known.flags.is_coordinator {
                 known.rests = rest_of(store, &thread.id)?;
                 // (The newest comes first.)
                 home.coordinator.get_or_insert_with(|| thread.id.clone());
@@ -2414,7 +2311,7 @@ impl State {
                 let id = known.id;
                 home.inbox
                     .hear(now, aere_inbox::Event::ThreadStarted { thread: id, about });
-                let is = known.resolved.is_resolved();
+                let is = known.work.is_resolved;
                 home.inbox
                     .hear(now, aere_inbox::Event::Resolved { thread: id, is });
             }
@@ -2624,7 +2521,11 @@ impl Core {
     pub(crate) fn person_not_heard(&self, id: &ThreadId) {
         self.with_projects(|state| {
             let now = state.clock.now();
-            if state.chats.get(id).is_some_and(Known::is_coordinator) {
+            if state
+                .chats
+                .get(id)
+                .is_some_and(|known| known.flags.is_coordinator)
+            {
                 // Nor may the one before it be passed on as their latest.
                 if let Some((_, home)) = state.of_thread(id) {
                     home.inbox.hear(now, aere_inbox::Event::ThreadWrote);
@@ -2638,14 +2539,14 @@ impl Core {
     pub(crate) fn is_at_work_for_others(&self, id: &ThreadId) -> bool {
         let state = self.projects.state();
         let known = state.chats.get(id);
-        known.is_some_and(|known| known.turn.is_running() && known.turn.author() == Author::Other)
+        known.is_some_and(|known| known.turn.is_running() && !known.turn.is_persons())
     }
 
     /// The person stopped it, and hasn't written since.
     pub(crate) fn is_stopped_coordinator(&self, id: &ThreadId) -> bool {
         let state = self.projects.state();
         let known = state.chats.get(id);
-        known.is_some_and(|k| k.is_coordinator() && k.rests == Some(Rest::Stopped))
+        known.is_some_and(|k| k.flags.is_coordinator && k.rests == Some(Rest::Stopped))
     }
 
     /// Whether what they wrote to it before waits until they write again: they
@@ -2681,7 +2582,7 @@ impl Core {
             let Some(known) = state.chats.get_mut(id) else {
                 return;
             };
-            if known.is_coordinator() {
+            if known.flags.is_coordinator {
                 known.rests = Some(Rest::Stopped);
                 state.say_whether_free(now, id);
             } else if let Some(home) = state.homes.get_mut(&known.project) {
@@ -2694,7 +2595,10 @@ impl Core {
 
     pub(crate) fn is_coordinator(&self, id: &ThreadId) -> bool {
         let state = self.projects.state();
-        state.chats.get(id).is_some_and(Known::is_coordinator)
+        state
+            .chats
+            .get(id)
+            .is_some_and(|known| known.flags.is_coordinator)
     }
 
     pub(crate) async fn open_coordinator(
@@ -2853,7 +2757,7 @@ impl Core {
     pub(crate) fn works_for_person(&self, id: &ThreadId) -> bool {
         let state = self.projects.state();
         let known = state.chats.get(id);
-        known.is_some_and(|known| known.turn.is_running() && known.turn.author() == Author::Person)
+        known.is_some_and(|known| known.turn.is_running() && known.turn.is_persons())
     }
 
     /// The person's newest message to the coordinator, if it may go to
@@ -2869,7 +2773,10 @@ impl Core {
         let mut coordinator = state.chats.values();
         // One it hasn't read is newer, and not what it means.
         if coordinator.any(|k| {
-            k.is_coordinator() && !k.is_aside() && k.project == *project && k.line.has_persons()
+            k.flags.is_coordinator
+                && !k.flags.is_aside
+                && k.project == *project
+                && k.line.persons_wait
         }) {
             return Err(nothing);
         }
@@ -2912,7 +2819,7 @@ impl Core {
     pub(crate) fn first_told_uncommitted(&self, id: &ThreadId) -> bool {
         let mut state = self.projects.state();
         let known = state.chats.get_mut(id);
-        known.is_some_and(|known| known.told_uncommitted.take())
+        known.is_some_and(|known| known.turn.first_uncommitted())
     }
 
     pub(crate) fn take_report(&self, id: &ThreadId, text: &str, outlook: Outlook) -> Reported {
@@ -3634,7 +3541,7 @@ impl Core {
             let waiting = chats.filter(|(_, k)| k.waits());
             waiting
                 .map(|(id, known)| {
-                    let is_coordinator = known.is_coordinator();
+                    let is_coordinator = known.flags.is_coordinator;
                     (id.clone(), is_coordinator, is_coordinator)
                 })
                 .collect()
@@ -3823,7 +3730,7 @@ impl Core {
         self.with_projects(|state| {
             let now = state.clock.now();
             if let Some((known, home)) = state.of_thread(id)
-                && !known.is_coordinator()
+                && !known.flags.is_coordinator
             {
                 // Its agent did have something to do.
                 let begun = aere_inbox::Event::TurnStarted {

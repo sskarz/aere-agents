@@ -1028,7 +1028,7 @@ impl Inbox {
             Event::TurnUnqueued { .. } if thread.turn == Turn::Queued => {
                 thread.turn = Turn::None;
                 // What it left in the background counts again.
-                let in_own_turn = thread.is_in_own_turn();
+                let in_own_turn = thread.runtime.is_in_own_turn;
                 thread.background(now, thread.tasks, in_own_turn);
             }
             Event::TurnStarted { for_person, .. } => thread.turn_started(for_person),
@@ -1038,8 +1038,11 @@ impl Inbox {
                 return thread.background(now, tasks, in_turn);
             }
             Event::WorkStopped { in_turn, .. } => thread.work_stopped(in_turn),
-            Event::Resolved { is, .. } => thread.set_resolved(is),
-            Event::Hidden { is, .. } => thread.set_hidden(is),
+            Event::Resolved { is, .. } => {
+                thread.outcome.is_resolved = is;
+                thread.outcome.has_failed &= !is;
+            }
+            Event::Hidden { is, .. } => thread.outcome.is_hidden = is,
             Event::Phrase { phrase, .. } => thread.phrase = Some(phrase),
             _ => {}
         }
@@ -1092,7 +1095,7 @@ impl Inbox {
             Chat::Coordinator => self.is_chat_on_screen = is,
             Chat::Thread(id) => {
                 if let Some(thread) = self.kept.threads.get_mut(&id) {
-                    thread.set_on_screen(is);
+                    thread.runtime.is_on_screen = is;
                 }
             }
         }
@@ -1295,7 +1298,7 @@ impl Inbox {
             self.kept
                 .threads
                 .get(id)
-                .is_some_and(|thread| !thread.is_hidden())
+                .is_some_and(|thread| !thread.outcome.is_hidden)
         });
         if order.is_empty() {
             return;
@@ -1306,7 +1309,7 @@ impl Inbox {
             .threads
             .iter()
             .filter(|(id, thread)| {
-                !thread.is_hidden()
+                !thread.outcome.is_hidden
                     && !order.contains(id)
                     && (thread.is_at_work() || self.is_asking(**id))
             })
@@ -1552,7 +1555,7 @@ impl Inbox {
         {
             // The same words, and now it is done with it.
             self.is_unsaved |= is_done;
-            thread.include_done(is_done);
+            thread.report.is_done |= is_done;
             if is_done {
                 self.no_problem(id);
             }
@@ -1571,7 +1574,7 @@ impl Inbox {
         self.kept.report += 1;
         let number = self.kept.report;
         let is_read = self.away.is_none()
-            && (self.is_chat_on_screen || self.kept.threads[&id].is_on_screen());
+            && (self.is_chat_on_screen || self.kept.threads[&id].runtime.is_on_screen);
         self.kept.reports.push_back(Report {
             number,
             thread: id,
@@ -1643,7 +1646,7 @@ impl Inbox {
             return;
         }
         thread.turn = Turn::None;
-        let is_quiet = is_quiet && !thread.take_took_over();
+        let is_quiet = is_quiet && !std::mem::take(&mut thread.turn_flags.took_over);
         let goes_on = how == TurnEnd::Finished && thread.tasks > 0;
         if goes_on {
             thread.hold(now);
@@ -1674,7 +1677,7 @@ impl Inbox {
             Some(why) => {
                 let had_work = thread.turn != Turn::None || thread.hold.is_some();
                 thread.program_ended();
-                thread.set_failed(true);
+                thread.outcome.has_failed = true;
                 (TurnEnd::Failed(why), had_work.then_some(Left::Nothing))
             }
             None => (TurnEnd::Finished, thread.rested()),
@@ -1701,16 +1704,19 @@ impl Inbox {
             return;
         };
         let ended_well = how == TurnEnd::Finished;
-        thread.set_failed(matches!(how, TurnEnd::Failed(_)));
+        thread.outcome.has_failed = matches!(how, TurnEnd::Failed(_));
         // What still runs may bring something up: it is resolved after that.
-        let resolves = left != Left::Running && thread.take_done() && ended_well && !is_asking;
+        let resolves = left != Left::Running
+            && std::mem::take(&mut thread.report.is_done)
+            && ended_well
+            && !is_asking;
         // The person's own housekeeping, or their Stop: they know. A report said it already. Or they sit in front of it. Whoever put it
         // away and stopped it is done with it.
         let is_known = is_quiet && ended_well
-            || thread.is_resolved() && left == Left::ByPerson
+            || thread.outcome.is_resolved && left == Left::ByPerson
             || how == TurnEnd::Stopped
-            || thread.has_reported() && !thread.has_failed()
-            || thread.is_on_screen() && thread.is_for_person() && !is_away;
+            || thread.report.has_reported && !thread.outcome.has_failed
+            || thread.runtime.is_on_screen && thread.turn_flags.is_for_person && !is_away;
         let words = if left == Left::Running {
             thread.words.clone()
         } else {
@@ -1735,7 +1741,7 @@ impl Inbox {
     ) {
         let thread = &self.kept.threads[&id];
         let from = thread.about.label();
-        let (report, silence) = if thread.is_after_report() {
+        let (report, silence) = if thread.report.is_after_report {
             ("after its report", "(It said nothing after its report.)")
         } else {
             (
@@ -1802,7 +1808,7 @@ impl Inbox {
         let Some(thread) = self.kept.threads.get_mut(&id) else {
             return;
         };
-        let has_failed = thread.take_failed();
+        let has_failed = std::mem::take(&mut thread.outcome.has_failed);
         // (Also of one that was stuck.)
         self.no_problem(id);
         self.is_unsaved |= self.kept.called.remove(&id);
@@ -2044,7 +2050,11 @@ impl Inbox {
             return;
         }
         let Kept { notes, threads, .. } = &mut *self.kept;
-        let is_hidden = |note: &Note| threads.get(&note.thread).is_some_and(|it| it.is_hidden());
+        let is_hidden = |note: &Note| {
+            threads
+                .get(&note.thread)
+                .is_some_and(|it| it.outcome.is_hidden)
+        };
         let others = notes.iter_mut();
         let others = others.filter(|note| note.artifact.is_none() && !is_hidden(note));
         // One about the same thread, if there is one.
@@ -2065,7 +2075,7 @@ impl Inbox {
         self.kept
             .threads
             .get(&thread)
-            .is_some_and(|thread| thread.is_hidden())
+            .is_some_and(|thread| thread.outcome.is_hidden)
     }
 
     /// When the coordinator is told something, or what it wrote unfolds. `None`: something has to happen first, or there is nothing.
@@ -2120,7 +2130,7 @@ impl Inbox {
         }
         let threads = self.kept.threads.iter();
         let waits = threads.filter_map(|(id, thread)| {
-            if !thread.is_at_work() || thread.is_hidden() {
+            if !thread.is_at_work() || thread.outcome.is_hidden {
                 return None;
             }
             // A report comes in the middle of a turn: what is said at its end may go with it.
@@ -2171,7 +2181,7 @@ impl Inbox {
     /// The threads at work, also those that wait for the person's answer in the middle of it.
     fn unfinished(&self) -> impl Iterator<Item = (&Id, &Thread)> {
         let threads = self.kept.threads.iter();
-        threads.filter(|(_, thread)| thread.is_at_work() && !thread.is_hidden())
+        threads.filter(|(_, thread)| thread.is_at_work() && !thread.outcome.is_hidden)
     }
 
     /// The last thread ended without a note (the person stopped it, or was in it), or the others take long.
@@ -2292,7 +2302,7 @@ impl Inbox {
         let is_new = |id| (self.kept.went_along.get(id)).is_none_or(|times| *times < MAX_ALONG);
         let at_work = threads.filter(|(id, thread)| {
             thread.is_at_work()
-                && !thread.is_hidden()
+                && !thread.outcome.is_hidden
                 && !about.contains(id)
                 && !self.is_asking(**id)
                 && is_new(id)

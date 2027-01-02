@@ -718,22 +718,24 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         .is_ok_and(|last| last.is_some_and(|turn| turn.status == TurnStatus::Failed));
     let actor = ThreadActor {
         queue,
-        handoff_pending: Flag::from_bool(handoff_pending),
+        handoff: HandoffState {
+            handoff_pending,
+            ..Default::default()
+        },
         limit_hit: None,
-        is_signed_out: Flag::No,
-        resumed: Flag::No,
+        turn_signals: TurnSignals {
+            has_failed,
+            ..Default::default()
+        },
         look: low_usage::Look::default(),
-        has_failed: Flag::from_bool(has_failed),
-        carries_on: Flag::No,
-        needs_mode: Flag::No,
-        send_next: false,
+        turn_mode: TurnMode::default(),
+        turn_flow: TurnFlow::default(),
         goes_first: None,
-        person_stop: PersonStop::None,
+        person_stop: PersonStop::default(),
         unread: Vec::new(),
         back_in_line: Vec::new(),
         for_the_turn: Vec::new(),
         unwritten_end: None,
-        goes_back: false,
         unread_at_stop: Vec::new(),
         writers: Vec::new(),
         limit_tries: 0,
@@ -742,7 +744,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         prompt: Prompt::None,
         machines_instructed: None,
         machines_said: None,
-        stop: StopState::Running,
+        stop: Stop::default(),
         next_agent: None,
         session_model: None,
         pending_note: None,
@@ -754,22 +756,17 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         session: None,
         session_state: SessionState::Closed,
         session_began: std::time::Instant::now(),
-        restart_session: Flag::No,
-        folders_left: Flag::No,
+        session_flow: SessionFlow::default(),
         not_copied: Default::default(),
-        rests_soon: Flag::No,
         waits_for: None,
-        reset: ResetState::default(),
-        line_waits: Flag::No,
+        reset: Reset::default(),
+        line_flags: LineFlags::default(),
         turn: None,
         place: None,
         held: None,
-        turn_started: Flag::No,
-        is_ready: Flag::No,
-        is_forking: Flag::No,
+        turn_setup: TurnSetup::default(),
         lost_chat: None,
         lost: None,
-        turn_deferred_handoff: Flag::No,
         active_handoff: None,
         pending_handoff_ctx: None,
         items: HashMap::new(),
@@ -788,13 +785,9 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         dirty: HashSet::new(),
         flush_at: None,
         flush_retries: 0,
-        resolves_after: false,
         authorship: Authorship::default(),
-        title_state: TitleState::Auto,
-        unprompted: Flag::No,
-        goes_ahead: Flag::No,
-        limits: SessionLimits::Clear,
-        reported_done: Flag::No,
+        given_title: None,
+        limits: SessionLimits::default(),
         live_tool_order: Vec::new(),
         rest_at: None,
         rest_armed_at: None,
@@ -853,7 +846,10 @@ impl SetupPhase {
 
     fn take_running(&mut self) -> Option<(ItemId, Setup)> {
         match std::mem::replace(self, Self::None) {
-            Self::Running { item, setup, .. } => Some((item, setup)),
+            Self::Running { item, setup, runs } => {
+                drop(runs);
+                Some((item, setup))
+            }
             other => {
                 *self = other;
                 None
@@ -865,181 +861,17 @@ impl SetupPhase {
 /// Which agent and folder, and what there is for them.
 type Found = (HarnessId, String, Vec<Brought>, Gives, Vec<Filter>);
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Flag {
-    #[default]
-    No,
-    Yes,
-}
-
-impl Flag {
-    fn from_bool(value: bool) -> Self {
-        if value { Self::Yes } else { Self::No }
-    }
-
-    fn is(self) -> bool {
-        matches!(self, Self::Yes)
-    }
-
-    fn set(&mut self, value: bool) {
-        *self = Self::from_bool(value);
-    }
-
-    fn take(&mut self) -> bool {
-        let had = self.is();
-        *self = Self::No;
-        had
-    }
-}
-
-impl std::ops::BitOrAssign<bool> for Flag {
-    fn bitor_assign(&mut self, rhs: bool) {
-        if rhs {
-            *self = Self::Yes;
-        }
-    }
-}
-
-impl std::ops::BitAndAssign<bool> for Flag {
-    fn bitand_assign(&mut self, rhs: bool) {
-        if !rhs {
-            *self = Self::No;
-        }
-    }
-}
-
-enum ResetState {
-    Idle(Option<tokio::time::Instant>),
-    Waiting(Option<tokio::time::Instant>),
-}
-
-impl Default for ResetState {
-    fn default() -> Self {
-        Self::Idle(None)
-    }
-}
-
-impl ResetState {
-    fn is_waiting(&self) -> bool {
-        matches!(self, Self::Waiting(_))
-    }
-
-    fn retry_at(&self) -> Option<tokio::time::Instant> {
-        match self {
-            Self::Idle(at) | Self::Waiting(at) => *at,
-        }
-    }
-
-    fn set_waiting(&mut self, on: bool) {
-        let retry = self.retry_at();
-        *self = if on {
-            Self::Waiting(retry)
-        } else {
-            Self::Idle(retry)
-        };
-    }
-
-    fn clear(&mut self) {
-        *self = Self::Idle(None);
-    }
-
-    fn set_retry(&mut self, at: tokio::time::Instant) {
-        match self {
-            Self::Idle(retry) | Self::Waiting(retry) => *retry = Some(at),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum VersionLook {
-    Busy {
-        waited_for_work: bool,
-    },
-    Ready {
-        since: tokio::time::Instant,
-        waited_for_work: bool,
-        looked: bool,
-    },
-}
-
-impl Default for VersionLook {
-    fn default() -> Self {
-        Self::Busy {
-            waited_for_work: false,
-        }
-    }
-}
-
-impl VersionLook {
-    fn waited_for_work(self) -> bool {
-        match self {
-            Self::Busy { waited_for_work }
-            | Self::Ready {
-                waited_for_work, ..
-            } => waited_for_work,
-        }
-    }
-
-    fn free_since(self) -> Option<tokio::time::Instant> {
-        match self {
-            Self::Ready { since, .. } => Some(since),
-            Self::Busy { .. } => None,
-        }
-    }
-
-    fn unlooked_since(self) -> Option<tokio::time::Instant> {
-        match self {
-            Self::Ready {
-                since,
-                looked: false,
-                ..
-            } => Some(since),
-            _ => None,
-        }
-    }
-
-    fn make_ready(&mut self) {
-        if let Self::Busy { waited_for_work } = *self {
-            *self = Self::Ready {
-                since: tokio::time::Instant::now(),
-                waited_for_work,
-                looked: false,
-            };
-        }
-    }
-
-    fn make_busy(&mut self, waited_for_work: bool) {
-        *self = Self::Busy { waited_for_work };
-    }
-
-    fn mark_looked(&mut self) {
-        if let Self::Ready { looked, .. } = self {
-            *looked = true;
-        }
-    }
-
-    fn unlook(&mut self) {
-        if let Self::Ready { looked, .. } = self {
-            *looked = false;
-        }
-    }
+#[derive(Clone, Copy, Default)]
+struct Reset {
+    waiting: bool,
+    retry_at: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone, Copy, Default)]
-enum FilesByMode {
-    #[default]
-    No,
-    ByMode,
-}
-
-impl FilesByMode {
-    fn from_bool(by_mode: bool) -> Self {
-        if by_mode { Self::ByMode } else { Self::No }
-    }
-
-    fn is_by_mode(self) -> bool {
-        matches!(self, Self::ByMode)
-    }
+struct VersionLook {
+    free_since: Option<tokio::time::Instant>,
+    looked: bool,
+    was_waiting: bool,
 }
 
 struct LiveSession {
@@ -1049,7 +881,7 @@ struct LiveSession {
     pid: Option<u32>,
     given: Option<GivenNow>,
     program: Option<crate::agent_versions::Program>,
-    files_by_mode: FilesByMode,
+    files_by_mode: bool,
 }
 
 #[derive(Default)]
@@ -1060,25 +892,23 @@ enum SessionState {
 }
 
 impl SessionState {
-    fn harness(&self) -> Option<&HarnessId> {
+    fn live(&self) -> Option<&LiveSession> {
         match self {
-            Self::Live(live) => Some(&live.harness),
+            Self::Live(live) => Some(live),
             Self::Closed => None,
         }
+    }
+
+    fn harness(&self) -> Option<&HarnessId> {
+        self.live().map(|live| &live.harness)
     }
 
     fn program(&self) -> Option<&crate::agent_versions::Program> {
-        match self {
-            Self::Live(live) => live.program.as_ref(),
-            Self::Closed => None,
-        }
+        self.live().and_then(|live| live.program.as_ref())
     }
 
     fn files_by_mode(&self) -> bool {
-        match self {
-            Self::Live(live) => live.files_by_mode.is_by_mode(),
-            Self::Closed => false,
-        }
+        self.live().is_some_and(|live| live.files_by_mode)
     }
 
     fn take_given(&mut self) -> Option<GivenNow> {
@@ -1096,203 +926,89 @@ impl SessionState {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum StopState {
-    #[default]
-    Running,
-    Stopped,
-    Told,
-    StoppedTold,
+#[derive(Clone, Copy, Default)]
+struct TurnFlow {
+    send_next: bool,
+    goes_back: bool,
+    resolves_after: bool,
 }
 
-impl StopState {
-    fn is_stopped(self) -> bool {
-        matches!(self, Self::Stopped | Self::StoppedTold)
-    }
-
-    fn is_told(self) -> bool {
-        matches!(self, Self::Told | Self::StoppedTold)
-    }
-
-    fn stop(&mut self) {
-        *self = if self.is_told() {
-            Self::StoppedTold
-        } else {
-            Self::Stopped
-        };
-    }
-
-    fn tell(&mut self) {
-        *self = if self.is_stopped() {
-            Self::StoppedTold
-        } else {
-            Self::Told
-        };
-    }
-
-    fn clear(&mut self) {
-        *self = Self::Running;
-    }
+#[derive(Clone, Copy, Default)]
+struct TurnSignals {
+    is_signed_out: bool,
+    resumed: bool,
+    has_failed: bool,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum PersonStop {
-    #[default]
-    None,
-    AfterStop,
-    ByPerson,
-    ByPersonAfter,
+#[derive(Clone, Copy, Default)]
+struct TurnMode {
+    carries_on: bool,
+    needs_mode: bool,
+    reported_done: bool,
 }
 
-impl PersonStop {
-    fn is_by_person(self) -> bool {
-        matches!(self, Self::ByPerson | Self::ByPersonAfter)
-    }
-
-    fn sends_after(self) -> bool {
-        matches!(self, Self::AfterStop | Self::ByPersonAfter)
-    }
-
-    fn set_by_person(&mut self, on: bool) {
-        *self = match (on, self.sends_after()) {
-            (false, false) => Self::None,
-            (false, true) => Self::AfterStop,
-            (true, false) => Self::ByPerson,
-            (true, true) => Self::ByPersonAfter,
-        };
-    }
-
-    fn set_after(&mut self, on: bool) {
-        *self = match (self.is_by_person(), on) {
-            (false, false) => Self::None,
-            (false, true) => Self::AfterStop,
-            (true, false) => Self::ByPerson,
-            (true, true) => Self::ByPersonAfter,
-        };
-    }
-
-    fn take_after(&mut self) -> bool {
-        let had = self.sends_after();
-        if had {
-            self.set_after(false);
-        }
-        had
-    }
+#[derive(Clone, Copy, Default)]
+struct TurnSetup {
+    turn_started: bool,
+    is_ready: bool,
+    is_forking: bool,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum SessionLimits {
-    #[default]
-    Clear,
-    Holds,
-    CannotResume,
-    Both,
+#[derive(Clone, Copy, Default)]
+struct HandoffState {
+    handoff_pending: bool,
+    turn_deferred_handoff: bool,
+    goes_ahead: bool,
 }
 
-impl SessionLimits {
-    fn holds(self) -> bool {
-        matches!(self, Self::Holds | Self::Both)
-    }
-
-    fn cannot_resume(self) -> bool {
-        matches!(self, Self::CannotResume | Self::Both)
-    }
-
-    fn set_holds(&mut self, on: bool) {
-        *self = match (on, self.cannot_resume()) {
-            (false, false) => Self::Clear,
-            (false, true) => Self::CannotResume,
-            (true, false) => Self::Holds,
-            (true, true) => Self::Both,
-        };
-    }
-
-    fn set_cannot_resume(&mut self, on: bool) {
-        *self = match (self.holds(), on) {
-            (false, false) => Self::Clear,
-            (false, true) => Self::CannotResume,
-            (true, false) => Self::Holds,
-            (true, true) => Self::Both,
-        };
-    }
-
-    fn take_holds(&mut self) -> bool {
-        let had = self.holds();
-        if had {
-            self.set_holds(false);
-        }
-        had
-    }
+#[derive(Clone, Copy, Default)]
+struct SessionFlow {
+    restart_session: bool,
+    folders_left: bool,
+    rests_soon: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Authorship {
-    Agent,
-    Prompted,
-    TheirWords,
-    PersonOwn,
+#[derive(Clone, Copy, Default)]
+struct LineFlags {
+    line_waits: bool,
+    unprompted: bool,
+    named: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Stop {
+    /// The person pressed Stop meanwhile, or while the agent did something by itself ahead of its message.
+    is_stopped: bool,
+    /// The agent was told to stop the running turn.
+    is_told_to_stop: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PersonStop {
+    /// The person stopped the running turn, and hasn't yet seen its end.
+    is_stopped_by_person: bool,
+    /// The person stopped the turn, and what is in line goes right after.
+    goes_after_stop: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SessionLimits {
+    holds: bool,
+    cannot_resume: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Authorship {
+    is_persons: bool,
+    is_in_their_words: bool,
 }
 
 impl Default for Authorship {
     fn default() -> Self {
-        Self::Prompted
-    }
-}
-
-impl Authorship {
-    fn new(is_persons: bool, in_their_words: bool) -> Self {
-        match (is_persons, in_their_words) {
-            (false, false) => Self::Agent,
-            (true, false) => Self::Prompted,
-            (false, true) => Self::TheirWords,
-            (true, true) => Self::PersonOwn,
+        Self {
+            is_persons: true,
+            is_in_their_words: false,
         }
-    }
-
-    fn is_persons(self) -> bool {
-        matches!(self, Self::Prompted | Self::PersonOwn)
-    }
-
-    fn in_their_words(self) -> bool {
-        matches!(self, Self::TheirWords | Self::PersonOwn)
-    }
-}
-
-#[derive(Default)]
-enum TitleState {
-    #[default]
-    Auto,
-    Given(String),
-    Person,
-    PersonGiven(String),
-}
-
-impl TitleState {
-    fn has_given(&self) -> bool {
-        matches!(self, Self::Given(_) | Self::PersonGiven(_))
-    }
-
-    fn given(&self) -> Option<&str> {
-        match self {
-            Self::Given(title) | Self::PersonGiven(title) => Some(title),
-            Self::Auto | Self::Person => None,
-        }
-    }
-
-    fn is_named(&self) -> bool {
-        matches!(self, Self::Person | Self::PersonGiven(_))
-    }
-
-    fn set_given(&mut self, title: String) {
-        *self = if self.is_named() {
-            Self::PersonGiven(title)
-        } else {
-            Self::Given(title)
-        };
-    }
-
-    fn set_person_named(&mut self) {
-        *self = Self::Person;
     }
 }
 
@@ -1387,27 +1103,18 @@ impl Prompt {
 }
 
 struct ThreadActor {
-    /// Stop looking up inherited context once the provider has it.
-    handoff_pending: Flag,
+    handoff: HandoffState,
     /// Messages waiting for the running turn to complete, in order
     /// (mirrored in the store on every change).
     queue: Vec<QueuedMessage>,
     /// The agent said its usage limit is what ends the running turn.
     limit_hit: Option<loft_harness::LimitHit>,
-    /// The turn that runs fails because nobody is signed in to its agent.
-    is_signed_out: Flag,
+    turn_signals: TurnSignals,
     /// The running turn is one started by a limit's reset.
-    resumed: Flag,
     /// The look at how much of its plan the agent has used.
     look: low_usage::Look,
-    /// The latest turn failed. The thread says so while nobody goes on with it.
-    has_failed: Flag,
-    /// Another agent took over a turn that a limit ended (`CarryOn`).
-    carries_on: Flag,
-    /// The running turn can't go out in the mode that was picked.
-    needs_mode: Flag,
-    /// A turn completed with messages queued: send the first.
-    send_next: bool,
+    turn_mode: TurnMode,
+    turn_flow: TurnFlow,
     /// Whether the person stopped the turn, and what goes right after.
     person_stop: PersonStop,
     /// The one in line that goes before the others, when they go next.
@@ -1421,7 +1128,6 @@ struct ThreadActor {
     for_the_turn: Vec<u64>,
     unwritten_end: Option<UnwrittenEnd>,
     /// The message of the turn that ends now is in line again.
-    goes_back: bool,
     /// What goes back in line when the turn that the person stopped ends
     /// ([`ThreadActor::unread_messages`]).
     unread_at_stop: Vec<QueuedMessage>,
@@ -1440,7 +1146,7 @@ struct ThreadActor {
     machines_instructed: Option<String>,
     machines_said: Option<String>,
     /// Whether the running turn is stopped or told to stop.
-    stop: StopState,
+    stop: Stop,
     /// Another agent was picked, which has the thread once that has stopped.
     next_agent: Option<takes_over::Next>,
     /// The model the running session said it uses (recorded on each turn).
@@ -1462,34 +1168,26 @@ struct ThreadActor {
     session_began: std::time::Instant,
     /// What belongs to the running session, and goes when it does.
     session_state: SessionState,
-    /// A setting the running session can't take live changed: restart it
-    /// (resuming the conversation) once it's idle.
-    restart_session: Flag,
+    session_flow: SessionFlow,
     /// The agent was started to answer a question alone, without the added
     /// folders that no turn had yet.
-    folders_left: Flag,
     /// Copies of added folders that couldn't be made: that is said once.
     not_copied: std::collections::HashSet<String>,
     /// The process ends once it has nothing left to do: it was started with a key, an account or a program that is gone.
-    rests_soon: Flag,
     /// The same, once this is over. It gets no message before.
     waits_for: Option<starts_again::WaitsFor>,
     /// The limit was reset meanwhile: whether it goes on, and when that is tried again.
-    reset: ResetState,
-    /// What agents wrote waits in line behind what goes on first.
-    line_waits: Flag,
+    reset: Reset,
+    line_flags: LineFlags,
     turn: Option<Turn>,
     /// The running turn's place among all chats' turns.
     place: Option<crate::turns::Place>,
     /// The running turn waits in line and does nothing yet, and the row that
     /// says so if it is for long.
     held: Option<Option<ItemId>>,
-    /// Whether the harness acknowledged `TurnStarted` for the running turn.
-    turn_started: Flag,
+    turn_setup: TurnSetup,
     /// Whether the agent that runs, or ran last, has opened its conversation. (It says that a turn has started before it knows.)
-    is_ready: Flag,
     /// The agent that runs was to go on in a copy of another chat's session.
-    is_forking: Flag,
     /// It can't go on with the conversation, for this reason.
     lost_chat: Option<lost_chat::Said>,
     /// Until a new session has begun in its place.
@@ -1497,7 +1195,6 @@ struct ThreadActor {
     /// True when the running turn is a slash command that deferred any
     /// pending cross-harness handoff (so completing it must not advance
     /// `last_seen_ordinal` past unseen turns from other harnesses).
-    turn_deferred_handoff: Flag,
     /// The agent gets what was said in the thread with the running turn: the
     /// item that says so, if another agent said it, and whether it goes on in
     /// a session it had before.
@@ -1568,24 +1265,20 @@ struct ThreadActor {
     /// Consecutive failed `flush_dirty` attempts (drives bounded retry backoff).
     flush_retries: u32,
     /// It was stopped to be resolved: that comes with the end of the turn.
-    resolves_after: bool,
     /// Who last gave the thread its name.
-    title_state: TitleState,
+    given_title: Option<String>,
     /// Whose words began the running turn.
     authorship: Authorship,
     /// The session began a conversation and was never sent a message: the
     /// agent has nothing saved to resume it from.
-    unprompted: Flag,
     /// The prompt on its way tells the agent that the person allowed what its
     /// reviewer held back.
-    goes_ahead: Flag,
     /// Whether the session holds something, or can't be resumed.
     limits: SessionLimits,
     /// This project thread received an accepted completion report in the turn
     /// that is running or just finished, so once free it uses the shorter
     /// [`PROJECT_THREAD_IDLE_REST`] timeout (unless configured otherwise).
     /// Cleared when a new turn begins or the thread is reopened.
-    reported_done: Flag,
     /// Native ids of top-level tool calls in the order they started, so the
     /// derived live status always picks the newest still-running step even
     /// when multiple start in the same millisecond.
@@ -1676,7 +1369,7 @@ impl ThreadActor {
                         }
                         self.core.plan_use.set_changing(&self.thread.id, false);
                         // The thread may be going too: nothing to say in it.
-                        self.limits.set_holds(false);
+                        self.limits.holds = false;
                         self.waits_for = None;
                         self.stop_session().await;
                         if !self.dirty.is_empty()
@@ -1725,7 +1418,7 @@ impl ThreadActor {
                     Some(ThreadCmd::Rest { agent, done }) => {
                         // (One at work does once it has nothing left to do.)
                         if self.session_state.harness() == Some(&agent) {
-                            self.rests_soon.set(true);
+                            self.session_flow.rests_soon = true;
                             self.rest_if_free().await;
                             if self.session.is_some() {
                                 self.core.agent_is_late(&self.thread.id);
@@ -1738,7 +1431,7 @@ impl ThreadActor {
                         // It was to end or start again after its last turn, and
                         // this one hasn't reached it.
                         if self.goes_to_a_new_one() {
-                            self.restart_session.set(false);
+                            self.session_flow.restart_session = false;
                             self.stop_session().await;
                         }
                         self.goes_now();
@@ -1747,7 +1440,7 @@ impl ThreadActor {
                         if matches!(cmd, ThreadCmd::AgentInfo { .. }) {
                             // It has been of use: count from now.
                             self.rest_at = None;
-                            self.version_look.make_busy(self.version_look.waited_for_work());
+                            self.version_look.free_since = None;
                         }
                         // How the last turn ended says who has the chat, and
                         // whether its agent starts again.
@@ -1756,7 +1449,7 @@ impl ThreadActor {
                             && self.write_end().is_ok()
                             && self.turn.is_none()
                             && !self.prompt.has_start()
-                            && self.restart_session.take()
+                            && std::mem::take(&mut self.session_flow.restart_session)
                         {
                             self.stop_session().await;
                         }
@@ -1786,7 +1479,7 @@ impl ThreadActor {
                         // The agent has left full access while the prompt was
                         // on its way: another one gets it.
                         // (Or one was started since, for a question alone.)
-                        if (self.waits_for.is_some() || self.folders_left.is())
+                        if (self.waits_for.is_some() || self.session_flow.folders_left)
                             && self.prompt.has_start()
                             && matches!(cmd, ThreadCmd::Checkpoint { before: true, .. })
                         {
@@ -1794,7 +1487,7 @@ impl ThreadActor {
                             self.close_what_it_asked();
                         }
                         let is_question = matches!(cmd, ThreadCmd::AgentInfo { .. });
-                        if self.folders_left.is() && !is_question && cmd.begins_a_turn() && self.can_rest()
+                        if self.session_flow.folders_left && !is_question && cmd.begins_a_turn() && self.can_rest()
                         {
                             // It was started for a question alone.
                             self.stop_session().await;
@@ -1813,7 +1506,7 @@ impl ThreadActor {
                             cmd => cmd.begins_a_turn(),
                         };
                         if may_start && is_question {
-                            self.folders_left |= self.session.is_none() && self.has_unused();
+                            self.session_flow.folders_left |= self.session.is_none() && self.has_unused();
                         } else if may_start {
                             self.make_copies(cmd.words()).await;
                         }
@@ -1841,7 +1534,7 @@ impl ThreadActor {
                 event = next_event(&mut self.session) => match event {
                     Some(event) => {
                         self.on_harness_event(event);
-                        self.version_look.make_busy(self.version_look.waited_for_work());
+                        self.version_look.free_since = None;
                         if let Some(said) = self.lost_chat.take() {
                             self.begin_anew(said).await;
                         }
@@ -1891,9 +1584,9 @@ impl ThreadActor {
             }
             self.next_agent_takes_over().await;
             self.rest_if_free().await;
-            self.restart_session |= self.is_free_to_start_again();
+            self.session_flow.restart_session |= self.is_free_to_start_again();
             if self.turn.is_none() && !self.prompt.has_start() {
-                if self.restart_session.take() {
+                if std::mem::take(&mut self.session_flow.restart_session) {
                     self.stop_session().await;
                 }
                 let is_time = self
@@ -1902,13 +1595,13 @@ impl ThreadActor {
                     .is_none_or(|at| at <= tokio::time::Instant::now());
                 #[cfg(test)]
                 let is_time = self.core.plan_use.is_reset_time().unwrap_or(is_time);
-                if self.reset.is_waiting() && is_time && self.waits_for.is_none() {
+                if self.reset.waiting && is_time && self.waits_for.is_none() {
                     self.make_copies(None).await;
                     self.find_files().await;
                     if !self.go_on_after_reset() {
-                        self.reset.set_waiting(true);
+                        self.reset.waiting = true;
                         let wait = self.reset_wait();
-                        self.reset.set_retry(tokio::time::Instant::now() + wait);
+                        self.reset.retry_at = Some(tokio::time::Instant::now() + wait);
                         // Whatever comes, it is looked at again.
                         self.tell_later(wait, ThreadCmd::WriteEnd);
                     }
@@ -1920,7 +1613,7 @@ impl ThreadActor {
             }
             self.look_again();
             self.free_the_line();
-            if self.waits_for.is_none() && std::mem::take(&mut self.send_next) {
+            if self.waits_for.is_none() && std::mem::take(&mut self.turn_flow.send_next) {
                 self.make_copies(None).await;
                 self.find_files().await;
                 self.send_next_queued();
@@ -1950,7 +1643,7 @@ impl ThreadActor {
 
     async fn rest_if_free(&mut self) {
         // (What it said and wasn't read yet may be that it has begun something.)
-        if self.rests_soon.is() && self.can_rest() && self.is_silent() {
+        if self.session_flow.rests_soon && self.can_rest() && self.is_silent() {
             self.stop_session().await;
         }
     }
@@ -1969,8 +1662,8 @@ impl ThreadActor {
             && self.handovers == 0
             && self.thread.waiting_on.is_empty()
             && self.waits_for.is_none()
-            && !self.limits.holds()
-            && !self.limits.cannot_resume()
+            && !self.limits.holds
+            && !self.limits.cannot_resume
             && (self.subagents.is_empty() && self.items.is_empty() || {
                 let live = self.core.live();
                 // A step no turn is for: one the person said yes to since.
@@ -1999,7 +1692,7 @@ impl ThreadActor {
             &self.core.config(),
             self.thread.role,
             self.session_state.harness()?,
-            self.reported_done.is(),
+            self.turn_mode.reported_done,
         )
     }
 
@@ -2108,8 +1801,7 @@ impl ThreadActor {
                             self.person_goes_on();
                             let after = self.is_ending()
                                 && self.ways().is_some_and(|ways| ways.goes_after_stop);
-                            self.person_stop
-                                .set_after(self.person_stop.sends_after() || after);
+                            self.person_stop.goes_after_stop |= after;
                         }
                         self.enqueue(message)
                     }
@@ -2324,7 +2016,8 @@ impl ThreadActor {
             }
             ThreadCmd::Rename { title, reply } => {
                 self.thread.title = title;
-                self.title_state.set_person_named();
+                self.given_title = None;
+                self.line_flags.named = true;
                 self.thread.updated_at_ms = now_ms();
                 let res = self.save_thread().map(|_| Response::Thread {
                     thread: self.thread.clone(),
@@ -2517,7 +2210,7 @@ impl ThreadActor {
                     self.core.sites_narrowed(&self.thread.id);
                     self.holds_others();
                     if restart {
-                        self.restart_session.set(true);
+                        self.session_flow.restart_session = true;
                     } else if matches && let Some(s) = &self.session {
                         let _ = s.commands.send(SessionCommand::SetPermissionMode(picked));
                     }
@@ -2579,7 +2272,7 @@ impl ThreadActor {
                         let _ = s.commands.send(SessionCommand::SetEffort(effort.clone()));
                     } else if self.waits_for.is_none() {
                         // Else it is started again soon, and gets it then.
-                        self.restart_session.set(true);
+                        self.session_flow.restart_session = true;
                     }
                 }
                 self.thread.effort = effort;
@@ -3045,7 +2738,7 @@ impl ThreadActor {
         }
         if self.is_between() {
             // Then it does, by itself.
-            self.send_next = true;
+            self.turn_flow.send_next = true;
             self.hold_queue();
             return Ok(Response::Ok);
         }
@@ -3080,17 +2773,16 @@ impl ThreadActor {
     /// what the person has in line, which waits for them.
     fn free_the_line(&mut self) {
         if self.goes_on_first() {
-            self.line_waits
-                .set(self.queue.iter().any(|m| !m.is_persons()));
+            self.line_flags.line_waits = self.queue.iter().any(|m| !m.is_persons());
         } else if self.turn.is_some() {
             // Its end says what comes next.
-            self.line_waits.set(false);
-        } else if self.line_waits.is()
+            self.line_flags.line_waits = false;
+        } else if self.line_flags.line_waits
             && !self.thread.is_resolved()
             && self.queue.iter().all(|m| !m.is_persons())
         {
-            self.line_waits.set(false);
-            self.send_next |= self.queue.iter().any(|m| !m.is_held);
+            self.line_flags.line_waits = false;
+            self.turn_flow.send_next |= self.queue.iter().any(|m| !m.is_held);
         }
     }
 
@@ -3117,7 +2809,7 @@ impl ThreadActor {
             *resolved = to;
         }
         if !to {
-            self.reported_done.set(false);
+            self.turn_mode.reported_done = false;
             self.rest_at = None;
             self.rest_armed_at = None;
             self.note_rest_deadline();
@@ -3143,7 +2835,7 @@ impl ThreadActor {
     fn at_rest(&self) -> ThreadStatus {
         match self.is_changing() {
             true => ThreadStatus::Idle,
-            false => at_rest(&self.thread, self.has_failed.is()),
+            false => at_rest(&self.thread, self.turn_signals.has_failed),
         }
     }
 
@@ -3202,7 +2894,7 @@ impl ThreadActor {
             None => ResolvedBy::Coordinator,
         });
         if resolved && self.turn.is_some() {
-            self.resolves_after = true;
+            self.turn_flow.resolves_after = true;
             self.thread.glance.resolved_by = by;
             self.interrupt()?;
         } else if resolved != self.thread.is_resolved() {
@@ -3234,18 +2926,19 @@ impl ThreadActor {
             }
             if resolved {
                 self.core.limit_changed(&self.thread.id, None);
-                self.restart_session.set(true);
+                self.session_flow.restart_session = true;
                 if let Err(err) = self.nothing_goes_on() {
                     // It doesn't in a thread that is put away, whatever is written.
-                    self.reset.clear();
+                    self.reset.waiting = false;
+                    self.reset.retry_at = None;
                     self.look.choosing = None;
-                    self.line_waits.set(false);
+                    self.line_flags.line_waits = false;
                     tracing::warn!(thread = %self.thread.id, err = %err.message, "forget a limit");
                 }
             }
         } else {
-            if !resolved && self.reported_done.is() {
-                self.reported_done.set(false);
+            if !resolved && self.turn_mode.reported_done {
+                self.turn_mode.reported_done = false;
                 self.rest_at = None;
                 self.rest_armed_at = None;
                 self.note_rest_deadline();
@@ -3263,11 +2956,11 @@ impl ThreadActor {
         self.take_back_yes()?;
         // The agent works by itself while its next message waits in line: the
         // message goes, and what ends the turn is the agent's end.
-        if self.turn_started.is() && self.session.is_some() && self.held.is_some() {
+        if self.turn_setup.turn_started && self.session.is_some() && self.held.is_some() {
             self.unread_at_stop = self.unread_messages();
             self.prompt.clear_start();
             // However that ends, which may be just now, the turn is stopped.
-            self.stop.stop();
+            self.stop.is_stopped = true;
             self.write_stop();
             if let Some(said) = self.held.take() {
                 self.waited(said, STOPPED_IN_LINE);
@@ -3287,21 +2980,21 @@ impl ThreadActor {
                 .map(|_| Response::Ok);
         }
         if self.turn.is_some() && self.session.is_some() {
-            if self.prompt.has_after_compact() && !self.stop.is_stopped() {
-                self.stop.stop();
+            if self.prompt.has_after_compact() && !self.stop.is_stopped {
+                self.stop.is_stopped = true;
                 self.write_stop();
             }
             if let Some(s) = &self.session {
                 let _ = s.commands.send(SessionCommand::Interrupt);
             }
-            self.stop.tell();
+            self.stop.is_told_to_stop = true;
             return Ok(Response::Ok);
         }
         // One press for both.
         let starts_again = self.starts_again();
         if starts_again {
             // What it left running may never end by itself.
-            self.restart_session.set(true);
+            self.session_flow.restart_session = true;
         }
         if self.nothing_goes_on()? || starts_again {
             Ok(Response::Ok)
@@ -3330,7 +3023,7 @@ impl ThreadActor {
             let _ = session.commands.send(SessionCommand::Interrupt);
             return;
         }
-        self.restart_session.set(true);
+        self.session_flow.restart_session = true;
         let notice = HarnessEvent::Notice {
             level: NoticeLevel::Info,
             text: format!(
@@ -3369,13 +3062,13 @@ impl ThreadActor {
         self.look.choosing = None;
         // What agents wrote waits for the person now, or for the next that
         // comes, also in a thread that is put away and opened again.
-        self.line_waits.set(false);
+        self.line_flags.line_waits = false;
         let starts_again = self.starts_again();
         if starts_again {
             self.look_is_moot();
-            self.send_next = false;
+            self.turn_flow.send_next = false;
         }
-        let was_waiting = self.reset.is_waiting();
+        let was_waiting = self.reset.waiting;
         let was_to = was_changing || was_waiting || was_choosing || starts_again;
         if was_to {
             let before = (self.thread.limit, self.thread.stopped_at_ms);
@@ -3402,7 +3095,8 @@ impl ThreadActor {
                 }
             }
             if was_waiting {
-                self.reset.clear();
+                self.reset.waiting = false;
+                self.reset.retry_at = None;
                 self.core.limit_changed(&self.thread.id, None);
             }
             if was_armed {
@@ -3604,8 +3298,8 @@ impl ThreadActor {
             ..self.thread.glance.clone()
         };
         let saved = self.set_glance(glance, Some(item))?;
-        if is_done && !self.reported_done.is() {
-            self.reported_done.set(true);
+        if is_done && !self.turn_mode.reported_done {
+            self.turn_mode.reported_done = true;
             // Start a fresh 45s grace period once the thread becomes eligible.
             self.rest_at = None;
             self.rest_armed_at = None;
@@ -3720,7 +3414,7 @@ impl ThreadActor {
                 events.push(Event::ItemUpserted { item });
             }
         }
-        let is_there = self.is_ready.is()
+        let is_there = self.turn_setup.is_ready
             && (self.session.as_ref()).is_some_and(|session| !session.commands.is_closed());
         let line = std::mem::take(&mut self.queue);
         let (gone, stays): (Vec<_>, Vec<_>) = line.into_iter().partition(|message| {
@@ -3729,7 +3423,7 @@ impl ThreadActor {
                 && !self.is_too_much(message.most.as_ref())
         });
         self.queue = stays;
-        self.goes_back |= !gone.is_empty();
+        self.turn_flow.goes_back |= !gone.is_empty();
         writers.extend(
             gone.iter()
                 .filter_map(|m| from_outside(m.from.as_ref()).cloned()),
@@ -3746,7 +3440,7 @@ impl ThreadActor {
         }
         let line = self.queue.clone();
         let writers = self.drop_from_outside(&mut Vec::new());
-        if !std::mem::take(&mut self.goes_back) {
+        if !std::mem::take(&mut self.turn_flow.goes_back) {
             return;
         }
         if let Err(err) = self.core.commit(vec![self.queue_now()]) {
@@ -3920,7 +3614,7 @@ impl ThreadActor {
             }
             return Err(err);
         }
-        self.rests_soon |= starts_anew && self.session.is_some();
+        self.session_flow.rests_soon |= starts_anew && self.session.is_some();
         // Behind what the person wrote it waits for them.
         if is_told
             && self.turn.is_none()
@@ -4035,7 +3729,7 @@ impl ThreadActor {
             }
             self.core.limit_changed(&self.thread.id, Some(limit));
         }
-        self.reset.set_waiting(self.reset.is_waiting() && on);
+        self.reset.waiting = self.reset.waiting && on;
         Ok(Response::Ok)
     }
 
@@ -4049,7 +3743,7 @@ impl ThreadActor {
             return;
         }
         if self.waits_for.is_some() {
-            self.reset.set_waiting(true);
+            self.reset.waiting = true;
             return;
         }
         if self.turn.is_none() && !self.go_on_after_reset() {
@@ -4068,10 +3762,11 @@ impl ThreadActor {
     /// Whether it does. It may have waited until the agent had started again,
     /// even past a turn in which that only said what came of its work.
     fn go_on_after_reset(&mut self) -> bool {
-        self.reset.clear();
-        self.resumed.set(true);
+        self.reset.waiting = false;
+        self.reset.retry_at = None;
+        self.turn_signals.resumed = true;
         if let Err(err) = self.send_go_on(Vec::new()) {
-            self.resumed.set(false);
+            self.turn_signals.resumed = false;
             tracing::warn!(thread = %self.thread.id, err = %err.message, "resume after limit reset");
             return false;
         }
@@ -4130,8 +3825,8 @@ impl ThreadActor {
             self.limit_tries = 0;
         }
         self.queue[0].is_held = true;
-        self.resumed.set(false);
-        self.carries_on.set(false);
+        self.turn_signals.resumed = false;
+        self.turn_mode.carries_on = false;
         // What else is in line needn't wait for this one.
         self.look_is_moot();
         self.look.choosing = None;
@@ -4293,11 +3988,13 @@ impl ThreadActor {
             return Err(err);
         }
         // It isn't the new one's reset.
-        self.reset.clear();
+        self.reset.waiting = false;
+        self.reset.retry_at = None;
         self.look_is_moot();
         // The one the thread leaves is done here: nothing it still does or
         // says may count as the new one's.
-        self.restart_session |= self.session.is_some() && !self.session_matches_harness();
+        self.session_flow.restart_session |=
+            self.session.is_some() && !self.session_matches_harness();
         if self.session_state.harness() != Some(&self.thread.harness) {
             self.session_model = None;
         }
@@ -4529,7 +4226,7 @@ impl ThreadActor {
         let mut writers = (message.from.iter()).chain(message.with_others.iter().map(|(f, _)| f));
         let may_ask_first = writers.any(|from| self.may_ask_first(from));
         let is_persons = message.from.is_none();
-        let carries_on = self.carries_on.is() && message.text == CARRY_ON;
+        let carries_on = self.turn_mode.carries_on && message.text == CARRY_ON;
         let is_in_their_words = match &message.from {
             // (One that came by itself is theirs once they send it again.)
             None => {
@@ -4571,7 +4268,8 @@ impl ThreadActor {
             ));
         }
         // That end can give the chat to another agent than the one that runs.
-        if self.session.is_some() && (self.restart_session.is() || !self.session_matches_harness())
+        if self.session.is_some()
+            && (self.session_flow.restart_session || !self.session_matches_harness())
         {
             return Err(ErrorBody::new(
                 ErrorCode::Conflict,
@@ -4594,11 +4292,10 @@ impl ThreadActor {
                 dropped.extend(self.forget_yes(None)?);
             }
         }
-        self.goes_ahead
-            .set(message.from == Some(MessageFrom::Allowed));
-        self.turn_started.set(false);
-        self.turn_deferred_handoff
-            .set(is_slash_command(&text) && text.split_whitespace().next() != Some("/clear"));
+        self.handoff.goes_ahead = message.from == Some(MessageFrom::Allowed);
+        self.turn_setup.turn_started = false;
+        self.handoff.turn_deferred_handoff =
+            is_slash_command(&text) && text.split_whitespace().next() != Some("/clear");
         self.active_handoff = None;
         self.pending_handoff_ctx = None;
 
@@ -4708,7 +4405,7 @@ impl ThreadActor {
                     told: Some(Box::new(plan.told)),
                     ran_low: self.thread.ran_low,
                     carries_on,
-                    after_limit: self.carries_on.is()
+                    after_limit: self.turn_mode.carries_on
                         && (self.thread.left.as_ref()).is_some_and(|left| left.limit.is_some()),
                 },
                 updated_at_ms: now,
@@ -4783,24 +4480,21 @@ impl ThreadActor {
         let is_new = ordinal == 1 && self.thread.title == "New thread";
         if is_new {
             self.thread.title = title_from(&text);
-            self.title_state.set_given(self.thread.title.clone());
-        } else if ordinal == 1
-            && !self.title_state.is_named()
-            && self.thread.title == title_from(&text)
-        {
+            self.given_title = Some(self.thread.title.clone());
+        } else if ordinal == 1 && !self.line_flags.named && self.thread.title == title_from(&text) {
             // An agent started this thread and gave it no title.
-            self.title_state.set_given(self.thread.title.clone());
+            self.given_title = Some(self.thread.title.clone());
         }
         self.thread.status = self.at_work();
         self.thread.updated_at_ms = now;
         self.thread.stopped_at_ms = None;
         self.set_resolved(false);
-        self.resolves_after = false;
+        self.turn_flow.resolves_after = false;
         // The agent may change the worktree; looked at again when it ends.
         self.thread.landed = false;
         self.thread.glance.turn_began_ms = Some(now);
         self.limit_hit = None;
-        self.is_signed_out.set(false);
+        self.turn_signals.is_signed_out = false;
         // Back to it if the new agent can't begin, which it hasn't while it
         // needs another mode; else there is no way back.
         let needs_mode = |left: &LeftAgent| left.stage == LeftStage::NeedsMode;
@@ -4808,7 +4502,7 @@ impl ThreadActor {
         self.thread.left = left.filter(|left| carries_on || needs_mode(left));
         self.thread.ran_low = false;
         self.thread.doing = None;
-        self.reported_done.set(false);
+        self.turn_mode.reported_done = false;
         self.live_tool_order.clear();
         self.rest_at = None;
         self.rest_armed_at = None;
@@ -4829,7 +4523,7 @@ impl ThreadActor {
             thread: self.thread.clone(),
         });
         let line = self.queue.clone();
-        if self.goes_ahead.is() {
+        if self.handoff.goes_ahead {
             // This one speaks for whatever else was allowed by now.
             self.queue.retain(|m| m.from != Some(MessageFrom::Allowed));
         }
@@ -4851,10 +4545,10 @@ impl ThreadActor {
             self.core.limit_changed(&self.thread.id, None);
             self.limit_tries = 0;
         }
-        self.has_failed.set(false);
-        self.reset.set_waiting(false);
-        self.carries_on.set(false);
-        self.needs_mode.set(false);
+        self.turn_signals.has_failed = false;
+        self.reset.waiting = false;
+        self.turn_mode.carries_on = false;
+        self.turn_mode.needs_mode = false;
         self.look_is_moot();
         self.look.choosing = None;
         if is_new {
@@ -4863,7 +4557,10 @@ impl ThreadActor {
         self.turn = Some(turn.clone());
         self.writers = writer.into_iter().collect();
         self.place = Some(place);
-        self.authorship = Authorship::new(is_persons, is_in_their_words);
+        self.authorship = Authorship {
+            is_persons,
+            is_in_their_words,
+        };
 
         let begun = self.begin(&turn, compact_first, (text, attachments));
         self.or_fails(begun)
@@ -4908,7 +4605,7 @@ impl ThreadActor {
         // (One that was stopped meanwhile has no place any more. While the
         // agent does something by itself, it waits for the end of that.)
         self.held.is_some()
-            && !self.turn_started.is()
+            && !self.turn_setup.turn_started
             && self.place.as_ref().is_some_and(crate::turns::Place::may_go)
     }
 
@@ -4916,7 +4613,7 @@ impl ThreadActor {
     /// another effort. If it still has something to do, that comes later.
     fn goes_to_a_new_one(&self) -> bool {
         self.may_go_now()
-            && (self.rests_soon.is() || self.restart_session.is())
+            && (self.session_flow.rests_soon || self.session_flow.restart_session)
             && self.has_nothing_to_do()
     }
 
@@ -5023,7 +4720,7 @@ impl ThreadActor {
     /// What the agent did by itself while its next message waits in line has
     /// ended, or its process has.
     fn own_turn_is_over(&mut self) {
-        self.turn_started.set(false);
+        self.turn_setup.turn_started = false;
         self.close_what_it_asked();
         if let Some(me) = self.self_tx.upgrade() {
             let _ = me.send(ThreadCmd::Go);
@@ -5118,7 +4815,7 @@ impl ThreadActor {
         // Not one that only just finished: it may be written to at once.
         let is_free = self
             .version_look
-            .free_since()
+            .free_since
             .is_some_and(|since| since.elapsed() >= self.core.turns.just_free());
         if is_free && self.can_rest() && self.rest_after().is_some() {
             self.rest_at = Some(self.rest_now());
@@ -5233,11 +4930,11 @@ impl ThreadActor {
         let joins_prompt = self.prompt.is_active();
         // The agent is told who wrote the prompt: what the person adds would
         // count as that one's words.
-        if joins_prompt && !self.authorship.is_persons() && message.from.is_none() && !left_queue {
+        if joins_prompt && !self.authorship.is_persons && message.from.is_none() && !left_queue {
             return self.enqueue(message);
         }
         // Nor does that prompt go out any more once the person pressed Stop.
-        if joins_prompt && self.stop.is_stopped() {
+        if joins_prompt && self.stop.is_stopped {
             if !left_queue {
                 return self.enqueue(message);
             }
@@ -5301,7 +4998,7 @@ impl ThreadActor {
             prompt.push_str("\n\n");
             prompt.push_str(&text);
             images.extend(attachments);
-            self.goes_ahead |= is_yes;
+            self.handoff.goes_ahead |= is_yes;
             return Ok(Response::Ok);
         }
         let yes = if is_yes {
@@ -6000,10 +5697,10 @@ impl ThreadActor {
         note: Option<String>,
     ) {
         // (A compaction before it may have.)
-        self.turn_started.set(false);
+        self.turn_setup.turn_started = false;
         let handoff = self.pending_handoff_ctx.take();
         self.unheard.clone_from(&note);
-        let name_for = (self.title_state.has_given()
+        let name_for = (self.given_title.is_some()
             && self.turn.as_ref().is_some_and(|t| t.ordinal == 1)
             && !self.core.config().titles.generate)
             .then(|| text.clone());
@@ -6012,7 +5709,8 @@ impl ThreadActor {
         // Keep including it after a failed first turn; once a turn has
         // completed the provider's session carries the context forward.
         // Skip when a cross-harness handoff already carries inherited context.
-        let context = if handoff.is_none() && self.handoff_pending.is() && !text.starts_with('/') {
+        let context = if handoff.is_none() && self.handoff.handoff_pending && !text.starts_with('/')
+        {
             self.core.with_store(|s| {
                 let turns = s.turns(&self.thread.id)?;
                 let items = s.items(&self.thread.id)?;
@@ -6035,7 +5733,7 @@ impl ThreadActor {
             Ok(None)
         };
         if !text.starts_with('/') && matches!(&context, Ok(None)) {
-            self.handoff_pending.set(false);
+            self.handoff.handoff_pending = false;
         }
         let text = match note {
             Some(note) => format!("{note}\n\n{text}"),
@@ -6052,7 +5750,7 @@ impl ThreadActor {
         let (text, images) = crate::agent_input(text, attachments);
         let beside = self.machines_to_tell();
         // Not ahead of a compaction, which would leave nothing of it.
-        let yes = if self.goes_ahead.is() && !self.prompt.has_after_compact() {
+        let yes = if self.handoff.goes_ahead && !self.prompt.has_after_compact() {
             match self.say_allowed() {
                 Ok(yes) => yes,
                 Err(err) => {
@@ -6075,7 +5773,7 @@ impl ThreadActor {
                 }))
                 .is_ok()
         });
-        self.unprompted &= !sent;
+        self.line_flags.unprompted &= !sent;
         if !sent {
             if let Err(err) = self.unsay(yes) {
                 tracing::error!(thread = %self.thread.id, err = %err.message, "keep what was allowed");
@@ -6175,7 +5873,7 @@ impl ThreadActor {
         let most = crate::agent_limits::lowest(writers.chain(&turn.most));
         let id = turn.id.clone();
         // What they allowed goes only with its own message, not in this one.
-        let asked = self.goes_ahead.take().then(|| self.ask_again(Some(&id)));
+        let asked = std::mem::take(&mut self.handoff.goes_ahead).then(|| self.ask_again(Some(&id)));
         let asked = asked.unwrap_or_else(|| Ok(Vec::new()));
         let asked = asked.and_then(|again| match again.is_empty() {
             true => Ok(()),
@@ -6191,7 +5889,7 @@ impl ThreadActor {
                 let message = self.queued(Outgoing { most, ..message });
                 self.queue.insert(0, message);
                 self.queue[0].is_held = is_held;
-                self.goes_back = true;
+                self.turn_flow.goes_back = true;
                 let why = if is_held {
                     projects::HELD
                 } else {
@@ -6420,7 +6118,7 @@ impl ThreadActor {
         if let Some(text) = self.core.inherited(&self.thread, false)? {
             self.core.add_summary(&self.thread.id, text)?;
         }
-        self.handoff_pending.set(true);
+        self.handoff.handoff_pending = true;
         Ok(())
     }
 
@@ -6463,7 +6161,7 @@ impl ThreadActor {
         if self.session.is_some() {
             return Ok(None);
         }
-        self.is_ready.set(false);
+        self.turn_setup.is_ready = false;
         self.session_began = std::time::Instant::now();
         let harness = self.core.harness(&self.thread.harness).ok_or_else(|| {
             ErrorBody::new(
@@ -6596,7 +6294,7 @@ impl ThreadActor {
             && harness.capabilities().client_session_id)
             .then(|| uuid::Uuid::new_v4().to_string());
         let fork = self.native_fork_source();
-        self.is_forking.set(fork.is_some());
+        self.turn_setup.is_forking = fork.is_some();
         let forks_mode = fork.as_ref().is_some_and(|source| source.had_mode);
         let (fork_from, fork_at) = fork
             .map(|source| (source.native_session_id, source.native_turn))
@@ -6722,9 +6420,9 @@ impl ThreadActor {
             pid,
             given,
             program,
-            files_by_mode: FilesByMode::from_bool(by_mode),
+            files_by_mode: by_mode,
         }));
-        self.unprompted.set(begins);
+        self.line_flags.unprompted = begins;
         self.folders_are_used();
         // Each start would say it again.
         let notices = gives.notices.into_iter().filter(|_| begins);
@@ -6798,7 +6496,7 @@ impl ThreadActor {
     fn machines_to_tell(&mut self) -> Option<String> {
         let is_codex = self.thread.harness.as_str() == HarnessId::CODEX;
         // (Only with words of the person's own: that is what they said yes to.)
-        if !is_codex || !self.authorship.in_their_words() || self.prompt.has_after_compact() {
+        if !is_codex || !self.authorship.is_in_their_words || self.prompt.has_after_compact() {
             return None;
         }
         let (line, mark) = self.core.codex_machines()?;
@@ -6829,8 +6527,8 @@ impl ThreadActor {
     }
 
     async fn stop_session(&mut self) {
-        self.rests_soon.set(false);
-        self.folders_left.set(false);
+        self.session_flow.rests_soon = false;
+        self.session_flow.folders_left = false;
         self.say_what_ends("The agent had to start again for its mode.");
         if let Err(err) = self.flush_dirty_before_stop().await {
             tracing::error!(
@@ -6889,7 +6587,7 @@ impl ThreadActor {
     /// asking for that. `harness` ran it; the thread may have gone back to
     /// another one, whose conversation stays.
     fn forget_unprompted(&mut self, harness: Option<HarnessId>) {
-        if !self.unprompted.take() {
+        if !std::mem::take(&mut self.line_flags.unprompted) {
             return;
         }
         let Some(harness) = harness else {
@@ -6954,7 +6652,7 @@ impl ThreadActor {
                 slash_commands,
                 models,
             } => {
-                self.is_ready.set(true);
+                self.turn_setup.is_ready = true;
                 if let Some(place) = &self.place {
                     place.is_loaded();
                 }
@@ -7033,7 +6731,7 @@ impl ThreadActor {
                 }
                 self.look_is_moot();
                 self.look.choosing = None;
-                self.carries_on.set(false);
+                self.turn_mode.carries_on = false;
                 self.thread.left = None;
                 let now = now_ms();
                 let (ordinal, turns) = self.core.with_store(|s| {
@@ -7063,7 +6761,7 @@ impl ThreadActor {
                 };
                 self.thread.status = self.at_work();
                 self.thread.doing = None;
-                self.reported_done.set(false);
+                self.turn_mode.reported_done = false;
                 self.live_tool_order.clear();
                 self.rest_at = None;
                 self.rest_armed_at = None;
@@ -7080,13 +6778,13 @@ impl ThreadActor {
                 ])?;
                 self.turn = Some(turn);
                 self.place = Some(place);
-                self.turn_started.set(true);
+                self.turn_setup.turn_started = true;
             }
             HarnessEvent::TurnStarted => {
                 if let Some(place) = &self.place {
                     place.is_loaded();
                 }
-                self.turn_started.set(true);
+                self.turn_setup.turn_started = true;
                 self.new_agent_begins(true);
             }
             HarnessEvent::HandoffDelivered { injected } => {
@@ -7372,7 +7070,7 @@ impl ThreadActor {
             }
             // One the agent began by itself while the next one waits in line.
             HarnessEvent::TurnCompleted { .. } if self.held.is_some() => self.own_turn_is_over(),
-            HarnessEvent::TurnCompleted { usage, .. } if self.stop.is_stopped() => {
+            HarnessEvent::TurnCompleted { usage, .. } if self.stop.is_stopped => {
                 self.finish_turn(TurnStatus::Interrupted, usage, None)?;
             }
             // The compaction ahead of a held message is done: on with it.
@@ -7391,15 +7089,15 @@ impl ThreadActor {
             HarnessEvent::SignedOut => {
                 if self.session_matches_harness() && !self.is_on_former() {
                     let (chat, agent) = (&self.thread.id, &self.thread.harness);
-                    self.is_signed_out.set(self.core.is_signed_out(chat, agent));
+                    self.turn_signals.is_signed_out = self.core.is_signed_out(chat, agent);
                 }
             }
             HarnessEvent::NeedsMode => {
-                self.needs_mode.set(true);
-                self.turn_started.set(false);
+                self.turn_mode.needs_mode = true;
+                self.turn_setup.turn_started = false;
             }
-            HarnessEvent::Holds(holds) => self.limits.set_holds(holds),
-            HarnessEvent::CannotResume => self.limits.set_cannot_resume(true),
+            HarnessEvent::Holds(holds) => self.limits.holds = holds,
+            HarnessEvent::CannotResume => self.limits.cannot_resume = true,
             HarnessEvent::LostChat { why, is_gone } => {
                 self.lost_chat = Some(lost_chat::Said { why, is_gone });
             }
@@ -7409,7 +7107,7 @@ impl ThreadActor {
                 }
             }
             HarnessEvent::Unsent => {
-                self.turn_started.set(false);
+                self.turn_setup.turn_started = false;
                 self.new_agent_begins(false);
             }
             HarnessEvent::InMode { asked, now } => {
@@ -7479,7 +7177,7 @@ impl ThreadActor {
     /// the person gave it one, or has an agent asked for titles
     /// (`[titles] generate`).
     fn on_agents_title(&mut self, title: &str) -> CoreResult<()> {
-        if self.title_state.given() != Some(self.thread.title.as_str())
+        if self.given_title.as_deref() != Some(self.thread.title.as_str())
             || self.core.config().titles.generate
         {
             return Ok(());
@@ -7487,7 +7185,7 @@ impl ThreadActor {
         let Some(title) = crate::titles::clean(title).filter(|t| *t != self.thread.title) else {
             return Ok(());
         };
-        self.title_state.set_given(title.clone());
+        self.given_title = Some(title.clone());
         self.thread.title = title;
         // Not activity: keep `updated_at_ms` (sidebar order).
         self.core
@@ -7540,7 +7238,7 @@ impl ThreadActor {
         let given = self.session_state.take_given();
         self.core.late_agent_ended(&self.thread.project_id, given);
         self.session = None;
-        self.rests_soon.set(false);
+        self.session_flow.rests_soon = false;
         let (harness, pid) = match self.session_state.close() {
             Some(live) => {
                 let live = *live;
@@ -7561,7 +7259,7 @@ impl ThreadActor {
         if self.held.is_some() {
             // Its turn hasn't begun: it gets a new process.
             self.own_turn_is_over();
-        } else if self.turn.is_some() && self.stop.is_stopped() {
+        } else if self.turn.is_some() && self.stop.is_stopped {
             if let Err(err) = self.finish_turn(TurnStatus::Interrupted, None, None) {
                 tracing::error!(%err, "failed to record session loss");
             }
@@ -7592,9 +7290,9 @@ impl ThreadActor {
         if self.turn.is_none() && !self.thread.waiting_on.is_empty() {
             self.core.project_agent_ended(&self.thread);
         }
-        self.limits.set_cannot_resume(false);
+        self.limits.cannot_resume = false;
         let mut events = Vec::new();
-        if self.limits.take_holds() {
+        if std::mem::take(&mut self.limits.holds) {
             let notice = ItemBody::Notice {
                 level: loft_protocol::NoticeLevel::Warning,
                 text: "The agent's process ended, and with it what it had left running or \
@@ -7685,7 +7383,7 @@ impl ThreadActor {
         usage: Option<loft_protocol::Usage>,
         error: Option<String>,
     ) -> CoreResult<()> {
-        let is_signed_out = self.is_signed_out.take();
+        let is_signed_out = std::mem::take(&mut self.turn_signals.is_signed_out);
         let error = match status {
             TurnStatus::Failed if is_signed_out => {
                 Some(crate::sign_ins_afar::signed_out(&self.thread.harness))
@@ -7722,7 +7420,7 @@ impl ThreadActor {
         // carry on too: keep them (and their ids) unless the turn was
         // stopped or failed. One that the agent never heard of ends nothing
         // of theirs.
-        let works_on = status == TurnStatus::Completed || !self.turn_started.is();
+        let works_on = status == TurnStatus::Completed || !self.turn_setup.turn_started;
         let keep: HashMap<String, ItemId> = {
             let live = self.core.live();
             self.items
@@ -7819,29 +7517,30 @@ impl ThreadActor {
         let mut unread_at_stop = std::mem::take(&mut self.unread_at_stop);
         // The agent never got its message. (One that is held back is in line.)
         let is_unsent = self.prompt.take_all();
-        if is_unsent && status == TurnStatus::Interrupted && !self.goes_back {
+        if is_unsent && status == TurnStatus::Interrupted && !self.turn_flow.goes_back {
             unread_at_stop = self.unread_messages();
         }
-        self.goes_back |= !unread_at_stop.is_empty();
+        self.turn_flow.goes_back |= !unread_at_stop.is_empty();
         self.queue.splice(0..0, unread_at_stop);
         // (What a limit cut off goes on after it, or with another agent.)
         let cant_start = status == TurnStatus::Failed
             && self.limit_hit.is_none()
-            && (is_unsent || !self.turn_started.is() || !self.is_ready.is())
+            && (is_unsent || !self.turn_setup.turn_started || !self.turn_setup.is_ready)
             && !self.another_goes_on();
         let mut unsent = match cant_start {
             true => self.drop_from_outside(&mut events),
             false => Vec::new(),
         };
         self.writers.clear();
-        self.stop.clear();
-        let goes_ahead = self.goes_ahead.take();
+        self.stop.is_stopped = false;
+        self.stop.is_told_to_stop = false;
+        let goes_ahead = std::mem::take(&mut self.handoff.goes_ahead);
         self.pending_handoff_ctx = None;
-        let was_turn_started = self.turn_started.take();
+        let was_turn_started = std::mem::take(&mut self.turn_setup.turn_started);
         let ends = self.turn_id();
         // It has the message that tells of a yes, and didn't tell.
         let untold = ends.as_ref().filter(|_| goes_ahead);
-        let deferred_handoff = self.turn_deferred_handoff.take();
+        let deferred_handoff = std::mem::take(&mut self.handoff.turn_deferred_handoff);
         let handoff_succeeded = status == TurnStatus::Completed
             || (status == TurnStatus::Interrupted && was_turn_started);
         if let Some((handoff_id, had_prior_session)) = self.active_handoff.take() {
@@ -7849,7 +7548,7 @@ impl ThreadActor {
                 // If a brand-new target session failed before the prompt
                 // started, discard its native id so retry starts fresh.
                 self.thread.native_session_id = None;
-                self.restart_session.set(true);
+                self.session_flow.restart_session = true;
             }
             let item = handoff_id.map(|id| self.load_item(&id).inspect_err(unread));
             if let Some(Ok(Some(mut item))) = item
@@ -7929,12 +7628,12 @@ impl ThreadActor {
             finished = Some(turn.clone());
             events.push(Event::TurnUpdated { turn });
         }
-        self.has_failed.set(status == TurnStatus::Failed);
+        self.turn_signals.has_failed = status == TurnStatus::Failed;
         self.thread.updated_at_ms = now_ms();
         // Stopped by the usage limit: say so on the thread, and carry on at
         // the reset if that is wanted (the setting, or a turn that was
         // itself such a carrying-on and met the next limit).
-        let resumed = self.resumed.take();
+        let resumed = std::mem::take(&mut self.turn_signals.resumed);
         let limit = self
             .limit_hit
             .take()
@@ -7948,21 +7647,20 @@ impl ThreadActor {
             });
         // A newer limit has a reset of its own, and after a stop nothing goes
         // on by itself.
-        self.reset.set_waiting(
-            self.reset.is_waiting() && limit.is_none() && status != TurnStatus::Interrupted,
-        );
+        self.reset.waiting =
+            self.reset.waiting && limit.is_none() && status != TurnStatus::Interrupted;
         // Kept until its reset has been used: an engine that is started again
         // knows of it only from this.
-        let keeps = self.reset.is_waiting() && self.thread.limit.is_some();
+        let keeps = self.reset.waiting && self.thread.limit.is_some();
         if limit != self.thread.limit && !keeps {
             self.thread.limit = limit;
             self.core.limit_changed(&self.thread.id, limit);
         }
-        if std::mem::take(&mut self.resolves_after) {
+        if std::mem::take(&mut self.turn_flow.resolves_after) {
             self.set_resolved(true);
             self.stay_at_limit(true);
             self.core.limit_changed(&self.thread.id, None);
-            self.restart_session.set(true);
+            self.session_flow.restart_session = true;
             events.extend(self.drop_held(None).unwrap_or_default());
             // A yes that came while it was being stopped, too.
             let dropped = self.drop_yes(untold);
@@ -7990,7 +7688,7 @@ impl ThreadActor {
         // Live tool status belongs only to the running turn.
         self.live_tool_order.clear();
         self.thread.doing = None;
-        if std::mem::take(&mut self.goes_back) {
+        if std::mem::take(&mut self.turn_flow.goes_back) {
             events.push(self.queue_now());
         }
         events.push(Event::ThreadUpdated {
@@ -8039,10 +7737,10 @@ impl ThreadActor {
         // One that was put away meanwhile stays so, by itself or with its
         // project.
         let is_put_away = self.thread.is_resolved() || self.core.is_put_away(&self.thread);
-        let was_stopped = self.person_stop.take_after();
+        let was_stopped = std::mem::take(&mut self.person_stop.goes_after_stop);
         let goes_after = was_stopped && status == TurnStatus::Interrupted;
         let goes_on = (is_completed || is_held || goes_after) && !is_put_away;
-        self.person_stop.set_by_person(false);
+        self.person_stop.is_stopped_by_person = false;
         let line = &self.queue;
         // (Where what they wrote goes on after a stop, it does.)
         let is_stopped = goes_on
@@ -8057,7 +7755,7 @@ impl ThreadActor {
             self.goes_first = theirs.map(|m| m.id);
         }
         self.for_the_turn.clear();
-        self.send_next = goes_on && !self.queue.is_empty() && !is_stopped;
+        self.turn_flow.send_next = goes_on && !self.queue.is_empty() && !is_stopped;
         self.turn_ended(status);
         if is_stopped {
             self.core.line_stopped(&self.thread.id);
@@ -9203,22 +8901,18 @@ mod reply_tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut actor = ThreadActor {
             queue: Vec::new(),
-            handoff_pending: Flag::No,
+            handoff: HandoffState::default(),
             limit_hit: None,
-            is_signed_out: Flag::No,
-            resumed: Flag::No,
+            turn_signals: TurnSignals::default(),
             look: low_usage::Look::default(),
-            has_failed: Flag::No,
-            carries_on: Flag::No,
-            needs_mode: Flag::No,
-            send_next: false,
+            turn_mode: TurnMode::default(),
+            turn_flow: TurnFlow::default(),
             goes_first: None,
-            person_stop: PersonStop::None,
+            person_stop: PersonStop::default(),
             unread: Vec::new(),
             back_in_line: Vec::new(),
             for_the_turn: Vec::new(),
             unwritten_end: None,
-            goes_back: false,
             unread_at_stop: Vec::new(),
             writers: Vec::new(),
             limit_tries: 0,
@@ -9227,7 +8921,7 @@ mod reply_tests {
             prompt: Prompt::None,
             machines_instructed: None,
             machines_said: None,
-            stop: StopState::Running,
+            stop: Stop::default(),
             next_agent: None,
             session_model: None,
             pending_note: None,
@@ -9239,22 +8933,17 @@ mod reply_tests {
             session: None,
             session_state: SessionState::Closed,
             session_began: std::time::Instant::now(),
-            restart_session: Flag::No,
-            folders_left: Flag::No,
+            session_flow: SessionFlow::default(),
             not_copied: Default::default(),
-            rests_soon: Flag::No,
             waits_for: None,
-            reset: ResetState::default(),
-            line_waits: Flag::No,
+            reset: Reset::default(),
+            line_flags: LineFlags::default(),
             turn: None,
             place: None,
             held: None,
-            turn_started: Flag::No,
-            is_ready: Flag::No,
-            is_forking: Flag::No,
+            turn_setup: TurnSetup::default(),
             lost_chat: None,
             lost: None,
-            turn_deferred_handoff: Flag::No,
             active_handoff: None,
             pending_handoff_ctx: None,
             items: HashMap::new(),
@@ -9273,13 +8962,9 @@ mod reply_tests {
             dirty: HashSet::from([live_item.id.clone()]),
             flush_at: None,
             flush_retries: 0,
-            resolves_after: false,
             authorship: Authorship::default(),
-            title_state: TitleState::Auto,
-            unprompted: Flag::No,
-            goes_ahead: Flag::No,
-            limits: SessionLimits::Clear,
-            reported_done: Flag::No,
+            given_title: None,
+            limits: SessionLimits::default(),
             live_tool_order: Vec::new(),
             rest_at: None,
             rest_armed_at: None,

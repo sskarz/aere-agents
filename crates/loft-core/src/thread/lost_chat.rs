@@ -38,7 +38,7 @@ impl ThreadActor {
             return;
         }
         // (Some agents say that a turn has begun before they look.)
-        self.turn_started.set(false);
+        self.turn_setup.turn_started = false;
         // (A yes for a step of that conversation went with it.)
         let turn = self.turn_id();
         let mut events = self.drop_sent_yes(turn.as_ref());
@@ -63,15 +63,15 @@ impl ThreadActor {
         if self.turn.is_none() {
             return;
         }
-        let ended = if self.stop.is_stopped() || self.stop.is_told() {
+        let ended = if self.stop.is_stopped || self.stop.is_told_to_stop {
             self.finish_turn(TurnStatus::Interrupted, None, None)
         } else {
             match self.tell_what_was_said() {
                 // It goes when its turn in line comes, or its files are safe.
                 Ok(None) if self.held.is_some() => return self.own_turn_is_over(),
                 Ok(None) => return,
-                Ok(prompt) => {
-                    self.prompt.set_waiting(prompt);
+                Ok(Some(draft)) => {
+                    self.prompt.set_waiting(draft);
                     self.find_files().await;
                     return self.send_pending();
                 }
@@ -84,7 +84,7 @@ impl ThreadActor {
     }
 
     fn forget_conversation(&mut self, agent: &HarnessId, is_gone: bool) {
-        let is_fork = self.is_forking.take();
+        let is_fork = std::mem::take(&mut self.turn_setup.is_forking);
         let entry = self.thread.harness_sessions.entry(agent.0.clone());
         let entry = entry.or_default();
         let id = entry.native_session_id.take();
@@ -117,7 +117,7 @@ impl ThreadActor {
             && parent.kind == ForkKind::Native
         {
             parent.kind = ForkKind::Handoff;
-            self.handoff_pending |= is_fork;
+            self.handoff.handoff_pending |= is_fork;
         }
     }
 
@@ -160,8 +160,8 @@ impl ThreadActor {
             return;
         };
         // What was started in its place has nothing worth keeping.
-        self.unprompted.set(false);
-        self.restart_session.set(true);
+        self.line_flags.unprompted = false;
+        self.session_flow.restart_session = true;
         if agent == self.thread.harness {
             self.thread.native_session_id = Some(id.clone());
         }

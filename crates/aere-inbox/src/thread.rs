@@ -67,269 +67,81 @@ pub(crate) enum Turn {
     Running,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub(crate) enum ReportState {
-    #[default]
-    None,
-    Told,
-    After,
-    AfterTold,
-    Done,
-    ToldDone,
-    AfterDone,
-    AfterToldDone,
+/// What the turn reported. Independent facts, kept together as they stand.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Report {
+    /// It reported in this turn: the end of it needs no card.
+    pub(crate) has_reported: bool,
+    /// The same, also when it went on after the report.
+    pub(crate) is_after_report: bool,
+    /// It said with its report that it is done.
+    pub(crate) is_done: bool,
 }
-impl ReportState {
-    fn from_flags(has_reported: bool, is_after_report: bool, is_done: bool) -> Self {
-        match (has_reported, is_after_report, is_done) {
-            (false, false, false) => Self::None,
-            (true, false, false) => Self::Told,
-            (false, true, false) => Self::After,
-            (true, true, false) => Self::AfterTold,
-            (false, false, true) => Self::Done,
-            (true, false, true) => Self::ToldDone,
-            (false, true, true) => Self::AfterDone,
-            (true, true, true) => Self::AfterToldDone,
-        }
-    }
-    fn has_reported(self) -> bool {
-        matches!(
-            self,
-            Self::Told | Self::AfterTold | Self::ToldDone | Self::AfterToldDone
-        )
-    }
-    fn is_after_report(self) -> bool {
-        matches!(
-            self,
-            Self::After | Self::AfterTold | Self::AfterDone | Self::AfterToldDone
-        )
-    }
-    fn is_done(self) -> bool {
-        matches!(
-            self,
-            Self::Done | Self::ToldDone | Self::AfterDone | Self::AfterToldDone
-        )
-    }
-    fn with_has_reported(self, value: bool) -> Self {
-        Self::from_flags(value, self.is_after_report(), self.is_done())
-    }
-    fn with_after_report(self) -> Self {
-        Self::from_flags(self.has_reported(), true, self.is_done())
-    }
-    fn with_done(self, is_done: bool) -> Self {
-        Self::from_flags(self.has_reported(), self.is_after_report(), is_done)
-    }
+
+/// How the latest turn ended and whether the thread is hidden.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Outcome {
+    pub(crate) has_failed: bool,
+    pub(crate) is_resolved: bool,
+    /// Its deletion can still be undone.
+    pub(crate) is_hidden: bool,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub(crate) enum Outcome {
-    #[default]
-    Clear,
-    Failed,
-    Resolved,
-    FailedResolved,
+
+/// What the turn took over and whether it is the person's.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TurnFlags {
+    /// This turn began while there still was something to say about the background: its end says it.
+    pub(crate) took_over: bool,
+    /// The person wrote the message it works on.
+    pub(crate) is_for_person: bool,
 }
-impl Outcome {
-    fn is_failed(self) -> bool {
-        matches!(self, Self::Failed | Self::FailedResolved)
-    }
-    fn is_resolved(self) -> bool {
-        matches!(self, Self::Resolved | Self::FailedResolved)
-    }
-    fn with_failed(self, failed: bool) -> Self {
-        match (self.is_resolved(), failed) {
-            (false, false) => Self::Clear,
-            (false, true) => Self::Failed,
-            (true, false) => Self::Resolved,
-            (true, true) => Self::FailedResolved,
-        }
-    }
-    fn with_resolved(self, resolved: bool) -> Self {
-        match (resolved, self.is_failed()) {
-            (false, false) => Self::Clear,
-            (false, true) => Self::Failed,
-            (true, _) => Self::Resolved,
-        }
-    }
+
+/// Facts that live only while the engine runs.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Runtime {
+    /// It is in a turn it began by itself.
+    pub(crate) is_in_own_turn: bool,
+    /// The last sign of life was inside a step.
+    pub(crate) is_in_step: bool,
+    pub(crate) is_on_screen: bool,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-enum Visibility {
-    #[default]
-    Visible,
-    Hidden,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-enum TurnFlags {
-    #[default]
-    None,
-    ForPerson,
-    TookOver,
-    ForPersonTookOver,
-}
-impl TurnFlags {
-    fn new(is_for_person: bool, took_over: bool) -> Self {
-        match (is_for_person, took_over) {
-            (false, false) => Self::None,
-            (true, false) => Self::ForPerson,
-            (false, true) => Self::TookOver,
-            (true, true) => Self::ForPersonTookOver,
-        }
-    }
-    fn is_for_person(self) -> bool {
-        matches!(self, Self::ForPerson | Self::ForPersonTookOver)
-    }
-    fn took_over(self) -> bool {
-        matches!(self, Self::TookOver | Self::ForPersonTookOver)
-    }
-    fn take_took_over(&mut self) -> bool {
-        let had = self.took_over();
-        if had {
-            *self = if self.is_for_person() {
-                Self::ForPerson
-            } else {
-                Self::None
-            };
-        }
-        had
-    }
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-enum Activity {
-    #[default]
-    Idle,
-    InStep,
-    OwnTurn,
-    OwnTurnInStep,
-}
-impl Activity {
-    fn is_in_own_turn(self) -> bool {
-        matches!(self, Self::OwnTurn | Self::OwnTurnInStep)
-    }
-    fn is_in_step(self) -> bool {
-        matches!(self, Self::InStep | Self::OwnTurnInStep)
-    }
-    fn with_own_turn(self, own: bool) -> Self {
-        match (own, self.is_in_step()) {
-            (false, false) => Self::Idle,
-            (false, true) => Self::InStep,
-            (true, false) => Self::OwnTurn,
-            (true, true) => Self::OwnTurnInStep,
-        }
-    }
-    fn with_in_step(self, in_step: bool) -> Self {
-        match (self.is_in_own_turn(), in_step) {
-            (false, false) => Self::Idle,
-            (false, true) => Self::InStep,
-            (true, false) => Self::OwnTurn,
-            (true, true) => Self::OwnTurnInStep,
-        }
-    }
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-enum OnScreen {
-    #[default]
-    Off,
-    On,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-enum HoldReport {
-    #[default]
-    None,
-    SaidMore,
-    Reported,
-    ReportedMore,
-}
-impl HoldReport {
-    fn had_reported(self) -> bool {
-        matches!(self, Self::Reported | Self::ReportedMore)
-    }
-    fn said_more(self) -> bool {
-        matches!(self, Self::SaidMore | Self::ReportedMore)
-    }
-    fn with_had_reported(self, value: bool) -> Self {
-        match (value, self.said_more()) {
-            (false, false) => Self::None,
-            (false, true) => Self::SaidMore,
-            (true, false) => Self::Reported,
-            (true, true) => Self::ReportedMore,
-        }
-    }
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-enum HoldStatus {
-    #[default]
-    Current,
-    Overdue,
-    Stopped,
-    OverdueStopped,
-}
-impl HoldStatus {
-    fn is_overdue(self) -> bool {
-        matches!(self, Self::Overdue | Self::OverdueStopped)
-    }
-    fn is_stopped(self) -> bool {
-        matches!(self, Self::Stopped | Self::OverdueStopped)
-    }
-    fn with_overdue(self) -> Self {
-        if self.is_stopped() {
-            Self::OverdueStopped
-        } else {
-            Self::Overdue
-        }
-    }
-    fn with_stopped(self) -> Self {
-        if self.is_overdue() {
-            Self::OverdueStopped
-        } else {
-            Self::Stopped
-        }
-    }
-    fn without_stopped(self) -> Self {
-        if self.is_overdue() {
-            Self::Overdue
-        } else {
-            Self::Current
-        }
-    }
-}
+
+/// Its turn is over, and something it started isn't.
 #[derive(Clone, Default)]
 pub(crate) struct Hold {
-    report: HoldReport,
     status: HoldStatus,
+    report: HoldReport,
     since: Duration,
     settles_at: Option<Duration>,
 }
-impl Hold {
-    fn from_saved(is_overdue: bool, had_reported: bool, said_more: bool, is_stopped: bool) -> Self {
-        let report = match (had_reported, said_more) {
-            (false, false) => HoldReport::None,
-            (false, true) => HoldReport::SaidMore,
-            (true, false) => HoldReport::Reported,
-            (true, true) => HoldReport::ReportedMore,
-        };
-        let status = match (is_overdue, is_stopped) {
-            (false, false) => HoldStatus::Current,
-            (true, false) => HoldStatus::Overdue,
-            (false, true) => HoldStatus::Stopped,
-            (true, true) => HoldStatus::OverdueStopped,
-        };
-        Self {
-            report,
-            status,
-            since: Duration::ZERO,
-            settles_at: None,
-        }
-    }
+
+#[derive(Clone, Copy, Default)]
+struct HoldStatus {
+    /// It took longer than [`MAX_BACKGROUND`]. The coordinator was told that much, and hears again when it ends.
+    is_overdue: bool,
+    /// The person stopped what it still did. That is no news to them, the turn before it still is.
+    is_stopped: bool,
 }
+
+#[derive(Clone, Copy, Default)]
+struct HoldReport {
+    /// The turn reported: only what the agent says after it is worth another note.
+    had_reported: bool,
+    said_more: bool,
+}
+
+/// A flag in the saved JSON shape; the runtime keeps ordinary facts.
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(transparent)]
-struct Flag(bool);
+struct WireBool(bool);
+
 #[derive(Serialize, Deserialize)]
 struct HoldWire {
-    is_overdue: Flag,
-    had_reported: Flag,
-    said_more: Flag,
+    is_overdue: WireBool,
+    had_reported: WireBool,
+    said_more: WireBool,
     #[serde(default)]
-    is_stopped: Flag,
+    is_stopped: WireBool,
 }
 
 /// What a thread that is done left in the background.
@@ -355,17 +167,15 @@ pub(crate) enum News {
 pub(crate) struct Thread {
     pub about: About,
     pub turn: Turn,
-    report: ReportState,
-    outcome: Outcome,
-    visibility: Visibility,
+    pub(crate) report: Report,
+    pub(crate) outcome: Outcome,
+    pub(crate) turn_flags: TurnFlags,
+    pub(crate) runtime: Runtime,
     pub tasks: u32,
     pub hold: Option<Hold>,
-    turn_flags: TurnFlags,
     /// Its latest answer in this turn, until it was told.
     pub words: Option<String>,
-    activity: Activity,
     last_sign: Duration,
-    on_screen: OnScreen,
     pub phrase: Option<Phrase>,
     pub reported_at: VecDeque<Duration>,
     /// And whether it was stuck then.
@@ -377,104 +187,18 @@ impl Thread {
         Self {
             about,
             turn: Turn::None,
-            report: ReportState::None,
-            outcome: Outcome::Clear,
-            visibility: Visibility::Visible,
+            report: Report::default(),
+            outcome: Outcome::default(),
+            turn_flags: TurnFlags::default(),
+            runtime: Runtime::default(),
             tasks: 0,
             hold: None,
-            turn_flags: TurnFlags::None,
             words: None,
-            activity: Activity::Idle,
             last_sign: Duration::ZERO,
-            on_screen: OnScreen::Off,
             phrase: None,
             reported_at: VecDeque::new(),
             last_report: None,
         }
-    }
-
-    pub(crate) fn is_after_report(&self) -> bool {
-        self.report.is_after_report()
-    }
-
-    pub(crate) fn has_reported(&self) -> bool {
-        self.report.has_reported()
-    }
-
-    pub(crate) fn set_resolved(&mut self, is: bool) {
-        self.outcome = self.outcome.with_resolved(is);
-    }
-
-    pub(crate) fn is_resolved(&self) -> bool {
-        self.outcome.is_resolved()
-    }
-
-    pub(crate) fn has_failed(&self) -> bool {
-        self.outcome.is_failed()
-    }
-
-    pub(crate) fn is_hidden(&self) -> bool {
-        self.visibility == Visibility::Hidden
-    }
-
-    pub(crate) fn set_hidden(&mut self, is_hidden: bool) {
-        self.visibility = if is_hidden {
-            Visibility::Hidden
-        } else {
-            Visibility::Visible
-        };
-    }
-
-    pub(crate) fn is_for_person(&self) -> bool {
-        self.turn_flags.is_for_person()
-    }
-
-    pub(crate) fn is_in_own_turn(&self) -> bool {
-        self.activity.is_in_own_turn()
-    }
-
-    pub(crate) fn is_on_screen(&self) -> bool {
-        self.on_screen == OnScreen::On
-    }
-
-    pub(crate) fn set_on_screen(&mut self, is: bool) {
-        self.on_screen = if is { OnScreen::On } else { OnScreen::Off };
-    }
-
-    pub(crate) fn set_failed(&mut self, failed: bool) {
-        self.outcome = self.outcome.with_failed(failed);
-    }
-
-    pub(crate) fn take_failed(&mut self) -> bool {
-        let failed = self.outcome.is_failed();
-        self.outcome = self.outcome.with_failed(false);
-        failed
-    }
-
-    pub(crate) fn include_done(&mut self, is_done: bool) {
-        if is_done {
-            self.report = self.report.with_done(true);
-        }
-    }
-
-    pub(crate) fn take_done(&mut self) -> bool {
-        let was = self.report.is_done();
-        self.report = self.report.with_done(false);
-        was
-    }
-
-    pub(crate) fn take_took_over(&mut self) -> bool {
-        self.turn_flags.take_took_over()
-    }
-
-    fn take_has_reported(&mut self) -> bool {
-        let had = self.report.has_reported();
-        self.report = self.report.with_has_reported(false);
-        had
-    }
-
-    fn include_has_reported(&mut self) {
-        self.report = self.report.with_has_reported(true);
     }
 
     /// A turn runs or waits to, or work goes on in the background.
@@ -483,26 +207,32 @@ impl Thread {
             || self
                 .hold
                 .as_ref()
-                .is_some_and(|hold| !hold.status.is_overdue())
+                .is_some_and(|hold| !hold.status.is_overdue)
     }
 
     pub fn turn_started(&mut self, for_person: bool) {
         self.turn = Turn::Running;
-        self.turn_flags = TurnFlags::new(for_person, self.hold.take().is_some());
-        self.report = ReportState::None;
-        self.outcome = Outcome::Clear;
+        self.turn_flags = TurnFlags {
+            took_over: self.hold.take().is_some(),
+            is_for_person: for_person,
+        };
+        self.report = Report::default();
+        self.outcome.has_failed = false;
+        self.outcome.is_resolved = false;
         self.words = None;
         self.phrase = None;
     }
 
     pub fn reported(&mut self, is_done: bool) {
-        self.report = self.report.with_done(is_done).with_after_report();
+        self.report.is_done = is_done;
+        self.report.is_after_report = true;
         // The report has what was said before it, and not what is said after it.
         self.words = None;
         if let Some(hold) = &mut self.hold {
-            hold.report = HoldReport::Reported;
+            hold.report.had_reported = true;
+            hold.report.said_more = false;
         } else {
-            self.include_has_reported();
+            self.report.has_reported = true;
         }
     }
 
@@ -516,11 +246,7 @@ impl Thread {
         self.words = Some(words);
         match &mut self.hold {
             Some(hold) => {
-                hold.report = if hold.report.had_reported() {
-                    HoldReport::ReportedMore
-                } else {
-                    HoldReport::SaidMore
-                };
+                hold.report.said_more = true;
                 true
             }
             None => false,
@@ -529,17 +255,15 @@ impl Thread {
 
     pub fn sign(&mut self, now: Duration, in_step: bool) {
         self.last_sign = now;
-        self.activity = self.activity.with_in_step(in_step);
+        self.runtime.is_in_step = in_step;
     }
 
     /// The turn is over with commands still running: what there is to say waits.
     pub fn hold(&mut self, now: Duration) {
-        let had_reported = self.take_has_reported();
         self.hold = Some(Hold {
-            report: if had_reported {
-                HoldReport::Reported
-            } else {
-                HoldReport::None
+            report: HoldReport {
+                had_reported: std::mem::take(&mut self.report.has_reported),
+                said_more: false,
             },
             since: now,
             ..Hold::default()
@@ -551,33 +275,28 @@ impl Thread {
     pub fn background(&mut self, now: Duration, tasks: u32, in_own_turn: bool) -> bool {
         let is_new = self.tasks != tasks;
         self.tasks = tasks;
-        self.activity = self.activity.with_own_turn(in_own_turn);
+        self.runtime.is_in_own_turn = in_own_turn;
         self.last_sign = now;
         if self.turn == Turn::None
             && let Some(hold) = &mut self.hold
         {
             hold.settles_at = (tasks == 0 && !in_own_turn).then(|| now + SETTLE);
             // It goes on after all.
-            if in_own_turn {
-                hold.status = hold.status.without_stopped();
-            }
+            hold.status.is_stopped &= !in_own_turn;
         }
         is_new
     }
 
     pub fn work_stopped(&mut self, in_turn: bool) {
-        if in_turn {
-            self.report = self.report.with_done(false);
-        }
+        self.report.is_done &= !in_turn;
         // A command that runs on wasn't stopped with the turn.
-        let is_stopped = !in_turn || self.tasks == 0;
-        if is_stopped && let Some(hold) = &mut self.hold {
-            hold.status = hold.status.with_stopped();
+        if let Some(hold) = &mut self.hold {
+            hold.status.is_stopped |= !in_turn || self.tasks == 0;
         }
     }
 
     fn goes_stale_at(&self) -> Duration {
-        let limit = if self.activity.is_in_step() {
+        let limit = if self.runtime.is_in_step {
             MAX_BACKGROUND
         } else {
             STALE
@@ -588,9 +307,9 @@ impl Thread {
     /// When [`Thread::pass`] has something to do.
     pub fn wakes_at(&self) -> Option<Duration> {
         let hold = self.hold.as_ref().filter(|_| self.turn == Turn::None)?;
-        let is_waiting_for_tasks = self.tasks > 0 && !hold.status.is_overdue();
+        let is_waiting_for_tasks = self.tasks > 0 && !hold.status.is_overdue;
         [
-            self.activity.is_in_own_turn().then(|| self.goes_stale_at()),
+            self.runtime.is_in_own_turn.then(|| self.goes_stale_at()),
             hold.settles_at,
             is_waiting_for_tasks.then(|| hold.since + MAX_BACKGROUND),
         ]
@@ -604,19 +323,16 @@ impl Thread {
         if self.wakes_at().is_none_or(|at| at > now) {
             return None;
         }
-        if self.activity.is_in_own_turn() && self.goes_stale_at() <= now {
+        if self.runtime.is_in_own_turn && self.goes_stale_at() <= now {
             self.background(now, self.tasks, false);
         }
         let hold = self.hold.as_mut()?;
         if hold.settles_at.is_some_and(|at| at <= now) {
             return self.end_hold(Left::Nothing);
         }
-        if self.tasks > 0 && !hold.status.is_overdue() && hold.since + MAX_BACKGROUND <= now {
-            hold.status = hold.status.with_overdue();
-            let told = hold.report.had_reported() && !hold.report.said_more();
-            self.report = self
-                .report
-                .with_has_reported(self.report.has_reported() || told);
+        if self.tasks > 0 && !hold.status.is_overdue && hold.since + MAX_BACKGROUND <= now {
+            hold.status.is_overdue = true;
+            self.report.has_reported |= hold.report.had_reported && !hold.report.said_more;
             return Some(Left::Running);
         }
         None
@@ -624,14 +340,8 @@ impl Thread {
 
     /// It was told that something still runs, or a report said so. The end of that is news of its own.
     pub fn goes_on(&mut self) {
-        if self.hold.is_none() {
-            return;
-        }
-        let had_reported = self.take_has_reported();
         if let Some(hold) = &mut self.hold {
-            hold.report = hold
-                .report
-                .with_had_reported(hold.report.had_reported() || had_reported);
+            hold.report.had_reported |= std::mem::take(&mut self.report.has_reported);
         }
     }
 
@@ -656,22 +366,19 @@ impl Thread {
         self.turn = Turn::None;
         self.hold = None;
         self.tasks = 0;
-        self.activity = self.activity.with_own_turn(false);
+        self.runtime.is_in_own_turn = false;
     }
 
     fn end_hold(&mut self, left: Left) -> Option<Left> {
         let hold = self.hold.take()?;
-        let left = match hold.status.is_stopped() {
+        let left = match hold.status.is_stopped {
             true => Left::ByPerson,
             false => left,
         };
         // The report said it all, unless the agent said more, or what it ran was cut off. (Of one that is overdue the coordinator knows that
         // its turn ended.)
-        let is_told =
-            hold.report.had_reported() || hold.status.is_stopped() && hold.status.is_overdue();
-        let had_reported = self.report.has_reported()
-            || is_told && !hold.report.said_more() && left != Left::Stopped;
-        self.report = self.report.with_has_reported(had_reported);
+        let is_told = hold.report.had_reported || hold.status.is_stopped && hold.status.is_overdue;
+        self.report.has_reported |= is_told && !hold.report.said_more && left != Left::Stopped;
         Some(left)
     }
 
@@ -680,20 +387,20 @@ impl Thread {
         let had_reported = self
             .hold
             .as_ref()
-            .is_some_and(|hold| hold.report.had_reported());
+            .is_some_and(|hold| hold.report.had_reported);
         if is_asking {
             Standing::Waiting
         } else if self.is_at_work() {
             Standing::Working
-        } else if self.outcome.is_failed() {
+        } else if self.outcome.has_failed {
             Standing::Failed
-        } else if self.outcome.is_resolved() {
+        } else if self.outcome.is_resolved {
             Standing::Finished
         } else {
             match last {
                 Some(News::Failed) => Standing::Failed,
                 Some(News::Reported) => Standing::Reported,
-                None | Some(News::Artifact) if self.report.has_reported() || had_reported => {
+                None | Some(News::Artifact) if self.report.has_reported || had_reported => {
                     Standing::Reported
                 }
                 _ => Standing::Paused,
@@ -706,16 +413,16 @@ impl Thread {
 struct ThreadWire {
     about: About,
     turn: Turn,
-    has_reported: Flag,
-    is_after_report: Flag,
-    is_done: Flag,
-    has_failed: Flag,
-    is_resolved: Flag,
-    is_hidden: Flag,
+    has_reported: WireBool,
+    is_after_report: WireBool,
+    is_done: WireBool,
+    has_failed: WireBool,
+    is_resolved: WireBool,
+    is_hidden: WireBool,
     tasks: u32,
     hold: Option<HoldWire>,
-    took_over: Flag,
-    is_for_person: Flag,
+    took_over: WireBool,
+    is_for_person: WireBool,
     words: Option<String>,
 }
 
@@ -724,21 +431,21 @@ impl Serialize for Thread {
         ThreadWire {
             about: self.about.clone(),
             turn: self.turn,
-            has_reported: Flag(self.report.has_reported()),
-            is_after_report: Flag(self.report.is_after_report()),
-            is_done: Flag(self.report.is_done()),
-            has_failed: Flag(self.outcome.is_failed()),
-            is_resolved: Flag(self.outcome.is_resolved()),
-            is_hidden: Flag(self.visibility == Visibility::Hidden),
+            has_reported: WireBool(self.report.has_reported),
+            is_after_report: WireBool(self.report.is_after_report),
+            is_done: WireBool(self.report.is_done),
+            has_failed: WireBool(self.outcome.has_failed),
+            is_resolved: WireBool(self.outcome.is_resolved),
+            is_hidden: WireBool(self.outcome.is_hidden),
             tasks: self.tasks,
             hold: self.hold.as_ref().map(|hold| HoldWire {
-                is_overdue: Flag(hold.status.is_overdue()),
-                had_reported: Flag(hold.report.had_reported()),
-                said_more: Flag(hold.report.said_more()),
-                is_stopped: Flag(hold.status.is_stopped()),
+                is_overdue: WireBool(hold.status.is_overdue),
+                had_reported: WireBool(hold.report.had_reported),
+                said_more: WireBool(hold.report.said_more),
+                is_stopped: WireBool(hold.status.is_stopped),
             }),
-            took_over: Flag(self.turn_flags.took_over()),
-            is_for_person: Flag(self.turn_flags.is_for_person()),
+            took_over: WireBool(self.turn_flags.took_over),
+            is_for_person: WireBool(self.turn_flags.is_for_person),
             words: self.words.clone(),
         }
         .serialize(serializer)
@@ -750,36 +457,36 @@ impl<'de> Deserialize<'de> for Thread {
         ThreadWire::deserialize(deserializer).map(|wire| Thread {
             about: wire.about,
             turn: wire.turn,
-            report: ReportState::from_flags(
-                wire.has_reported.0,
-                wire.is_after_report.0,
-                wire.is_done.0,
-            ),
-            outcome: match (wire.has_failed.0, wire.is_resolved.0) {
-                (false, false) => Outcome::Clear,
-                (true, false) => Outcome::Failed,
-                (false, true) => Outcome::Resolved,
-                (true, true) => Outcome::FailedResolved,
+            report: Report {
+                has_reported: wire.has_reported.0,
+                is_after_report: wire.is_after_report.0,
+                is_done: wire.is_done.0,
             },
-            visibility: if wire.is_hidden.0 {
-                Visibility::Hidden
-            } else {
-                Visibility::Visible
+            outcome: Outcome {
+                has_failed: wire.has_failed.0,
+                is_resolved: wire.is_resolved.0,
+                is_hidden: wire.is_hidden.0,
             },
+            turn_flags: TurnFlags {
+                took_over: wire.took_over.0,
+                is_for_person: wire.is_for_person.0,
+            },
+            runtime: Runtime::default(),
             tasks: wire.tasks,
-            hold: wire.hold.map(|hold| {
-                Hold::from_saved(
-                    hold.is_overdue.0,
-                    hold.had_reported.0,
-                    hold.said_more.0,
-                    hold.is_stopped.0,
-                )
+            hold: wire.hold.map(|hold| Hold {
+                status: HoldStatus {
+                    is_overdue: hold.is_overdue.0,
+                    is_stopped: hold.is_stopped.0,
+                },
+                report: HoldReport {
+                    had_reported: hold.had_reported.0,
+                    said_more: hold.said_more.0,
+                },
+                since: Duration::ZERO,
+                settles_at: None,
             }),
-            turn_flags: TurnFlags::new(wire.is_for_person.0, wire.took_over.0),
             words: wire.words,
-            activity: Activity::Idle,
             last_sign: Duration::ZERO,
-            on_screen: OnScreen::Off,
             phrase: None,
             reported_at: VecDeque::new(),
             last_report: None,
@@ -812,11 +519,11 @@ mod tests {
         let back = serde_json::to_value(&thread).expect("serialize");
         let expected: serde_json::Value = serde_json::from_str(old).expect("json");
         assert_eq!(back, expected);
-        assert!(thread.has_reported() && thread.is_after_report());
-        assert!(thread.take_done() && thread.is_for_person());
+        assert!(thread.report.has_reported && thread.report.is_after_report);
+        assert!(thread.report.is_done && thread.turn_flags.is_for_person);
         let hold = thread.hold.expect("hold");
-        assert!(hold.status.is_overdue() && hold.status.is_stopped());
-        assert!(hold.report.had_reported() && !hold.report.said_more());
+        assert!(hold.status.is_overdue && hold.status.is_stopped);
+        assert!(hold.report.had_reported && !hold.report.said_more);
     }
 
     #[test]

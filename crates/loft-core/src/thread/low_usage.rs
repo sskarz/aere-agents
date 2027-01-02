@@ -219,9 +219,10 @@ impl ThreadActor {
     fn free_the_queue(&mut self) {
         let held = std::mem::take(&mut self.look.holds_queue);
         if held && !self.queue.is_empty() {
-            self.send_next = true;
+            self.turn_flow.send_next = true;
             // To the agent it is now, if the person changed it meanwhile.
-            self.restart_session |= self.session.is_some() && !self.session_matches_harness();
+            self.session_flow.restart_session |=
+                self.session.is_some() && !self.session_matches_harness();
         }
     }
 
@@ -327,7 +328,7 @@ impl ThreadActor {
             this.thread.limit = limit;
             this.stay_at_limit(this.thread.is_resolved());
         })?;
-        self.carries_on.set(false);
+        self.turn_mode.carries_on = false;
         self.look.in_a_row = 0;
         self.begin_choosing(std::time::Duration::ZERO)?;
         // To one that is nearly out: they stay with it.
@@ -374,10 +375,10 @@ impl ThreadActor {
         })?;
         // Nobody chooses any more, unless they did before too. What came only since they did waits for nothing else.
         self.look.choosing = None;
-        self.line_waits.set(picked_at.is_some_and(|at| {
+        self.line_flags.line_waits = picked_at.is_some_and(|at| {
             let mut line = self.queue.iter();
             line.any(|m| m.queued_at_ms >= at)
-        }));
+        });
         self.begin_choosing_again();
         Ok(back)
     }
@@ -396,7 +397,7 @@ impl ThreadActor {
                 return Err(e);
             }
         }
-        if !self.carries_on.is()
+        if !self.turn_mode.carries_on
             && self.in_the_way().is_none()
             && self.core.was_cut_off(&self.thread)?
         {
@@ -427,7 +428,7 @@ impl ThreadActor {
     /// The new agent goes on without a word from the person.
     fn carry_on(&mut self) {
         if let Some(tx) = self.self_tx.upgrade() {
-            self.carries_on.set(true);
+            self.turn_mode.carries_on = true;
             self.set_stage(LeftStage::Starts);
             // The old one may take a while to end.
             self.say_if_changing();
@@ -445,7 +446,7 @@ impl ThreadActor {
     pub(super) fn is_changing(&self) -> bool {
         self.look.decides
             || self.look.holds_queue
-            || self.carries_on.is()
+            || self.turn_mode.carries_on
             || self.next_agent.is_some()
     }
 
@@ -454,7 +455,7 @@ impl ThreadActor {
     pub(super) fn hold_queue(&mut self) {
         if self.is_changing() {
             self.look.holds_queue = true;
-            self.send_next = false;
+            self.turn_flow.send_next = false;
         }
     }
 
@@ -476,7 +477,7 @@ impl ThreadActor {
         let changing = self.is_changing();
         if changing {
             self.look.holds_queue = false;
-            let starts = self.carries_on.take();
+            let starts = std::mem::take(&mut self.turn_mode.carries_on);
             self.look_is_moot();
             if starts && !self.give_back() {
                 self.set_stage(LeftStage::Picked);
@@ -488,7 +489,7 @@ impl ThreadActor {
     /// The limit that stops the agent. One that has reset stops nobody, though
     /// the thread keeps it until it has gone on.
     fn stopped_by(&self) -> Option<LimitStop> {
-        self.thread.limit.filter(|_| !self.reset.is_waiting())
+        self.thread.limit.filter(|_| !self.reset.waiting)
     }
 
     /// What was cut off goes on before anything that comes by itself: once the
@@ -528,8 +529,7 @@ impl ThreadActor {
             tracing::warn!(thread = %self.thread.id, err = %err.message, "look what was cut off");
         }
         // What came meanwhile waits no longer than they had.
-        self.line_waits
-            .set(self.queue.iter().any(|m| !m.is_persons()));
+        self.line_flags.line_waits = self.queue.iter().any(|m| !m.is_persons());
     }
 
     /// Whether the agent is at work here on what paid for it before.
@@ -550,7 +550,7 @@ impl ThreadActor {
         if status == TurnStatus::Failed && self.says_plan() == SaysPlan::Apart {
             self.core.plan_use.may_be_used_up(harness);
         }
-        let needs_mode = self.needs_mode.take();
+        let needs_mode = std::mem::take(&mut self.turn_mode.needs_mode);
         if let Some(stage) = self.thread.left.as_ref().map(|left| left.stage) {
             if needs_mode && status == TurnStatus::Failed {
                 self.set_stage(LeftStage::NeedsMode);
@@ -576,7 +576,7 @@ impl ThreadActor {
     /// The engine was ended while a new agent was to go on, or had just been
     /// sent what with.
     pub(super) fn on_start_cut_off(&mut self) {
-        let is_free = self.turn.is_none() && !self.carries_on.is();
+        let is_free = self.turn.is_none() && !self.turn_mode.carries_on;
         if is_free && starts(&self.thread) && !(self.nothing_done() && self.give_back()) {
             self.thread.left = None;
             if let Err(err) = self.save_quietly() {
@@ -592,7 +592,7 @@ impl ThreadActor {
             return false;
         };
         let items = || self.core.with_store(|s| s.items(&self.thread.id));
-        self.needs_mode.is()
+        self.turn_mode.needs_mode
             || left.limit.is_some()
                 && items().is_ok_and(|items| took_over(turn, &items) == Some(false))
     }
@@ -682,9 +682,9 @@ impl ThreadActor {
             .map(|s| (s.commands.clone(), self.session_began));
         let known = self.core.plan_use.fullest(&harness, model.as_deref());
         self.look.holds_queue =
-            by_itself && self.send_next && known.is_some_and(|l| l.used >= NEAR);
+            by_itself && self.turn_flow.send_next && known.is_some_and(|l| l.used >= NEAR);
         if self.look.holds_queue {
-            self.send_next = false;
+            self.turn_flow.send_next = false;
         }
         let (core, thread, number, tx) = (
             self.core.clone(),
@@ -775,7 +775,7 @@ impl ThreadActor {
         // One that didn't say until when may be over in a minute.
         let for_how_long = self.thread.limit.is_none_or(|l| l.resets_at_ms.is_some());
         // What the agent still has open would end with it (`holds`).
-        if self.look.in_a_row >= MAX_IN_A_ROW || !for_how_long || self.limits.holds() {
+        if self.look.in_a_row >= MAX_IN_A_ROW || !for_how_long || self.limits.holds {
             return None;
         }
         let mut can = (found.others.iter()).filter(|o| self.keeps_to(&o.harness));
@@ -860,7 +860,7 @@ impl ThreadActor {
             }
         })?;
         self.look.in_a_row += u8::from(by_itself);
-        self.restart_session.set(true);
+        self.session_flow.restart_session = true;
         tracing::info!(thread = %self.thread.id, %from, %to, mode = level, by_itself, "another agent goes on");
         // The timeline says who took over with the next message, which is when
         // the new agent hears of the thread.
@@ -877,11 +877,11 @@ impl ThreadActor {
     /// The new agent goes on with the turn that was cut off, once the old one has
     /// stopped.
     pub(super) fn on_carry_on(&mut self) {
-        if !self.carries_on.is() || self.turn.is_some() {
+        if !self.turn_mode.carries_on || self.turn.is_some() {
             return;
         }
         if let Err(err) = self.send_go_on(self.pictures_before()) {
-            self.carries_on.set(false);
+            self.turn_mode.carries_on = false;
             tracing::warn!(thread = %self.thread.id, err = %err.message, "go on with another agent");
             let text = format!(
                 "{} couldn't start: {}",

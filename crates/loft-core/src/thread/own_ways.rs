@@ -181,10 +181,9 @@ impl ThreadActor {
         }
         let theirs = messages.iter().any(QueuedMessage::is_the_persons);
         let after = theirs
-            && self.person_stop.is_by_person()
+            && self.person_stop.is_stopped_by_person
             && self.ways().is_some_and(|ways| ways.goes_after_stop);
-        self.person_stop
-            .set_after(self.person_stop.sends_after() || after);
+        self.person_stop.goes_after_stop |= after;
         self.queue.splice(0..0, messages);
         events.push(self.queue_now());
     }
@@ -206,13 +205,13 @@ impl ThreadActor {
         let goes = self.turn.is_some()
             && self.ways().is_some_and(|ways| ways.goes_after_stop)
             && self.queue.iter().any(QueuedMessage::is_the_persons);
-        self.person_stop.set_by_person(self.turn.is_some());
+        self.person_stop.is_stopped_by_person = self.turn.is_some();
         self.stop_then_send(goes)
     }
 
     /// The person writes into a turn they have stopped, which isn't over yet: it is for the next one.
     pub(super) fn is_ending(&self) -> bool {
-        self.turn.is_some() && self.person_stop.is_by_person() && self.ways().is_some()
+        self.turn.is_some() && self.person_stop.is_stopped_by_person && self.ways().is_some()
     }
 
     pub(super) fn wait_for_the_end(&mut self, message: super::Outgoing) -> CoreResult<Response> {
@@ -222,7 +221,7 @@ impl ThreadActor {
             let last = self.queue.last().map(|m| m.id);
             self.goes_first = self.goes_first.or(last);
         }
-        self.person_stop.set_after(true);
+        self.person_stop.goes_after_stop = true;
         Ok(answer)
     }
 
@@ -281,10 +280,11 @@ impl ThreadActor {
 
     fn stop_then_send(&mut self, goes: bool) -> CoreResult<Response> {
         // Before the stop, which can end the turn at once.
-        self.person_stop.set_after(goes);
+        self.person_stop.goes_after_stop = goes;
         let stopped = self.interrupt();
         if stopped.is_err() {
-            self.person_stop = PersonStop::None;
+            self.person_stop.is_stopped_by_person = false;
+            self.person_stop.goes_after_stop = false;
         }
         stopped
     }

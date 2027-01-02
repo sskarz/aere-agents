@@ -27,7 +27,7 @@ impl ThreadActor {
         }
         if is_changed && self.session.is_some() {
             // Ended by the loop, at once if it has nothing to do.
-            self.rests_soon.set(true);
+            self.session_flow.rests_soon = true;
         }
         if let Err(err) = self.save_thread() {
             self.thread.added = before;
@@ -156,7 +156,7 @@ impl ThreadActor {
     /// it was never open to an agent.
     pub(super) fn as_it_starts(&self) -> Thread {
         let mut thread = self.thread.clone();
-        if self.folders_left.is() {
+        if self.session_flow.folders_left {
             thread.added.retain(|folder| folder.is_used);
         }
         thread
@@ -195,7 +195,7 @@ impl ThreadActor {
         if self.session.is_some() {
             return;
         }
-        self.folders_left.set(false);
+        self.session_flow.folders_left = false;
         self.folders_are_in();
         if !self.lacks_copies() {
             return;
@@ -290,7 +290,7 @@ impl ThreadActor {
 
     /// The agent has started with its folders.
     pub(super) fn folders_are_used(&mut self) {
-        if self.folders_left.is() || self.thread.added.iter().all(|f| f.is_used) {
+        if self.session_flow.folders_left || self.thread.added.iter().all(|f| f.is_used) {
             return;
         }
         for folder in &mut self.thread.added {
