@@ -2,10 +2,10 @@
 //! What the project's agents made, on top of its threads: a line of cards that goes sideways, the last changed first, and "All" for the whole of
 //! it in the list's place. It is one row of the Threads tab's list and goes with it.
 
-use super::artifacts::{kind_icon, kind_name, title, video_play_badge};
+use super::artifacts::{corner_mark, ink_shadow, kind_icon, kind_name, title, video_play_badge};
 use super::list::ago;
 use super::search::{Filter, Query, fold};
-use super::thread_row::{Colors, PADDING, chevron, heading_words, marked};
+use super::thread_row::{PADDING, chevron, marked};
 use super::threads::{Target, ThreadsView};
 use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
@@ -200,7 +200,16 @@ impl ThreadsView {
             .gap(px(4.))
             .cursor_pointer()
             .unfolds(words.clone(), shows_cards)
-            .child(heading_words(words, false, p))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.foreground)
+                    .child(words),
+            )
             .child(
                 div()
                     .pt(px(3.5))
@@ -228,7 +237,8 @@ impl ThreadsView {
             .px(px(6.))
             .flex()
             .items_center()
-            .text_size(px(14.))
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
             .text_color(p.muted_foreground)
             .cursor_pointer()
             .hover(|d| d.text_color(p.foreground))
@@ -303,10 +313,11 @@ impl ThreadsView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded_full()
+                .rounded(px(8.))
                 .bg(p.background)
-                .border_1()
+                .border(px(1.2))
                 .border_color(p.foreground)
+                .shadow(ink_shadow(2., p))
                 .cursor_pointer()
                 .occlude()
                 .says(says)
@@ -361,7 +372,6 @@ impl ThreadsView {
         let picture = made.picture(id);
         let update = made.was_updated(id);
         let is_new = self.store.read(cx).unread.contains(&artifact.thread_id);
-        let colors = Colors::of(p);
         let name = title(artifact);
         let words = format!(
             "{name}\n{} · {} · v{} · by {}",
@@ -373,30 +383,18 @@ impl ThreadsView {
         let items = super::made::menu(&artifact.id, Some(SHELF.into()), name.clone(), &self.store);
         let names = self.store.read(cx).made.as_ref();
         let field = names.and_then(|names| names.read(cx).name_field(id, SHELF));
-        let badge = |words: String, color| {
-            let badge = div();
+        let badge = |words: String, bg| {
+            let badge = corner_mark(words.clone(), bg, p.background, true);
             #[cfg(all(test, feature = "test-support"))]
             let badge = {
                 let says = format!("{words} on {name}");
-                badge.debug_selector(move || says)
+                badge.debug_selector(move || says.clone())
             };
             badge
-                .absolute()
-                .top(px(8.))
-                .h(px(18.))
-                .px(px(7.))
-                .flex()
-                .items_center()
-                .rounded(px(6.))
-                .bg(color)
-                .text_color(p.background)
-                .text_size(px(11.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(words)
         };
         let badge = match update {
-            Some(version) => Some(badge(format!("✓ v{version}"), p.red).right(px(8.))),
-            None => is_new.then(|| badge("New".into(), colors.unread).left(px(8.))),
+            Some(version) => Some(badge(format!("✓ v{version}"), p.red)),
+            None => is_new.then(|| badge("New".into(), p.foreground)),
         };
         let card = div().id(SharedString::from(format!("shelf-{id}")));
         #[cfg(all(test, feature = "test-support"))]
@@ -410,27 +408,28 @@ impl ThreadsView {
             .w(px(CARD.0))
             .h(px(CARD.1))
             .flex_none()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(p.border)
+            .rounded(px(10.))
+            .border(px(1.4))
+            .border_color(p.foreground)
             .bg(p.background)
+            .shadow(ink_shadow(2.5, p))
+            .hover(|d| d.shadow(ink_shadow(3.5, p)))
             .overflow_hidden()
             .cursor_pointer()
-            .hover(|d| d.border_color(p.muted_foreground))
             .child(
                 div()
                     .relative()
                     .h(px(PICTURE))
                     .w_full()
-                    .border_b_1()
-                    .border_color(p.border)
+                    .border_b(px(1.4))
+                    .border_color(p.foreground)
                     .bg(p.muted)
                     .text_color(p.muted_foreground)
                     .flex()
                     .items_center()
                     .justify_center()
                     .overflow_hidden()
-                    .rounded_t(px(11.))
+                    .rounded_t(px(9.))
                     .map(|d| match picture {
                         Some(picture) => d
                             .child(img(picture).size_full().object_fit(ObjectFit::Cover))
@@ -450,14 +449,15 @@ impl ThreadsView {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .text_size(px(13.5))
-                    .line_height(px(18.))
+                    .text_size(px(13.))
+                    .line_height(px(17.))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.foreground)
                             .child(match field {
                                 Some(field) => field.into_any_element(),
                                 None => marked(&name, &self.look.query, p).into_any_element(),
@@ -466,6 +466,8 @@ impl ThreadsView {
                     .child(
                         div()
                             .flex_none()
+                            .font_family(p.mono.clone())
+                            .text_size(px(10.5))
                             .text_color(p.muted_foreground)
                             .child(ago(artifact.updated_at_ms, chrono::Local::now())),
                     ),

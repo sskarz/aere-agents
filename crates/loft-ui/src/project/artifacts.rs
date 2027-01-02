@@ -20,10 +20,11 @@ use gpui_kit::component::{
     Icon, Sizable as _, VirtualListScrollHandle, h_flex, v_flex, v_virtual_list,
 };
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FocusHandle, ImageFormat, InteractiveElement as _,
-    IntoElement, ObjectFit, ParentElement as _, Pixels, Render, ScrollStrategy, SharedString, Size,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, Window,
-    canvas, div, img, prelude::FluentBuilder as _, px, size,
+    AnyElement, App, Context, Entity, FocusHandle, FontWeight, Hsla, ImageFormat,
+    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Pixels, Render,
+    ScrollStrategy, SharedString, Size, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Subscription, Task, Window, canvas, div, img, prelude::FluentBuilder as _,
+    px, size,
 };
 use loft_protocol::{
     ArtifactId, ArtifactInfo, ArtifactKind, ErrorBody, ErrorCode, ProjectId, Request, Response,
@@ -34,9 +35,12 @@ use std::time::Duration;
 
 /// A picture is this wide for its height, as the engine draws it.
 const PICTURE_SHAPE: f32 = 1.6;
-/// The words under it.
-const WORDS_HEIGHT: f32 = 58.;
-const GAP: f32 = 14.;
+/// The words under it: title, kind/version line and maker/handle line.
+const WORDS_HEIGHT: f32 = 76.;
+const GAP: f32 = 12.;
+/// Ink Ledger Grid: three cards across on a desktop, two on a narrow screen.
+const WIDE_COLUMNS: f32 = 560.;
+const TWO_COLUMNS: f32 = 260.;
 /// Left and right of them.
 pub(super) const MARGIN: f32 = 20.;
 /// Room around the cards in the list for what is drawn round the one the arrows are on.
@@ -45,8 +49,6 @@ const EDGE: f32 = 7.;
 const TOP: f32 = 14.;
 /// The line with a project's name over its artifacts.
 const NAME_HEIGHT: f32 = 34.;
-/// A card isn't narrower, unless the panel is.
-const CARD_WIDTH: f32 = 150.;
 pub(super) const TITLE_CHARACTERS: usize = 200;
 /// So many screens away a card's picture is still kept.
 const FAR: usize = 3;
@@ -63,20 +65,24 @@ const GRID: &str = "grid";
 
 /// How many cards stand beside each other, and how wide each is.
 fn columns(width: f32) -> (usize, f32) {
-    let count = (((width + GAP) / (CARD_WIDTH + GAP)).floor() as usize).max(1);
+    let count = match width {
+        w if w >= WIDE_COLUMNS => 3,
+        w if w >= TWO_COLUMNS => 2,
+        _ => 1,
+    };
     let gaps = GAP * (count - 1) as f32;
     (count, ((width - gaps) / count as f32).max(0.))
 }
 
-/// In the order a menu has them.
+/// In the order the Ink Ledger Grid has them.
 const KINDS: [ArtifactKind; 7] = [
     ArtifactKind::Design,
+    ArtifactKind::Video,
     ArtifactKind::Slides,
-    ArtifactKind::Page,
     ArtifactKind::Doc,
+    ArtifactKind::Page,
     ArtifactKind::Diagram,
     ArtifactKind::Image,
-    ArtifactKind::Video,
 ];
 
 pub(crate) fn kind_name(kind: ArtifactKind) -> &'static str {
@@ -103,18 +109,95 @@ pub(crate) fn kind_icon(kind: ArtifactKind) -> IconName {
     }
 }
 
-/// Crisp play overlay centered on video artifact previews in cards, shelf and grid.
+/// How the kind filter boxes name a kind.
+pub(crate) fn kind_plural(kind: ArtifactKind) -> &'static str {
+    match kind {
+        ArtifactKind::Page => "Pages",
+        ArtifactKind::Design => "Designs",
+        ArtifactKind::Slides => "Slides",
+        ArtifactKind::Doc => "Docs",
+        ArtifactKind::Diagram => "Diagrams",
+        ArtifactKind::Image => "Images",
+        ArtifactKind::Video => "Videos",
+    }
+}
+
+/// Crisp square play chip centered on video previews in cards, shelf and grid.
 pub(crate) fn video_play_badge(diameter: f32) -> gpui_kit::Div {
     div()
         .absolute()
-        .size(px(diameter))
-        .rounded_full()
-        .bg(gpui_kit::black().opacity(0.62))
-        .text_color(gpui_kit::white())
+        .top_0()
+        .left_0()
+        .size_full()
         .flex()
         .items_center()
         .justify_center()
-        .child(Icon::new(IconName::Play).size(px(diameter * 0.48)))
+        .child(
+            div()
+                .size(px(diameter))
+                .rounded(px(6.))
+                .bg(gpui_kit::rgb(0x1b1b19))
+                .text_color(gpui_kit::rgb(0xf4f2ea))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Icon::new(IconName::Play).size(px(diameter * 0.48))),
+        )
+}
+
+/// A hard offset shadow under an ink-framed card, as far as `falls`.
+pub(super) fn ink_shadow(falls: f32, p: &Palette) -> Vec<gpui_kit::BoxShadow> {
+    let alpha = if p.dark { 0.42 } else { 0.12 };
+    vec![gpui_kit::BoxShadow {
+        color: gpui_kit::hsla(0., 0., 0.06, alpha),
+        offset: gpui_kit::point(px(falls), px(falls)),
+        blur_radius: px(0.),
+        spread_radius: px(0.),
+        inset: false,
+    }]
+}
+
+/// A crisp rectangular ink stamp on a preview's corner, never a pill.
+pub(super) fn corner_mark(
+    words: impl Into<SharedString>,
+    bg: Hsla,
+    fg: Hsla,
+    is_left: bool,
+) -> gpui_kit::Div {
+    let mark = div()
+        .absolute()
+        .top(px(6.))
+        .h(px(18.))
+        .px(px(6.))
+        .flex()
+        .items_center()
+        .rounded(px(4.))
+        .bg(bg)
+        .text_color(fg)
+        .text_size(px(10.))
+        .font_weight(FontWeight::BOLD)
+        .child(words.into());
+    match is_left {
+        true => mark.left(px(6.)),
+        false => mark.right(px(6.)),
+    }
+}
+
+/// A menu tag for a kind on an Ink Ledger card: a small rectangular ink frame.
+fn kind_tag(kind: ArtifactKind, p: &Palette) -> gpui_kit::Div {
+    div()
+        .flex_none()
+        .px(px(5.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(p.foreground.opacity(0.35))
+        .bg(p.muted)
+        .font_family(p.mono.clone())
+        .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.foreground)
+        .child(kind_name(kind))
 }
 
 pub(crate) fn title(artifact: &ArtifactInfo) -> String {
@@ -508,20 +591,11 @@ impl ArtifactsView {
         format!("{count} {noun} · {size}")
     }
 
-    /// What it leaves out, and how the cards stand.
+    /// What it leaves out, as rectangular ink filter boxes and a framed maker select.
     pub(super) fn filter_bar(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
         let filters = &self.filters;
-        let kind = filters
-            .kind
-            .map_or("all".to_owned(), |kind| kind_name(kind).to_lowercase());
         let by = filters.by.as_deref().unwrap_or("anyone");
         let by = crate::command_text::words_on_a_line(by, 40);
-        let chip = |id: &'static str, words: String, is_on: bool| {
-            let chip = buttons::pop_up(id);
-            #[cfg(all(test, feature = "test-support"))]
-            let chip = chip.debug_selector(move || id.into());
-            chip.low().label(words).selected(is_on)
-        };
         let view = cx.weak_entity();
         let item = move |words: String, is_on: bool, filters: Filters| {
             let view = view.clone();
@@ -532,23 +606,7 @@ impl ArtifactsView {
                     _ = view.update(cx, |view, cx| view.filter(filters, cx));
                 })
         };
-        let kinds = KINDS.into_iter();
-        let kinds = kinds.filter(|kind| self.artifacts.iter().any(|a| a.kind == *kind));
-        let kinds: Vec<_> = kinds.collect();
-        let (makers, now, make) = (self.makers(), filters.clone(), item.clone());
-        let by_kind = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
-            let with = |kind| Filters {
-                kind,
-                ..now.clone()
-            };
-            let all = make("All Kinds".into(), now.kind.is_none(), with(None));
-            let mut menu = menu.item(all).separator();
-            for kind in &kinds {
-                let is_on = now.kind == Some(*kind);
-                menu = menu.item(make(kind_name(*kind).into(), is_on, with(Some(*kind))));
-            }
-            menu
-        };
+        let makers = self.makers();
         let now = filters.clone();
         let by_maker = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
             let with = |by| Filters { by, ..now.clone() };
@@ -561,22 +619,94 @@ impl ArtifactsView {
             }
             menu.scrollable(true)
         };
-        let is_on = filters.kind.is_some();
+        let maker = buttons::pop_up("maker of artifact");
+        #[cfg(all(test, feature = "test-support"))]
+        let maker = maker.debug_selector(|| "maker of artifact".into());
+        let maker = maker
+            .low()
+            .label(format!("Made by: {by}"))
+            .selected(filters.by.is_some())
+            .dropdown_menu(by_maker);
+        let mut choices: Vec<Option<ArtifactKind>> = vec![None];
+        choices.extend(
+            KINDS
+                .into_iter()
+                .filter(|kind| self.artifacts.iter().any(|a| a.kind == *kind))
+                .map(Some),
+        );
+        let mut boxes: Vec<AnyElement> = Vec::new();
+        for (ix, kind) in choices.into_iter().enumerate() {
+            let label = kind.map_or("All", kind_plural);
+            let is_on = filters.kind == kind;
+            let next = Filters {
+                kind,
+                ..filters.clone()
+            };
+            let box_view = view.clone();
+            let box_el = div()
+                .id(("artifact-kind", ix))
+                .flex_none()
+                .h(px(26.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(match is_on {
+                    true => p.foreground,
+                    false => p.foreground.opacity(0.32),
+                })
+                .bg(match is_on {
+                    true => p.foreground,
+                    false => p.background,
+                })
+                .text_color(match is_on {
+                    true => p.background,
+                    false => p.muted_foreground,
+                })
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer();
+            let box_el = match is_on {
+                true => box_el,
+                false => {
+                    box_el.hover(move |d| d.border_color(p.foreground).text_color(p.foreground))
+                }
+            };
+            #[cfg(all(test, feature = "test-support"))]
+            let box_el = {
+                let words = format!("kind {label}");
+                box_el.debug_selector(move || words.clone())
+            };
+            boxes.push(
+                box_el
+                    .says(format!("Kind: {label}"))
+                    .picked(is_on)
+                    .child(label)
+                    .on_click(move |_, _, cx| {
+                        let next = next.clone();
+                        _ = box_view.update(cx, |view, cx| view.filter(next, cx));
+                    })
+                    .into_any_element(),
+            );
+        }
         h_flex()
             .w_full()
+            .items_center()
             .gap(px(8.))
-            .child(chip("kind of artifact", format!("Kind: {kind}"), is_on).dropdown_menu(by_kind))
+            .child(maker)
             .child(
-                chip(
-                    "maker of artifact",
-                    format!("Made by: {by}"),
-                    filters.by.is_some(),
-                )
-                .dropdown_menu(by_maker),
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(boxes),
             )
-            .child(div().flex_1())
             .child(
                 div()
+                    .flex_none()
                     .truncate()
                     .text_size(px(12.))
                     .text_color(p.muted_foreground)
@@ -806,6 +936,8 @@ impl ArtifactsView {
             title(artifact),
             &self.store,
         );
+        let is_new = self.store.read(cx).unread.contains(&artifact.thread_id);
+        let updated = self.was_updated(&artifact.id);
         let made = self.store.read(cx).made.as_ref();
         let field = made.and_then(|made| made.read(cx).name_field(&artifact.id, GRID));
         let more = buttons::glyph(SharedString::from(format!("artifact-menu-{id}")))
@@ -819,9 +951,9 @@ impl ArtifactsView {
             let title = artifact.title.clone();
             card.debug_selector(move || format!("artifact {title}"))
         };
-        let when = crate::settings::web::ago(artifact.updated_at_ms);
+        let ago = crate::settings::web::ago(artifact.updated_at_ms);
         let says = format!(
-            "{}, {}, {}, {when}",
+            "{}, {}, {}, {ago}",
             artifact.handle,
             title(artifact),
             kind_name(artifact.kind)
@@ -843,29 +975,43 @@ impl ArtifactsView {
                 .right(px(-5.))
                 .child(crate::ink::outline(aere_ink::Corners::Row, p.red))
         });
+        let stamp = match updated {
+            Some(version) => Some(corner_mark(
+                format!("✓ v{version}"),
+                p.red,
+                p.background,
+                true,
+            )),
+            None => is_new.then(|| corner_mark("New", p.foreground, p.background, true)),
+        };
+        let by = crate::command_text::words_on_a_line(&artifact.by, 40);
         card.group("artifact")
             .relative()
             .children(mark)
             .says_quietly(says)
             .w(px(width))
             .flex_none()
-            .gap(px(7.))
+            .rounded(px(10.))
+            .border(px(1.4))
+            .border_color(p.foreground)
+            .bg(p.background)
+            .shadow(ink_shadow(3., p))
+            .hover(move |d| d.shadow(ink_shadow(4., p)))
             .cursor_pointer()
             .child(
                 div()
                     .relative()
                     .w_full()
                     .h(px(width / PICTURE_SHAPE))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(p.border)
+                    .rounded_t(px(9.))
+                    .border_b(px(1.4))
+                    .border_color(p.foreground)
                     .overflow_hidden()
                     .flex()
                     .items_center()
                     .justify_center()
                     .bg(p.muted)
                     .text_color(p.muted_foreground)
-                    .group_hover("artifact", |d| d.border_color(p.foreground))
                     .map(|d| match picture {
                         Some(picture) => d
                             .child(img(picture).size_full().object_fit(ObjectFit::Cover))
@@ -876,35 +1022,88 @@ impl ArtifactsView {
                             d.child(video_play_badge(32.))
                         }
                         None => d.child(Icon::new(kind_icon(artifact.kind)).size(px(24.))),
-                    }),
-            )
-            .child(
-                h_flex()
-                    .items_start()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(match field {
-                                Some(field) => field.into_any_element(),
-                                None => div().truncate().child(title(artifact)).into_any_element(),
-                            })
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(p.muted_foreground)
-                                    .child(format!("{} · {when}", kind_name(artifact.kind))),
-                            ),
-                    )
+                    })
+                    .children(stamp)
                     .child(
                         div()
                             .id("tools")
-                            .flex_none()
+                            .absolute()
+                            .top(px(6.))
+                            .right(px(6.))
+                            .rounded(px(6.))
+                            .bg(p.background)
+                            .border_1()
+                            .border_color(p.foreground.opacity(0.25))
                             .when(!touch, |d| crate::reader::under_pointer(d, "artifact"))
                             .claims_press()
                             .on_click(|_, _, cx| cx.stop_propagation())
                             .child(more),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .relative()
+                    .px(px(10.))
+                    .pt(px(9.))
+                    .pb(px(10.))
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .line_height(px(17.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.foreground)
+                            .child(match field {
+                                Some(field) => field.into_any_element(),
+                                None => div().truncate().child(title(artifact)).into_any_element(),
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(kind_tag(artifact.kind, p))
+                                    .child(
+                                        div()
+                                            .font_family(p.mono.clone())
+                                            .text_size(px(10.5))
+                                            .text_color(p.muted_foreground)
+                                            .child(format!("v{}", artifact.version)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_family(p.mono.clone())
+                                    .text_size(px(10.5))
+                                    .text_color(p.muted_foreground)
+                                    .child(ago),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .text_size(px(11.))
+                            .text_color(p.muted_foreground)
+                            .child(div().min_w_0().truncate().child(format!("by {by}")))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_family(p.mono.clone())
+                                    .text_size(px(10.5))
+                                    .text_color(p.muted_foreground)
+                                    .child(artifact.handle.clone()),
+                            ),
                     ),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -918,7 +1117,7 @@ impl ArtifactsView {
     }
 }
 
-fn group_name(name: SharedString, at: usize, p: &Palette) -> AnyElement {
+fn group_name(name: SharedString, count: usize, at: usize, p: &Palette) -> AnyElement {
     let line = div().id(("group", at));
     #[cfg(all(test, feature = "test-support"))]
     let line = {
@@ -927,12 +1126,29 @@ fn group_name(name: SharedString, at: usize, p: &Palette) -> AnyElement {
     };
     line.w_full()
         .h(px(NAME_HEIGHT - 8.))
-        .truncate()
-        .text_sm()
-        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-        .text_color(p.muted_foreground)
+        .flex()
+        .items_center()
+        .gap(px(10.))
         .heads(name.clone(), 2)
-        .child(name)
+        .child(
+            div()
+                .flex_none()
+                .truncate()
+                .text_size(px(12.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(p.foreground)
+                .child(name),
+        )
+        .child(
+            div()
+                .flex_none()
+                .font_family(p.mono.clone())
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.muted_foreground)
+                .child(count.to_string()),
+        )
+        .child(div().flex_1().h(px(1.)).bg(p.border))
         .into_any_element()
 }
 
@@ -978,8 +1194,8 @@ impl Render for ArtifactsView {
                     let (from, few) = match this.rows.get(row) {
                         Some(Row::Cards(from, few)) => (*from, *few),
                         Some(Row::Name(group)) => {
-                            let name = this.groups[*group].0.clone();
-                            line = line.child(group_name(name, *group, &p));
+                            let (name, count) = this.groups[*group].clone();
+                            line = line.child(group_name(name, count, *group, &p));
                             (0, 0)
                         }
                         None => (0, 0),
@@ -1046,11 +1262,58 @@ mod tests {
 
     #[test]
     fn as_many_cards_as_fit_share_the_width() {
-        assert_eq!(columns(352.), (2, 169.));
+        // Ink Ledger Grid: two across on a narrow screen, three on a desktop, one when there is no room.
+        assert_eq!(columns(352.), (2, 170.));
         assert_eq!(columns(100.), (1, 100.));
         assert_eq!(columns(0.), (1, 0.));
         let (count, width) = columns(1_000.);
-        assert_eq!(count, 6);
-        assert!(width >= CARD_WIDTH);
+        assert_eq!(count, 3);
+        assert_eq!(width, (1_000. - 2. * GAP) / 3.);
+    }
+
+    #[test]
+    fn kind_filter_boxes_use_plain_plural_names() {
+        assert_eq!(kind_plural(ArtifactKind::Video), "Videos");
+        assert_eq!(kind_plural(ArtifactKind::Design), "Designs");
+        assert_eq!(kind_plural(ArtifactKind::Page), "Pages");
+        assert_eq!(kind_plural(ArtifactKind::Doc), "Docs");
+        assert_eq!(kind_plural(ArtifactKind::Slides), "Slides");
+        assert_eq!(kind_plural(ArtifactKind::Diagram), "Diagrams");
+        assert_eq!(kind_plural(ArtifactKind::Image), "Images");
+    }
+
+    fn of_kind(kind: ArtifactKind) -> ArtifactInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": "0c1d2e3f-0000-4000-8000-000000000001",
+            "project_id": "p",
+            "thread_id": "t",
+            "handle": "a1",
+            "title": "Clip",
+            "kind": kind,
+            "by": "t1",
+            "version": 1,
+            "created_at_ms": 0,
+            "updated_at_ms": 0,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_filters_narrow_by_video_kind_and_by_maker() {
+        let clip = of_kind(ArtifactKind::Video);
+        let mut page = of_kind(ArtifactKind::Page);
+        page.by = "t2".into();
+        let videos = Filters {
+            kind: Some(ArtifactKind::Video),
+            by: None,
+        };
+        assert!(videos.lets_through(&clip) && !videos.lets_through(&page));
+        let mine = Filters {
+            kind: None,
+            by: Some("t2".into()),
+        };
+        assert!(mine.lets_through(&page) && !mine.lets_through(&clip));
+        let all = Filters::default();
+        assert!(all.lets_through(&clip) && all.lets_through(&page));
     }
 }

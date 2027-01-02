@@ -13,14 +13,15 @@ use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Styled as _,
-    Subscription, Window, div, prelude::FluentBuilder as _, px,
+    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
+    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::ArtifactId;
 
 /// As wide as the list gets.
 const COLUMN: f32 = 1080.;
-const PADDING: f32 = 24.;
+const PADDING: f32 = 30.;
+const NARROW_PADDING: f32 = 16.;
 
 /// The person goes back to where they came from.
 pub(crate) struct Leaves;
@@ -265,13 +266,16 @@ impl Library {
         let place = place.debug_selector(|| "search artifacts".into());
         place
             .w_full()
-            .h(px(38.))
-            .px(px(13.))
+            .h(px(36.))
+            .px(px(11.))
             .flex()
             .items_center()
-            .gap(px(3.))
-            .rounded(px(11.))
-            .bg(p.muted)
+            .gap(px(8.))
+            .rounded(px(8.))
+            .border(px(1.4))
+            .border_color(p.foreground.opacity(0.35))
+            .bg(p.background)
+            .overflow_hidden()
             .child(
                 Icon::new(IconName::Search)
                     .size(px(16.))
@@ -283,7 +287,7 @@ impl Library {
                     Input::new(&self.search)
                         .appearance(false)
                         .cleanable(true)
-                        .text_size(px(14.5)),
+                        .text_size(px(13.5)),
                 ),
             )
             .capture_action(cx.listener(|this, _: &Escape, window, cx| {
@@ -314,20 +318,43 @@ impl Render for Library {
         if let Some(whole) = &self.whole {
             return page.child(self.whole(whole, &p, cx));
         }
+        let is_narrow = crate::theme::is_narrow(window);
+        let pad = if is_narrow { NARROW_PADDING } else { PADDING };
         let list = self.list.read(cx);
         let has_any = !list.all().is_empty();
         let is_empty = !has_any && list.is_here();
+        let summary_words = list.summary();
         let summary = has_any.then(|| {
             div()
                 .flex_none()
-                .text_size(px(13.))
+                .font_family(p.mono.clone())
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.muted_foreground)
-                .child(list.summary())
+                .child(summary_words)
         });
-        let filters = has_any.then(|| self.list.update(cx, |list, cx| list.filter_bar(&p, cx)));
+        let controls = has_any.then(|| {
+            let search = self.search_box(&p, cx);
+            let filters = self.list.update(cx, |list, cx| list.filter_bar(&p, cx));
+            match is_narrow {
+                true => v_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .child(search)
+                    .child(filters)
+                    .into_any_element(),
+                false => h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().w(px(240.)).flex_none().child(search))
+                    .child(div().flex_1().min_w_0().child(filters))
+                    .into_any_element(),
+            }
+        });
         let none = self.list.update(cx, |list, cx| list.finds_none(&p, cx));
         let quiet = |name: &'static str, words: String| {
-            let line = div().px(px(PADDING)).pt(px(12.));
+            let line = div().px(px(pad)).pt(px(12.));
             #[cfg(all(test, feature = "test-support"))]
             let line = line.debug_selector(move || name.into());
             #[cfg(not(all(test, feature = "test-support")))]
@@ -338,35 +365,35 @@ impl Render for Library {
         };
         let top = v_flex()
             .flex_none()
-            .px(px(PADDING))
-            .pt(px(10.))
-            .pb(px(10.))
-            .gap(px(10.))
+            .px(px(pad))
+            .pt(px(if is_narrow { 12. } else { 20. }))
+            .pb(px(12.))
+            .gap(px(12.))
             .child(
                 h_flex()
-                    .items_end()
+                    .items_baseline()
                     .justify_between()
                     .gap(px(12.))
                     .child(
-                        crate::ink::title(26.)
+                        crate::ink::title(if is_narrow { 26. } else { 28. })
                             .id("artifacts-heading")
                             .heads("Artifacts", 1)
+                            .text_color(p.foreground)
                             .child("Artifacts"),
                     )
                     .children(summary),
             )
-            .when(has_any, |d| d.child(self.search_box(&p, cx)))
-            .children(filters);
+            .children(controls);
         let below = if is_empty {
             quiet("no artifacts", "Nothing was made yet.".into()).into_any_element()
         } else if let Some(none) = none {
-            let place = div().px(px(PADDING)).pt(px(12.));
+            let place = div().px(px(pad)).pt(px(12.));
             place.child(none).into_any_element()
         } else {
             let list = div()
                 .flex_1()
                 .min_h_0()
-                .px(px(PADDING - super::artifacts::MARGIN));
+                .px(px(pad - super::artifacts::MARGIN));
             list.child(self.list.clone()).into_any_element()
         };
         page.items_center().child(
