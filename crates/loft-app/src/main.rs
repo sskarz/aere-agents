@@ -24,6 +24,8 @@ fn main() -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     paths.ensure_dirs()?;
     init_tracing(&paths);
+    let starts_in_background =
+        std::env::args().any(|arg| arg == loft_config::login::BACKGROUND_ARG);
 
     // Client I/O runs on a small dedicated tokio runtime (ADR-0010).
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -32,6 +34,24 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     let handle = runtime.handle().clone();
+
+    // Started at login (or with --background): the engine starts quietly, no
+    // window and no Dock icon, and this process ends as soon as it is up.
+    if starts_in_background {
+        if loft_config::env_string("DEV_REMOTE").is_none() {
+            let started = runtime.block_on(loft_ui::host::connect(
+                handle.clone(),
+                paths.clone(),
+                None,
+                env!("CARGO_PKG_VERSION"),
+                Some(loft_ui::host::Behind::Again),
+            ));
+            if let Err(err) = started {
+                tracing::warn!(%err, "starting the engine in the background");
+            }
+        }
+        return Ok(());
+    }
 
     // Warm up / start `aere-agentsd` at `t0` in parallel with AppKit/GPUI
     // startup through `loft-client`'s shared per-socket spawn guard so the
@@ -60,14 +80,22 @@ fn main() -> anyhow::Result<()> {
         }
     });
     app.run(move |cx| {
+        // Asked before anything else: the launch Apple event is only current now.
+        let came_up_at_login = loft_config::login::launched_at_login();
         gpui_kit::init(cx);
         theme::init(paths.clone(), cx);
         loft_ui::bind_keys(cx);
-        dock_icon::set();
+        loft_ui::follow_login_item(&paths);
 
         windows::init(handle.clone(), paths.clone(), cx);
-        windows::restore(cx);
-        cx.activate(true);
+        if came_up_at_login {
+            // macOS opened this app as Aere's own login item: no window.
+            windows::starts_away(cx);
+        } else {
+            dock_icon::set();
+            windows::restore(cx);
+            cx.activate(true);
+        }
     });
     drop(runtime);
     Ok(())

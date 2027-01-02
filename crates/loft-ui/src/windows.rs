@@ -118,6 +118,15 @@ pub(crate) fn resting(cx: &App) -> usize {
     cx.global::<AppEnv>().waiting.len()
 }
 
+/// The login item opened the app: no window is shown, but the engine starts
+/// and, on a Mac, the mark stands in the menu bar.
+pub fn starts_away(cx: &mut App) {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::keep_working::comes_up_away(cx);
+    #[cfg(target_arch = "wasm32")]
+    let _ = cx;
+}
+
 /// The app is wanted again: with the windows it had last, unless one is open.
 pub fn come_back(cx: &mut App) {
     #[cfg(not(target_arch = "wasm32"))]

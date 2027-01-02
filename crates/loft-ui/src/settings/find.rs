@@ -90,7 +90,9 @@ const FINDABLE: &[Findable] = findable! {
         "Plan limits" ("tokens cost money quota left");
     About:
         "Version" ("aere agents update")
-        "Updates" ("check update version installer")
+        "Updates" ("check update version installer automatically")
+        "Automatic Update Checks" ("updates automatically feed switch")
+        "Report a Problem" ("report bug issue help feedback github")
         "Settings file" ("config.toml edit")
         "Data" ("folder threads events logs storage");
 };

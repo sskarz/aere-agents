@@ -12,11 +12,13 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 121 | 0 |
-| Differs | 13 | 1 |
-| Missing | 4 | 3 |
+| Has it | 149 | 0 |
+| Differs | 14 | 0 |
+| Missing | 0 | 0 |
 | In work | 0 | 0 |
-| **All** | **138** | **4** |
+| Partly built | 1 | 0 |
+| None, on purpose | 1 | 0 |
+| **All** | **165** | **0** |
 
 **Whoever finishes a row changes it here in the same pull request**: "Has it", and no in the last column. Which piece a row belongs to is in [`pieces.md`](pieces.md), 22 to 33.
 
@@ -189,7 +191,7 @@ The owner had this feature reworked to be like Claude's artifacts, in both apps.
 | Pages of Settings that are about the browser: Tabs & Spaces, Search, Privacy & Security, Passwords & Addresses, Media & Downloads, Websites & Extensions, On-Device AI, Sync; in General: import, profiles, backups, the default browser; in Appearance: the sidebar | None, on purpose: there is no browser here | – | no |
 | The moving picture on top of a page of Settings, with steps beside it (`Settings/Pictures`) | **Differs**: a compact header with the page's drawing and a steps cue (`ui/settings/header.rs`); no moving picture | small | no |
 | Appearance ▸ Motion | **Has it** (`ui/settings/appearance.rs`, `ui/theme.rs`, `loft-config`): Reduce motion, with the system's own | – | no |
-| Settings ▸ About & Updates: Check for Updates, updates by themselves, reports of problems | **Differs**: version, settings file, data and a manual Check for Updates placeholder (`ui/settings.rs`); real updates and update switches come with the installers | small | yes |
+| Settings ▸ About & Updates: Check for Updates, updates by themselves, reports of problems | **Has it** (`ui/settings.rs`, `ui/settings/find.rs`, `loft-core/src/app_updates.rs`, `packaging/update-feed/make_appcast.py`): Check for Updates checks the signed feed and shows up to date, the version offered, or why not; Automatic Update Checks (off unless on) checks when the engine starts; Report a Problem opens the Help dialog | – | no |
 | AI Agents ▸ Running now, Activity log, Apps that connect without asking, Agents working at once, Connect automatically, Saved copies | **Differs**: Running now, Activity log and Connect automatically (`ui/settings/agents_more.rs`); Apps that connect without asking and Agents working at once are missing, and Saved copies are in More ▸ Worktrees | medium | no |
 | One plain page: each agent with status, plan, Sign out, Check again (`m18-agent-settings.md`) | **Has it** (`ui/settings/agents.rs`, `ui/settings/agent_row.rs`); global Coordinator / Threads model & live per-model effort defaults (`Project defaults`, `OpenCode Go` above `Free`, effort hidden when unsupported, reconciled on model change); binary, arguments and environment behind "More Settings…" | – | no |
 | Plugins & Skills: a page for each agent with its plugins, own servers, apps, skills, helper agents, instructions (`docs/features/agent-plugins.md`) | **Has it** (piece 38) | large | no |
@@ -223,7 +225,7 @@ The owner had this feature reworked to be like Claude's artifacts, in both apps.
 | Keep the computer awake while other devices may open its projects | **Has it** (piece 52: `aere-door/src/awake.rs`, `ui/settings/machines.rs`; macOS, Windows and Linux) | – | no |
 | Pair machines with six digits, also over Tailscale (`your-machines.md`) | **Has it** (`ui/settings/machines.rs`). When this computer's own settings keep Aere from looking around the network, that isn't said | small | no |
 | Connect a machine by its SSH address (`your-machines.md`) | **Has it** (`aere-door/src/ssh.rs`): detects a missing `aere`/`aere-agentsd`, an old one, and Tailscale SSH's sign-in prompt, and offers its link or the setup step for that machine from the sidebar (`ui/workspace/machines/said.rs`, `dialogs.rs`). Tried with a stand-in for `ssh` only | – | no |
-| "Stay reachable": the engine starts at login (`Remote/Host/`) | **Differs**: the switch is there and counts for closing the app; Settings ▸ Your machines also has a Start at login switch wired to `loft-config`'s login item (only taking back its own), while the engine's start-at-login wiring still isn't hooked at launch | medium | no |
+| "Stay reachable": the engine starts at login (`Remote/Host/`) | **Has it** (`loft-config/src/login.rs`, `loft-ui/src/login_item.rs`, `loft-ui/src/keep_working.rs`, `loft-app/src/main.rs`): Start at login registers the computer's login item (macOS `SMAppService`, Linux XDG autostart, Windows per-user Run, taking back only its own) and at login starts the engine out of sight with no window; not tried at a real login | medium | no |
 | New project or chat on another machine ("Where") | **Has it** (`ui/project/sheet.rs` with `ui/workspace/machines/make.rs`: where it lives, a folder of that machine's; a new chat begins with its first message) | – | no |
 | "localhost" in a chat of another machine opens that machine's site, "localhost:3000 on Mac mini" (`your-machines.md`, `Remote/Client/RemotePages.swift`) | **Has it** (`host/ports.rs`, `host/grants.rs`, `reach/sites.rs`, `ui/workspace/machines.rs`): the link opens `127.0.0.1` port from 43000 up on this computer, forwarded over the line to that machine's port, and the address field says "localhost:3000 on Mac mini" (`ui/panel/page.rs`). Only allowed non-phone machines, never Aere's door or `[web]` port. Not tried with two real machines | – | no |
 | An agent there may use a tab of this computer's browser, with its own questions (`your-machines.md`, `Remote/Client/RemoteGuests.swift`) | **Has it** (`reach/guests.rs`, `loft-core/src/browser.rs`, `ui/workspace/machines/browser_ask.rs`): an explicit card per chat and site, never allowed by default; `url::Url`-parsed http(s) only (every loopback spelling is the other machine's), never a local file, uploads or recording, captures in memory only, a safe-encoded separate guest profile per chat deleted with its captures when it ends. Not tried with a real remote agent | – | no |

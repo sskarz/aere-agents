@@ -11,6 +11,7 @@ mod agent_updates;
 mod agent_versions;
 mod allowed_commands;
 mod allowed_here;
+mod app_updates;
 mod asks;
 mod automations;
 mod browser;
@@ -503,6 +504,8 @@ pub struct Core {
     media: chat_media::ChatMedia,
     /// Live config (starts as `opts.config`; replaced on reload).
     config: std::sync::RwLock<loft_config::Config>,
+    /// What the last update check found (`app_updates.rs`).
+    update_check: Mutex<Option<loft_protocol::UpdateCheck>>,
     /// Live login environment (starts as `opts.env`; refreshed asynchronously
     /// after cold daemon boot).
     env: std::sync::RwLock<Arc<HashMap<String, String>>>,
@@ -826,6 +829,7 @@ impl Core {
             named_pulls: Default::default(),
             media: Default::default(),
             config: std::sync::RwLock::new(opts.config.clone()),
+            update_check: Mutex::new(None),
             env: std::sync::RwLock::new(setups.with_own()),
             setups,
             harness_status_cache: Mutex::new(HashMap::new()),
@@ -3805,6 +3809,12 @@ impl Core {
                     .await
             }
             Request::ReloadConfig => self.reload_config(),
+            Request::UpdateStatus => Ok(Response::UpdateCheck {
+                check: self.update_status(),
+            }),
+            Request::CheckForUpdates { automatic } => Ok(Response::UpdateCheck {
+                check: self.check_for_updates(automatic).await,
+            }),
             Request::ListModels { harness, refresh } => self.list_models(&harness, refresh).await,
             Request::ListCommands {
                 harness,

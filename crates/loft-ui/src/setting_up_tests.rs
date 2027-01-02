@@ -5,7 +5,7 @@ use super::*;
 use crate::settings::{Section, SettingsView};
 use loft_protocol::{
     AgentAction, AgentSetup, AgentStep, DoorAsking, DoorConnecting, DoorDevice, DoorFound,
-    DoorStatus, HarnessAuth, HarnessStatus, Machine, MachineAct, SecretString,
+    DoorStatus, HarnessAuth, HarnessStatus, Machine, MachineAct, SecretString, UpdateCheck,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -106,6 +106,14 @@ impl Shown<'_> {
                             Ok(Response::Ok)
                         }
                     }
+                    Request::UpdateStatus => Ok(Response::UpdateCheck {
+                        check: UpdateCheck::NotChecked,
+                    }),
+                    Request::CheckForUpdates { .. } => Ok(Response::UpdateCheck {
+                        check: UpdateCheck::UpToDate {
+                            version: env!("CARGO_PKG_VERSION").to_owned(),
+                        },
+                    }),
                     Request::EarlierChats { harness, .. } => {
                         let chats = engine.earlier.get(harness).cloned().unwrap_or_default();
                         let page = loft_protocol::EarlierPage {

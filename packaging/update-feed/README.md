@@ -2,11 +2,12 @@
 
 `make_appcast.py` writes a Sparkle 2-compatible `appcast.xml` for one release.
 It is a build-time tool: it never runs inside the app and makes no network
-requests. Aere Agents does not ask a server for updates at launch (see
-`docs/network.md`); publishing a feed needs Sanskar's yes.
+requests. Aere Agents asks for it only when Check for Updates is pressed, or at the
+engine's start while Automatic Update Checks is on (off by default; see
+`docs/network.md`). Publishing a feed needs Sanskar's yes.
 
 ```sh
-# One-time: derive the public key to put in the app's Info.plist as SUPublicEDKey.
+# One-time: derive the public key embedded in crates/loft-core/src/app_updates.rs.
 python3 packaging/update-feed/make_appcast.py \
   --private-key /path/to/seed.b64 --print-public-key
 
@@ -25,7 +26,11 @@ python3 packaging/update-feed/make_appcast.py \
   command line and its contents are never printed.
 * Enclosure signatures are standard Ed25519 (`sparkle:edSignature`, base64 of
   the 64-byte signature) over the exact DMG bytes. `--public-key` checks the
-  seed against the expected `SUPublicEDKey` before writing.
+  seed against the expected public key before writing.
+* Signed items also carry `<aere:signature>` (Ed25519 over the canonical
+  `aere-agents update v1` metadata: app name, version, build, enclosure URL and
+  length). Aere Agents checks that signature before it shows an available
+  version, so it never has to download the disk image to answer "up to date?".
 * `--unsigned` writes a feed without a signature, only for schema tests.
 * Feed, enclosure, link and release-notes URLs must be `https://`; plain
   `http://` is accepted only for `localhost`, `127.0.0.1` or `::1` local tests.

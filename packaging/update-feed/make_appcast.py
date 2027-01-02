@@ -20,6 +20,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+AERE_NS = "https://github.com/sskarz/aere-agents/update-feed"
 
 # edwards25519 (RFC 8032), kept small and dependency-free.
 _P = 2**255 - 19
@@ -180,6 +181,21 @@ def format_pub_date(value: str | None) -> str:
     return email.utils.format_datetime(dt.datetime.now(tz=dt.timezone.utc), usegmt=True)
 
 
+def feed_payload(
+    *,
+    app_name: str,
+    version: str,
+    build: str,
+    enclosure_url: str,
+    enclosure_length: int,
+) -> bytes:
+    """Canonical bytes the app checks against its embedded public key."""
+    return (
+        "aere-agents update v1\n"
+        f"{app_name}\n{version}\n{build}\n{enclosure_url}\n{enclosure_length}\n"
+    ).encode("utf-8")
+
+
 def build_appcast(
     *,
     app_name: str,
@@ -191,6 +207,7 @@ def build_appcast(
     enclosure_url: str,
     enclosure_length: int,
     signature_base64: str | None,
+    feed_signature_base64: str | None,
     channel: str | None,
     release_notes_url: str | None,
 ) -> bytes:
@@ -210,6 +227,7 @@ def build_appcast(
         raise ValueError("enclosure must not be empty")
 
     ET.register_namespace("sparkle", SPARKLE_NS)
+    ET.register_namespace("aere", AERE_NS)
     rss = ET.Element("rss", {"version": "2.0"})
     channel_el = ET.SubElement(rss, "channel")
     ET.SubElement(channel_el, "title").text = app_name
@@ -223,6 +241,8 @@ def build_appcast(
     ET.SubElement(item, f"{{{SPARKLE_NS}}}version").text = build
     ET.SubElement(item, f"{{{SPARKLE_NS}}}shortVersionString").text = version
     ET.SubElement(item, f"{{{SPARKLE_NS}}}minimumSystemVersion").text = minimum_system_version
+    if feed_signature_base64:
+        ET.SubElement(item, f"{{{AERE_NS}}}signature").text = feed_signature_base64
     if channel:
         ET.SubElement(item, f"{{{SPARKLE_NS}}}channel").text = channel
     if release_notes_url:
@@ -299,6 +319,8 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"disk image is empty: {dmg}")
 
         signature = None
+        feed_signature = None
+        seed = None
         if args.private_key:
             seed = read_private_seed(args.private_key)
             public = ed25519_public_key(seed)
@@ -311,6 +333,15 @@ def main(argv: list[str] | None = None) -> int:
         url_base = args.url_base.rstrip("/")
         require_https_url(url_base, "--url-base")
         enclosure_url = f"{url_base}/{urllib.parse.quote(dmg.name)}"
+        if seed is not None:
+            payload = feed_payload(
+                app_name=app_name,
+                version=version,
+                build=build,
+                enclosure_url=enclosure_url,
+                enclosure_length=len(data),
+            )
+            feed_signature = base64.b64encode(ed25519_sign(seed, payload)).decode("ascii")
         link_url = args.link_url or url_base
         xml = build_appcast(
             app_name=app_name,
@@ -322,6 +353,7 @@ def main(argv: list[str] | None = None) -> int:
             enclosure_url=enclosure_url,
             enclosure_length=len(data),
             signature_base64=signature,
+            feed_signature_base64=feed_signature,
             channel=args.channel,
             release_notes_url=args.release_notes_url,
         )

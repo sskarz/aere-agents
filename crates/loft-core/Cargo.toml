@@ -11,6 +11,8 @@ publish.workspace = true
 # A Chrome of our own where there is none (browser_app.rs).
 aere-chrome.workspace = true
 aere-programs.workspace = true
+# Verifying the signed update feed (app_updates.rs).
+aere-secure.workspace = true
 # Projects (projects.rs): what a coordinator hears, and its agents' tools.
 aere-artifacts.workspace = true
 aere-inbox.workspace = true
@@ -55,6 +57,8 @@ sha2 = "0.10"
 # Which names belong to one site: whoever registered "github.io" isn't who
 # has "alice.github.io". The list is in the crate, nothing is fetched.
 psl = "2"
+# Reading the signed update feed's XML (app_updates.rs).
+quick-xml.workspace = true
 base64.workspace = true
 unicode-normalization.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

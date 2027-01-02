@@ -16,6 +16,7 @@ use crate::workspace::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Focusable as _,
@@ -25,7 +26,7 @@ use gpui_kit::{
     px, size,
 };
 use loft_config::{Config, SettingValue};
-use loft_protocol::Request;
+use loft_protocol::{Request, Response, UpdateCheck};
 
 pub(crate) mod agent_keys;
 pub(crate) mod agent_row;
@@ -752,6 +753,27 @@ impl Field {
     }
 }
 
+#[derive(Default)]
+struct UpdateState {
+    asked: bool,
+    checking: bool,
+    result: Option<UpdateCheck>,
+}
+
+impl UpdateState {
+    fn note(&self) -> Option<String> {
+        if self.checking {
+            return Some("Checking\u{2026}".into());
+        }
+        match self.result.as_ref()? {
+            UpdateCheck::NotChecked => None,
+            UpdateCheck::UpToDate { .. } => Some("You\u{2019}re up to date.".into()),
+            UpdateCheck::Available { version } => Some(format!("Version {version} is available.")),
+            UpdateCheck::Unavailable { message } => Some(message.clone()),
+        }
+    }
+}
+
 pub struct SettingsView {
     focus: gpui_kit::FocusHandle,
     store: Entity<AppStore>,
@@ -764,8 +786,8 @@ pub struct SettingsView {
     config: Config,
     inputs: Vec<(Field, Entity<InputState>)>,
     error: Option<String>,
-    /// What the last Check for Updates said.
-    updates_note: Option<&'static str>,
+    /// Check for Updates and what it last said.
+    updates: UpdateState,
     /// The error that says why something typed isn't taken. It goes once something is.
     refusal: Option<String>,
     /// What was typed and not taken as the window was to close. The person was told, and the second time it closes.
@@ -877,7 +899,7 @@ impl SettingsView {
             config,
             inputs,
             error,
-            updates_note: None,
+            updates: UpdateState::default(),
             refusal: None,
             told: None,
             side: sidebar::Side::new(window, cx),
@@ -1160,39 +1182,126 @@ impl SettingsView {
                     ),
             )
             .into_any_element();
-        let check = buttons::flat("about-check-updates", cx)
-            .label("Check for Updates…")
-            .debug_selector(|| "about-check-updates".into())
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.updates_note = Some(check_for_updates());
-                cx.notify();
+        let mut page = self.boxes(p).under(brand).child(self.toggle_row(
+            "Version",
+            "",
+            version.into_any_element(),
+            p,
+        ));
+        if !crate::host::IS_WEB {
+            self.asks_update_status(cx);
+            let check = buttons::flat("about-check-updates", cx)
+                .label("Check for Updates\u{2026}")
+                .disabled(self.updates.checking)
+                .debug_selector(|| "about-check-updates".into())
+                .on_click(cx.listener(|this, _, _, cx| this.checks_updates(cx)));
+            let note = self.updates.note();
+            let updates = h_flex()
+                .gap_2()
+                .flex_wrap()
+                .items_center()
+                .child(check)
+                .when_some(note, |d, note| {
+                    let heard = note.clone();
+                    d.child(
+                        div()
+                            .id("about-updates-note")
+                            .reads(heard)
+                            .text_xs()
+                            .text_color(p.muted_foreground)
+                            .child(note),
+                    )
+                })
+                .into_any_element();
+            let auto = Switch::new("about-auto-update-checks")
+                .accessibility_label("Automatic Update Checks")
+                .cursor_pointer()
+                .checked(self.config.updates.check_automatically)
+                .on_click(cx.listener(|this, on: &bool, _, cx| {
+                    this.write(
+                        &["updates", "check_automatically"],
+                        SettingValue::Bool(*on),
+                        true,
+                        cx,
+                    );
+                }));
+            let auto = div()
+                .child(auto)
+                .debug_selector(|| "about-auto-update-checks".into());
+            page = page
+                .child(self.setting_row("Updates", "", updates, p))
+                .child(self.toggle_row("Automatic Update Checks", "", auto.into_any_element(), p));
+        }
+        let report = buttons::flat("about-report-problem", cx)
+            .label("Report a Problem\u{2026}")
+            .debug_selector(|| "about-report-problem".into())
+            .on_click(cx.listener(|_, _, window, cx| {
+                crate::help::open(crate::help::Topic::ReportBug, window, cx)
             }));
-        let updates = h_flex()
-            .gap_2()
-            .flex_wrap()
-            .items_center()
-            .child(check)
-            .when_some(self.updates_note, |d, note| {
-                d.child(
-                    div()
-                        .id("about-updates-note")
-                        .reads(note)
-                        .text_xs()
-                        .text_color(p.muted_foreground)
-                        .child(note),
-                )
-            })
-            .into_any_element();
         let file = self.path_link("cfg", paths.config_file(), p, cx);
         let home = self.path_link("home", paths.home.clone(), p, cx);
-        self.boxes(p)
-            .under(brand)
-            .child(self.toggle_row("Version", "", version.into_any_element(), p))
-            .child(self.setting_row("Updates", "", updates, p))
-            .part("")
+        page.part("")
+            .child(self.setting_row("Report a Problem", "", report.into_any_element(), p))
             .child(self.setting_row("Settings file", "", file, p))
             .child(self.setting_row("Data", "", home, p))
             .into_any_element()
+    }
+
+    /// Only one status request per page view; no network.
+    fn asks_update_status(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.updates.asked, true) {
+            return;
+        }
+        let here = cx.weak_entity();
+        self.store.update(cx, |store, cx| {
+            store.request_result(Request::UpdateStatus, cx, move |_, result, cx| {
+                let Ok(Response::UpdateCheck { check }) = result else {
+                    return;
+                };
+                cx.defer(move |cx| {
+                    // (A Settings window that closed meanwhile has nothing to show.)
+                    let _ = here.update(cx, |this, cx| {
+                        this.updates.result = Some(check);
+                        cx.notify();
+                    });
+                });
+            });
+        });
+    }
+
+    fn checks_updates(&mut self, cx: &mut Context<Self>) {
+        if self.updates.checking {
+            return;
+        }
+        self.updates.checking = true;
+        self.updates.result = None;
+        let here = cx.weak_entity();
+        self.store.update(cx, |store, cx| {
+            store.request_result(
+                Request::CheckForUpdates { automatic: false },
+                cx,
+                move |_, result, cx| {
+                    let check = match result {
+                        Ok(Response::UpdateCheck { check }) => check,
+                        Ok(_) => UpdateCheck::Unavailable {
+                            message: "Couldn't check for updates.".into(),
+                        },
+                        Err(_) => UpdateCheck::Unavailable {
+                            message: "Couldn't reach the update feed.".into(),
+                        },
+                    };
+                    cx.defer(move |cx| {
+                        // (A Settings window that closed meanwhile has nothing to show.)
+                        let _ = here.update(cx, |this, cx| {
+                            this.updates.checking = false;
+                            this.updates.result = Some(check);
+                            cx.notify();
+                        });
+                    });
+                },
+            );
+        });
+        cx.notify();
     }
 
     pub(super) fn text_field(&self, field: Field) -> AnyElement {
@@ -1671,11 +1780,6 @@ impl SettingsView {
             )
             .into_any_element()
     }
-}
-
-/// Piece 18 plugs the updater in here. It asks nothing by itself.
-fn check_for_updates() -> &'static str {
-    "Updates aren't set up yet."
 }
 
 /// A page, and the agent whose own page it is.

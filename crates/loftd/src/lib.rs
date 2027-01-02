@@ -223,6 +223,13 @@ impl Daemon {
         core.let_go_of_folders();
         core.look_at_left_sign_ins();
         core.shrink_store_memory();
+        // Off unless the person turned automatic update checks on.
+        if core.config().updates.check_automatically {
+            let updates = core.clone();
+            tokio::spawn(async move {
+                updates.check_for_updates(true).await;
+            });
+        }
 
         // New each time, and in place before anyone can connect.
         let app_key = web::auth::new_secret().context("make the app's key")?;
