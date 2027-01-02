@@ -1420,6 +1420,7 @@ fn a_note_never_changes_under_the_persons_eyes(cx: &mut TestAppContext) {
     assert!(app.sees("take theirs") && !app.sees("keep mine"));
     app.clicks("take theirs");
     assert!(!app.sees("take theirs"));
+    app.clicks("edit note");
     app.types("My ");
     is_saved(&mut app, "Third");
     assert!(app.sees("keep mine"), "they are told");

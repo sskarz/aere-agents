@@ -301,6 +301,9 @@ fn the_arrows_go_through_the_context_tab(cx: &mut TestAppContext) {
     assert!(app.sees("context keys on Uno.md"));
     app.keys_and_waits("secondary-down");
     assert!(app.sees("what a note says"));
+    // Let the top-right delete Undo toast dismiss so it doesn't intercept the Edit button.
+    app.waits(9_000);
+    app.clicks("edit note");
     app.types("More");
     app.keys_and_waits("secondary-enter");
     assert!(!app.sees("what a note says"));

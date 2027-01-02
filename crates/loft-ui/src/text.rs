@@ -650,8 +650,8 @@ fn char_before(pieces: &[(bool, String)], idx: usize, pos: usize) -> Option<char
     if let Some(ch) = pieces[idx].1[..pos].chars().next_back() {
         return Some(ch);
     }
-    for prev in (0..idx).rev() {
-        if let Some(ch) = pieces[prev].1.chars().next_back() {
+    for (_, text) in pieces[..idx].iter().rev() {
+        if let Some(ch) = text.chars().next_back() {
             return Some(ch);
         }
     }
@@ -662,8 +662,8 @@ fn char_after(pieces: &[(bool, String)], idx: usize, pos: usize) -> Option<char>
     if let Some(ch) = pieces[idx].1[pos..].chars().next() {
         return Some(ch);
     }
-    for next in (idx + 1)..pieces.len() {
-        if let Some(ch) = pieces[next].1.chars().next() {
+    for (_, text) in &pieces[idx + 1..] {
+        if let Some(ch) = text.chars().next() {
             return Some(ch);
         }
     }

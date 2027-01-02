@@ -687,6 +687,7 @@ fn a_note_that_was_deleted_meanwhile_is_saved_again_after_a_word(cx: &mut TestAp
     app.sets_up(Page::Memory);
     app.clicks("memory Soil");
     app.settles();
+    app.clicks("edit note");
     app.clicks("what a note says");
     app.types("Wet. ");
     engine.borrow_mut().notes.clear();
