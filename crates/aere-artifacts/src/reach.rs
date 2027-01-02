@@ -1247,12 +1247,12 @@ mod tests {
         // One that has a size of 0 and more to read than that.
         let dir = Dir::open_ambient_dir("/proc/self", ambient_authority()).unwrap();
         assert!(
-            !bytes(&dir, Path::new("status"), "status", 1 << 20)
+            !bytes(&dir, Path::new("status"), "status", 1 << 20, None)
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            matches!(bytes(&dir, Path::new("status"), "status", 10), Err(Problem::Refused(words)) if words.contains("over the limit"))
+            matches!(bytes(&dir, Path::new("status"), "status", 10, None), Err(Problem::Refused(words)) if words.contains("over the limit"))
         );
     }
 
