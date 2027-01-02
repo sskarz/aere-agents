@@ -4579,8 +4579,7 @@ mod tests {
                 thread: store.thread_even_aside(&t.id).unwrap().unwrap(),
             }])
             .unwrap();
-        // Corrupt rows (no braces, malformed JSON inside braces, valid JSON of
-        // wrong schema, and malformed queues) all trigger Fallback cleanly.
+        // Valid-JSON wrong-schema and duplicate-key rows trigger Fallback cleanly.
         let orig_item: String = store
             .conn
             .query_row(
@@ -4590,8 +4589,6 @@ mod tests {
             )
             .unwrap();
         for bad_item in [
-            "not-json",
-            r#"{"bad": }"#,
             r#"{"foo": 1}"#,
             r#"{"id":"x","thread_id":"t","turn_id":null,"ordinal":0,"status":"completed","updated_at_ms":1,"body":{"kind":"user_message","text":123}}"#,
             r#"{"id":"x","thread_id":"t","turn_id":null,"ordinal":0,"status":"completed","updated_at_ms":1,"body":{"kind":"assistant_message","text":"a","text":"b"}}"#,
@@ -4707,6 +4704,33 @@ mod tests {
                     .unwrap(),
                 RawThreadSnapshot::Fallback,
                 "bad queue row must trigger fallback: {bad_queue}"
+            );
+        }
+        // Drop json_extract partial indexes to simulate externally corrupted
+        // non-JSON / malformed-brace rows in `items` and verify Fallback.
+        store
+            .conn
+            .execute_batch(
+                "DELETE FROM queues;
+                 DROP INDEX items_in_progress;
+                 DROP INDEX items_parent;
+                 DROP INDEX items_user_messages;",
+            )
+            .unwrap();
+        for bad_json in ["not-json", r#"{"bad": }"#] {
+            store
+                .conn
+                .execute(
+                    "UPDATE items SET data = ?2 WHERE thread_id = ?1 AND ordinal = 0",
+                    params![t.id.as_str(), bad_json],
+                )
+                .unwrap();
+            assert_eq!(
+                store
+                    .thread_snapshot_raw_frame(sub_id, &t.id, 1500, MAX_FRAME_LEN)
+                    .unwrap(),
+                RawThreadSnapshot::Fallback,
+                "malformed JSON row must trigger fallback: {bad_json}"
             );
         }
     }
