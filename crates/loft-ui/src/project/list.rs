@@ -163,62 +163,8 @@ pub(super) enum Row {
 /// One line of what an agent wrote, as plain words: "Created [README.md](file:///…)" reads "Created README.md", and the marks of Markdown go.
 pub(super) fn plain_line(text: &str) -> Option<String> {
     let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-    // What is cut off isn't read either.
-    let cut = line.char_indices().nth(STATUS_CHARACTERS * 4);
-    let line = cut.map_or(line, |(at, _)| &line[..at]);
-    let line = without_mark(line);
-    let line = without_links(line)
-        .replace("**", "")
-        .replace("__", "")
-        .replace('`', "");
-    let line = line.trim();
-    (!line.is_empty()).then(|| crate::command_text::words_on_a_line(line, STATUS_CHARACTERS))
-}
-
-/// Without the mark of a heading, a list or a quote before it.
-fn without_mark(line: &str) -> &str {
-    let after_hashes = line.trim_start_matches('#');
-    let hashes = line.len() - after_hashes.len();
-    if (1..=6).contains(&hashes) && after_hashes.starts_with(char::is_whitespace) {
-        return after_hashes.trim_start();
-    }
-    if let Some(quoted) = line.strip_prefix('>') {
-        return quoted.trim_start();
-    }
-    match line.strip_prefix(['-', '*', '+']) {
-        Some(entry) if entry.starts_with(char::is_whitespace) => entry.trim_start(),
-        _ => line,
-    }
-}
-
-/// "[words](where)" and "![words](where)" are their words.
-fn without_links(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    while let Some(open) = rest.find('[') {
-        let (before, from) = rest.split_at(open);
-        // Another "[" begins again: the words of a link have none.
-        let link = from[1..].find(['[', ']']).and_then(|close| {
-            let close = close + 1;
-            let after = from[close..].strip_prefix("](")?;
-            let end = after.find(')')?;
-            Some((&from[1..close], &after[end + 1..]))
-        });
-        match link {
-            Some((words, after)) => {
-                out.push_str(before.strip_suffix('!').unwrap_or(before));
-                out.push_str(words);
-                rest = after;
-            }
-            None => {
-                out.push_str(before);
-                out.push('[');
-                rest = &from[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
+    let plain = crate::text::plain_summary(line, STATUS_CHARACTERS);
+    (!plain.is_empty()).then_some(plain)
 }
 
 const GITHUB: &str = "https://github.com/";

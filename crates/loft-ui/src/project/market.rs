@@ -759,7 +759,7 @@ pub(crate) fn drawn(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let name = called(&card.name);
     let picture = plugin_pictures::picture(of, &name, card.logo.as_deref(), 46., p, cx);
-    let about = crate::command_text::words_on_a_line(&card.description, ABOUT_CHARACTERS);
+    let about = crate::text::plain_summary(&card.description, ABOUT_CHARACTERS);
     let chip = match card.is_added {
         true => h_flex()
             .gap(px(4.))

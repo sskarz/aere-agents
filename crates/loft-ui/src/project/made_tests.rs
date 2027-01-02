@@ -596,6 +596,8 @@ fn a_note_is_read_and_changed_in_its_place(cx: &mut TestAppContext) {
 
     app.clicks("note Older");
     assert!(!app.sees("note Newer"), "it has the list's place");
+    assert!(app.sees("note markdown"), "opens in rendered Markdown view");
+    app.clicks("edit note");
     asked(&engine);
     app.clicks("save note");
     assert_eq!(asked(&engine), [], "nothing was changed");
@@ -619,6 +621,7 @@ fn a_line_from_the_text_is_never_sent_as_an_older_one(cx: &mut TestAppContext) {
     let engine = app.has_made(notes(&["One"]));
     app.clicks("tab Context");
     app.clicks("note One");
+    app.clicks("edit note");
     app.types("My ");
     built::is_on_its_way();
     app.clicks("save note");
@@ -640,6 +643,7 @@ fn what_isnt_saved_stays_with_its_note(cx: &mut TestAppContext) {
     let engine = app.has_made(notes(&["One", "Two"]));
     app.clicks("tab Context");
     app.clicks("note One");
+    app.clicks("edit note");
     app.types("My ");
     app.clicks("leave note");
     // Also while its agents save others, and with another tab in front.
@@ -658,6 +662,7 @@ fn a_note_somebody_else_saved_is_never_written_over_unseen(cx: &mut TestAppConte
     let engine = app.has_made(notes(&["One"]));
     app.clicks("tab Context");
     app.clicks("note One");
+    app.clicks("edit note");
     app.types("My ");
     engine.borrow_mut().notes[0].1 = "The agent's".into();
     engine.borrow_mut().saves += 1;

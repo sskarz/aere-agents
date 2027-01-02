@@ -649,12 +649,30 @@ impl Render for PrDialogView {
                                         )
                                     }),
                             )
-                            .child(
+                            .child({
+                                let said = crate::reader::words(
+                                    format!("pr-comment-said-{ix}"),
+                                    None,
+                                    &c.body,
+                                    std::sync::Arc::new(|url, _, cx| {
+                                        crate::file_links::open_outside(url, cx)
+                                    }),
+                                );
                                 div()
+                                    .relative()
+                                    .min_w_0()
                                     .text_xs()
                                     .text_color(p.muted_foreground)
-                                    .child(c.body.clone()),
-                            ),
+                                    .children(said)
+                                    .child(
+                                        crate::text::rendered(
+                                            SharedString::from(format!("pr-comment-md-{ix}")),
+                                            c.body.clone(),
+                                            &p,
+                                        )
+                                        .selectable(true),
+                                    )
+                            }),
                     );
             }
             content = content.child(reviews_col);

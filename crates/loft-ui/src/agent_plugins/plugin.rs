@@ -440,7 +440,25 @@ impl PluginsView {
                     .min_h(px(60.))
                     .justify_center()
                     .when(!about.is_empty(), |d| {
-                        d.child(div().text_size(px(13.)).child(about))
+                        let said = crate::reader::words(
+                            "agent-plugin-about-said",
+                            None,
+                            &about,
+                            std::sync::Arc::new(|url, _, cx| {
+                                crate::file_links::open_outside(url, cx)
+                            }),
+                        );
+                        d.child(
+                            div()
+                                .relative()
+                                .min_w_0()
+                                .text_size(px(13.))
+                                .children(said)
+                                .child(
+                                    crate::text::rendered("agent-plugin-about-md", about, p)
+                                        .selectable(true),
+                                ),
+                        )
                     })
                     .when(!from.is_empty(), |d| d.child(quiet(from)))
                     .children(link),

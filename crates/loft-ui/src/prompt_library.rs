@@ -599,16 +599,9 @@ impl Render for PromptLibraryView {
                     PromptScope::User => "Global",
                 };
                 let subtitle = if !prompt.description.is_empty() {
-                    prompt.description.clone()
+                    crate::text::plain_summary(&prompt.description, 90)
                 } else {
-                    prompt
-                        .body
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .chars()
-                        .take(90)
-                        .collect()
+                    crate::text::plain_summary(&prompt.body, 90)
                 };
                 list = list.child(
                     h_flex()

@@ -348,15 +348,7 @@ impl Render for IssuePickerView {
             for (ix, issue) in rows.iter().enumerate() {
                 let active = ix == self.highlighted;
                 let picked = issue.clone();
-                let preview = issue
-                    .body
-                    .lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty())
-                    .unwrap_or("")
-                    .chars()
-                    .take(110)
-                    .collect::<String>();
+                let preview = crate::text::plain_summary(&issue.body, 110);
                 list = list.child(
                     v_flex()
                         .id(SharedString::from(format!("gh-issue-{}", issue.number)))

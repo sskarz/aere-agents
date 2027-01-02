@@ -766,7 +766,11 @@ impl ArtifactView {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(div().child(crate::command_text::words(&comment.body)))
+                    .child(div().min_w_0().child(crate::text::rendered(
+                        SharedString::from(format!("comment-md-{ix}")),
+                        crate::command_text::words(&comment.body),
+                        p,
+                    )))
                     .child(
                         div()
                             .truncate()
@@ -786,7 +790,7 @@ impl ArtifactView {
                     this.remove(vec![removes.clone()], cx);
                 },
             )))
-            .says(crate::command_text::words_on_a_line(&comment.body, 200))
+            .says(crate::text::plain_summary(&comment.body, 200))
             .on_click(cx.listener(move |this, _, window, cx| this.reopen(&id, window, cx)))
     }
 

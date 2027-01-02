@@ -207,7 +207,7 @@ impl MemoryPage {
     }
 
     fn note(&self, note: &NoteInfo, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let name = words_on_a_line(&note.name, NAME_CHARACTERS);
+        let name = crate::text::plain_summary(&note.name, NAME_CHARACTERS);
         let (page, file) = (cx.weak_entity(), note.file.clone());
         let is_unsaved = self.notebook.read(cx).is_unsaved(Some(&file), cx);
         let line = match is_unsaved {
@@ -243,7 +243,7 @@ impl MemoryPage {
         };
         let rule = if note.is_rule { " · Rule" } else { "" };
         let group = SharedString::from(format!("memory-{file}"));
-        let what = words_on_a_line(&note.description, LINE_CHARACTERS);
+        let what = crate::text::plain_summary(&note.description, LINE_CHARACTERS);
         h_flex()
             .id(group.clone())
             .debug_selector(move || selector)
@@ -295,7 +295,7 @@ impl MemoryPage {
                     .claims_press()
                     .child(remove),
             )
-            .says(note.name.clone())
+            .says(name)
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open(Some(opens.clone()), window, cx);
             }))

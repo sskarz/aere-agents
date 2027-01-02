@@ -109,8 +109,14 @@ pub(super) fn render(
             .child({
                 // All of it: Start sends all of it.
                 let (title, task) = (
-                    one_line(&step.title, TITLE_CHARACTERS),
+                    crate::text::plain_summary(&step.title, TITLE_CHARACTERS),
                     in_sight(&step.task),
+                );
+                let said = crate::reader::words(
+                    format!("plan-step-said-{}-{ix}", item.id),
+                    None,
+                    &task,
+                    std::sync::Arc::new(|url, _, cx| crate::file_links::open_outside(url, cx)),
                 );
                 v_flex()
                     .flex_1()
@@ -119,9 +125,20 @@ pub(super) fn render(
                         crate::reader::line(("step", ix), title).font_weight(FontWeight::SEMIBOLD),
                     )
                     .child(
-                        crate::reader::line(("task", ix), task)
+                        div()
+                            .relative()
+                            .min_w_0()
                             .text_sm()
-                            .text_color(p.muted_foreground),
+                            .text_color(p.muted_foreground)
+                            .children(said)
+                            .child(
+                                crate::text::rendered(
+                                    SharedString::from(format!("plan-step-md-{}-{ix}", item.id)),
+                                    task,
+                                    p,
+                                )
+                                .selectable(true),
+                            ),
                     )
             })
             .child(div().flex_none().child(crate::reader::press::answers(end)))
