@@ -281,6 +281,25 @@ EOF
       install_icon_safely "$svg_path" "$hicolor_dir/scalable/apps/$APP_BUNDLE_ID.svg" "$tmp_manifest"
     fi
 
+    # Carry forward previously managed icons that still exist on disk so
+    # reinstalling with a different/empty --icon-dir never drops ownership.
+    if [ -f "$icons_manifest" ] && [ ! -L "$icons_manifest" ]; then
+      while IFS= read -r old_icon; do
+        case "$old_icon" in
+          "$hicolor_dir"/*)
+            case "$old_icon" in
+              */../* | */..) ;;
+              *)
+                if [ -f "$old_icon" ] && [ ! -L "$old_icon" ] && ! grep -Fxq "$old_icon" "$tmp_manifest"; then
+                  printf '%s\n' "$old_icon" >>"$tmp_manifest"
+                fi
+                ;;
+            esac
+            ;;
+        esac
+      done <"$icons_manifest"
+    fi
+
     chmod 0644 "$tmp_manifest"
     mv -f "$tmp_manifest" "$icons_manifest"
     tmp_manifest=""

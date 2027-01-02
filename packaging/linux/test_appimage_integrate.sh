@@ -159,15 +159,25 @@ done
 [ -f "$svg_dst" ] || { printf 'FAIL: missing scalable svg\n' >&2; exit 1; }
 assert_eq "$(cat "$png512_dst")" "UNMANAGED-ICON" "unmanaged 512px icon preserved on install"
 
-# Re-install over our own managed entry succeeds cleanly.
-"$script" install --appimage "$fake_appimage" >/dev/null
-assert_eq "$("$script" status)" "integrated" "status after re-install"
+# Re-install over our own managed entry with an empty --icon-dir preserves
+# ownership of previously installed PNGs so uninstall leaves zero orphans.
+empty_icons="$tmp/empty-icons"
+mkdir -p "$empty_icons"
+"$script" install --appimage "$fake_appimage" --icon-dir "$empty_icons" >/dev/null
+assert_eq "$("$script" status)" "integrated" "status after re-install with empty icon-dir"
 
-# Uninstall removes managed launcher & managed icons, leaves unmanaged 512px icon untouched.
+# Uninstall removes managed launcher & all managed icons (including PNGs from
+# the first install), leaving the unmanaged 512px icon untouched.
 "$script" uninstall >/dev/null
 assert_eq "$("$script" status)" "unconfigured" "status after uninstall"
 [ ! -f "$desktop" ] || { printf 'FAIL: managed desktop file still present\n' >&2; exit 1; }
 [ ! -f "$svg_dst" ] || { printf 'FAIL: managed scalable svg still present\n' >&2; exit 1; }
+for size in 16 24 32 48 64 128 256; do
+  [ ! -f "$XDG_DATA_HOME/icons/hicolor/${size}x${size}/apps/dev.sanskar.aere-agents.png" ] || {
+    printf 'FAIL: orphaned %spx png left after uninstall\n' "$size" >&2
+    exit 1
+  }
+done
 assert_eq "$(cat "$png512_dst")" "UNMANAGED-ICON" "unmanaged 512px icon preserved on uninstall"
 rm -f "$png512_dst"
 
