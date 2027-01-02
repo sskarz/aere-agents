@@ -17,6 +17,7 @@ shots = ["loft-terminal/test-support", "dep:gpui-macos-shots"]
 
 [dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.11", features = ["test-support"], optional = true }
+gpui-kit = { workspace = true, features = ["syntect"] }
 # Where an answer's plain words are, to make links of the threads and pull requests they name: the parser that the text views use, in
 # their version.
 markdown = "=1.0.0"
@@ -64,7 +65,6 @@ toml.workspace = true
 web-time = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-gpui-kit = { workspace = true, features = ["tree-sitter-languages"] }
 tokio.workspace = true
 # The microphone, for dictation (voice/capture.rs).
 cpal = "0.18"
@@ -75,7 +75,6 @@ zbus = { version = "5.19.2", default-features = false, features = ["async-io"] }
 
 # The browser build (crates/loft-web, ADR-0016): only tokio's channels.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-gpui-kit = { workspace = true, features = ["syntect"] }
 tokio = { version = "1", default-features = false, features = ["sync"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "wasmbind"] }
 # The window layout lives in the browser's localStorage.

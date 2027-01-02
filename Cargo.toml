@@ -58,8 +58,8 @@ loft-voice = { path = "crates/loft-voice" }
 workspace-hack = { path = "crates/workspace-hack" }
 
 # UI — gpui-kit pins the matching gpui-pre release (ADR-0005). Syntax
-# highlighting is chosen per target in loft-ui: tree-sitter natively, syntect
-# in the browser (tree-sitter's C grammars don't build for wasm32).
+# highlighting uses syntect across native and wasm32 (~200 languages in
+# ~1.4 MiB instead of 37 MiB of statically-linked tree-sitter C grammars).
 gpui-kit = { version = "=0.9.0" }
 
 # terminal (ADR-0007): Ghostty's libghostty-vt, built from the pinned Ghostty
@@ -240,3 +240,6 @@ ghostty-vt-sys = { path = "vendor/ghostty-vt-sys" }
 # markdown 1 without two panics that an agent's answer could end the app with
 # (vendor/markdown/AERE.md).
 markdown = { path = "vendor/markdown" }
+# gpui-pre-apple 0.3.11 with lower Metal idle/active RAM and auto-precompiled
+# Metal shaders when xcrun metal/metallib are available (vendor/gpui-pre-apple/AERE.md).
+gpui-pre-apple = { path = "vendor/gpui-pre-apple" }

@@ -12,7 +12,6 @@ use crate::spinner::Spinner;
 use crate::store::AppStore;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::base::input::Rope;
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::text::TextViewState;
@@ -21,8 +20,7 @@ use gpui_kit::{
     AppContext as _, AsyncWindowContext, Context, Entity, EventEmitter, Focusable as _, FontWeight,
     ImageFormat, InteractiveElement as _, IntoElement, KeyBinding, NoAction, ObjectFit,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Subscription, Task, WeakEntity, Window, div, img,
-    prelude::FluentBuilder as _, px,
+    StyledImage as _, Subscription, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{FileContent, FsRoot, Request, Response};
 use std::sync::Arc;
@@ -73,8 +71,6 @@ pub struct FileViewer {
     truncated: bool,
     content: Content,
     show_source: bool,
-    /// Highlighting the file that's about to be shown, off the main thread.
-    pending: Option<Task<()>>,
     /// What `content` was made from: the length and a hash of the bytes.
     shown: Option<(usize, u64)>,
     /// Listening to the document shown: for notes left on it, and to draw
@@ -115,7 +111,6 @@ impl FileViewer {
             truncated: false,
             content: Content::Loading,
             show_source: false,
-            pending: None,
             shown: None,
             doc_events: Vec::new(),
             editing: false,
@@ -411,7 +406,6 @@ impl FileViewer {
                 if self.show_source {
                     self.build_source(window, cx);
                 }
-                self.pending = None;
                 cx.notify();
                 return;
             }
@@ -439,36 +433,16 @@ impl FileViewer {
                 if self.show_source {
                     self.build_source(window, cx);
                 }
-                self.pending = None;
                 cx.notify();
                 return;
             }
             let language = language_for(&self.rel_path);
-            // Parse before showing, so the file appears already coloured
-            // rather than plain and then repainted. The previous content stays
-            // up meanwhile.
-            let rope = Rope::from(text.as_str());
-            let parse = cx.background_spawn(async move { preparse::parse(language, &rope) });
-            self.pending = Some(cx.spawn_in(
-                window,
-                async move |this: WeakEntity<Self>, cx: &mut AsyncWindowContext| {
-                    let highlighter = parse.await;
-                    let _ = this.update_here(cx, |this, window, cx| {
-                        let source = code_editor(language, &text, highlighter, window, cx);
-                        this.content = Content::Code(source);
-                        this.pending = None;
-                        cx.notify();
-                    });
-                },
-            ));
-            return;
+            Content::Code(code_editor(language, &text, window, cx))
         };
-        self.pending = None;
         cx.notify();
     }
 
-    /// Highlight a previewable file's source (off the main thread) for the
-    /// Source toggle.
+    /// Highlight a previewable file's source for the Source toggle.
     fn build_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (language, text) = match &self.content {
             Content::Markdown {
@@ -479,25 +453,14 @@ impl FileViewer {
             } => ("html", text.clone()),
             _ => return,
         };
-        let rope = Rope::from(&*text);
-        let parse = cx.background_spawn(async move { preparse::parse(language, &rope) });
-        self.pending = Some(cx.spawn_in(
-            window,
-            async move |this: WeakEntity<Self>, cx: &mut AsyncWindowContext| {
-                let highlighter = parse.await;
-                let _ = this.update_here(cx, |this, window, cx| {
-                    let editor = code_editor(language, &text, highlighter, window, cx);
-                    match &mut this.content {
-                        Content::Markdown { source, .. } | Content::Html { source, .. } => {
-                            *source = Some(editor);
-                        }
-                        _ => {}
-                    }
-                    this.pending = None;
-                    cx.notify();
-                });
-            },
-        ));
+        let editor = code_editor(language, &text, window, cx);
+        match &mut self.content {
+            Content::Markdown { source, .. } | Content::Html { source, .. } => {
+                *source = Some(editor);
+            }
+            _ => {}
+        }
+        cx.notify();
     }
 
     fn open_external(&self, cx: &mut Context<Self>) {
@@ -513,10 +476,16 @@ impl FileViewer {
     }
 }
 
+/// Build a read-only code editor for a file preview. `gpui-component`'s
+/// `syntect` backend highlights files up to 64 KiB synchronously during the
+/// first render (no unhighlighted flash) and parses larger files on a
+/// background task after a 150 ms debounce so opening large files never stalls
+/// the UI; `syntect_backend` is crate-private in `gpui-component` 0.9.0, so
+/// native and `wasm32` share this stock path rather than duplicating the
+/// `SyntaxSet` in memory.
 fn code_editor(
     language: &str,
     text: &str,
-    parsed: preparse::Parsed,
     window: &mut Window,
     cx: &mut Context<FileViewer>,
 ) -> Entity<EditorState> {
@@ -527,130 +496,9 @@ fn code_editor(
             .language(language)
             .line_number(true)
             .soft_wrap(false);
-        // In this order: setting the text makes the editor drop whatever
-        // highlighter it has, and the parsed one handed over before that was
-        // used for a moment and thrown away, the file then parsed again on
-        // the main thread at the first paint.
         state.set_value(text, window, cx);
-        preparse::install(&mut state, parsed, cx);
         state
     })
-}
-
-/// Highlighting a file before it is shown, so it appears already coloured.
-/// That needs tree-sitter (the desktop build); the browser build's syntect
-/// highlighter colours as the editor goes.
-#[cfg(not(target_arch = "wasm32"))]
-mod preparse {
-    use gpui_kit::base::input::{
-        FoldRange, HighlightStyleResolver, InputEdit, InputHighlighter, InputHighlighterFactory,
-        Rope,
-    };
-    use gpui_kit::component::highlighter::SyntaxHighlighter;
-    use gpui_kit::component::input::EditorState;
-    use gpui_kit::{Context, HighlightStyle, SharedString, Window};
-    use std::cell::RefCell;
-    use std::ops::Range;
-    use std::rc::Rc;
-
-    pub(super) type Parsed = SyntaxHighlighter;
-
-    pub(super) fn parse(language: &str, rope: &Rope) -> Parsed {
-        let mut highlighter = SyntaxHighlighter::new(language);
-        highlighter.update(None, rope, None);
-        highlighter
-    }
-
-    /// Hand the editor the tree parsed in the background. If the editor ever
-    /// drops its highlighter and asks again, the new one parses on first use.
-    pub(super) fn install(state: &mut EditorState, parsed: Parsed, cx: &mut Context<EditorState>) {
-        let ready = Rc::new(RefCell::new(Some(parsed)));
-        let factory: InputHighlighterFactory = Rc::new(move |language| {
-            let inner = ready
-                .borrow_mut()
-                .take()
-                .unwrap_or_else(|| SyntaxHighlighter::new(language));
-            Some(Box::new(Ready(inner)) as Box<dyn InputHighlighter>)
-        });
-        state.set_highlighter_factory(factory, cx);
-    }
-
-    /// A tree-sitter highlighter that's already parsed its text. The stock one
-    /// parses for at most 2ms on the main thread, then shows the file plain and
-    /// finishes in the background after a 150ms debounce.
-    struct Ready(SyntaxHighlighter);
-
-    impl InputHighlighter for Ready {
-        fn language(&self) -> SharedString {
-            self.0.language().clone()
-        }
-
-        fn update(
-            &mut self,
-            _edit: Option<InputEdit>,
-            text: &Rope,
-            _folding: bool,
-            _window: &mut Window,
-            _cx: &mut Context<EditorState>,
-        ) {
-            // The viewer is read-only, so the text only changes wholesale. When it
-            // matches what was parsed this returns at once.
-            self.0.update(None, text, None);
-        }
-
-        fn styles(
-            &self,
-            range: &Range<usize>,
-            resolver: &dyn HighlightStyleResolver,
-        ) -> Vec<(Range<usize>, HighlightStyle)> {
-            self.0.styles(range, resolver)
-        }
-
-        fn fold_ranges(&self, _text: &Rope) -> Vec<FoldRange> {
-            let Some(tree) = self.0.tree() else {
-                return Vec::new();
-            };
-            // Named nodes spanning three or more lines fold; walk depth-first,
-            // skipping the insides of nodes too short to fold.
-            let mut ranges: Vec<FoldRange> = Vec::new();
-            let mut cursor = tree.walk();
-            if !cursor.goto_first_child() {
-                return ranges;
-            }
-            'walk: loop {
-                let node = cursor.node();
-                let (start, end) = (node.start_position().row, node.end_position().row);
-                let foldable = node.is_named() && end.saturating_sub(start) >= 2;
-                if foldable {
-                    ranges.push(FoldRange::new(start, end));
-                    if cursor.goto_first_child() {
-                        continue;
-                    }
-                }
-                while !cursor.goto_next_sibling() {
-                    if !cursor.goto_parent() || cursor.depth() == 0 {
-                        break 'walk;
-                    }
-                }
-            }
-            ranges.sort_by_key(|r| r.start_line);
-            ranges.dedup_by_key(|r| r.start_line);
-            ranges
-        }
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-mod preparse {
-    use gpui_kit::Context;
-    use gpui_kit::base::input::Rope;
-    use gpui_kit::component::input::EditorState;
-
-    pub(super) type Parsed = ();
-
-    pub(super) fn parse(_language: &str, _rope: &Rope) -> Parsed {}
-
-    pub(super) fn install(_: &mut EditorState, _: Parsed, _: &mut Context<EditorState>) {}
 }
 
 pub fn extension(path: &str) -> String {
