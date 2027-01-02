@@ -31,9 +31,10 @@ python3 packaging/update-feed/make_appcast.py \
   `<aere:signature>`: Ed25519 over the canonical `aere-agents feed v2`
   inventory (app name, generated time, item count, and for every item in order
   its version, build, enclosure URL and length). Aere Agents requires a
-  complete feed, checks that signature against its embedded public key, and
-  keeps the last signed date/version so an older feed can't roll back "up to
-  date?". It never downloads the disk image to answer.
+  complete feed, checks that signature against its embedded public key, requires the signed
+  date to be within 30 days, and keeps the last signed date/version so an
+  older feed can't roll back "up to date?". It never downloads the disk image to
+  answer.
 * `--unsigned` writes a feed without a signature, only for schema tests.
 * Feed, enclosure, link and release-notes URLs must be `https://`; plain
   `http://` is accepted only for `localhost`, `127.0.0.1` or `::1` local tests.

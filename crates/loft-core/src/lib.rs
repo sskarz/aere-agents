@@ -510,6 +510,9 @@ pub struct Core {
     update_gate: tokio::sync::Mutex<()>,
     /// Last signed feed date and version kept, so an older feed is refused.
     update_seen: Mutex<Option<app_updates::Seen>>,
+    /// Automatic checks were on when the engine started (the only trigger
+    /// besides the person pressing Check for Updates).
+    update_auto_at_start: bool,
     /// Live login environment (starts as `opts.env`; refreshed asynchronously
     /// after cold daemon boot).
     env: std::sync::RwLock<Arc<HashMap<String, String>>>,
@@ -795,6 +798,7 @@ impl Core {
             .paths
             .as_ref()
             .and_then(|paths| app_updates::read_seen(&paths.private_dir().join("update-seen")));
+        let update_auto_at_start = opts.config.updates.check_automatically;
         let programs =
             pages::Programs::new(opts.browser.installed.clone(), setup.copies().cloned());
         let core = Arc::new(Self {
@@ -840,6 +844,7 @@ impl Core {
             update_check: Mutex::new(None),
             update_gate: tokio::sync::Mutex::new(()),
             update_seen: Mutex::new(update_seen),
+            update_auto_at_start,
             env: std::sync::RwLock::new(setups.with_own()),
             setups,
             harness_status_cache: Mutex::new(HashMap::new()),

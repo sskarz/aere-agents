@@ -465,6 +465,9 @@ pub(crate) fn check_with(
     if generated > now + ChronoDuration::days(1) {
         return unavailable("The update feed's date is in the future.");
     }
+    if generated < now - ChronoDuration::days(30) {
+        return unavailable("The update feed is too old to confirm the latest version.");
+    }
     let Some((newest_text, newest)) = items
         .iter()
         .map(|item| (&item.version_text, &item.version))
@@ -515,12 +518,18 @@ impl Core {
     /// remembers the answer, and returns it. One check runs at a time, and an
     /// automatic one reuses the result already held.
     pub async fn check_for_updates(&self, automatic: bool) -> UpdateCheck {
-        if automatic && !self.config().updates.check_automatically {
+        if automatic && !self.update_auto_at_start {
             return self.update_status();
         }
         let _one_at_a_time = self.update_gate.lock().await;
-        if automatic && let Some(done) = self.remembered_update() {
-            return done;
+        if automatic {
+            // The setting is read again after waiting for another check.
+            if !self.update_auto_at_start || !self.config().updates.check_automatically {
+                return self.update_status();
+            }
+            if let Some(done) = self.remembered_update() {
+                return done;
+            }
         }
         let Some(fetch) = self.opts().fetch.clone() else {
             let check = UpdateCheck::Unavailable {
@@ -693,6 +702,14 @@ mod tests {
             now() - ChronoDuration::days(3),
         );
         assert!(matches!(future.check, UpdateCheck::Unavailable { .. }));
+        let too_old = check_with(
+            TEST_FEED,
+            "0.0.1",
+            TEST_KEY,
+            None,
+            now() + ChronoDuration::days(31),
+        );
+        assert!(matches!(too_old.check, UpdateCheck::Unavailable { .. }));
     }
 
     #[test]
@@ -732,6 +749,49 @@ mod tests {
         ] {
             assert!(parse_version(bad).is_none(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn automatic_checks_only_follow_a_startup_check() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let fetch: crate::Fetcher = Arc::new(move |_url| {
+            counted.fetch_add(1, AtomicOrdering::SeqCst);
+            Err(anyhow::anyhow!("offline"))
+        });
+        let core = crate::Core::new(
+            loft_store::Store::open(&dir.path().join("db.sqlite")).unwrap(),
+            vec![Arc::new(loft_harness::fake::FakeHarness)],
+            crate::CoreOptions {
+                fetch: Some(fetch.clone()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(core.check_for_updates(true).await, UpdateCheck::NotChecked);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+        let _ = core.check_for_updates(false).await;
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+
+        let mut config = loft_config::Config::default();
+        config.updates.check_automatically = true;
+        let core = crate::Core::new(
+            loft_store::Store::open(&dir.path().join("db2.sqlite")).unwrap(),
+            vec![Arc::new(loft_harness::fake::FakeHarness)],
+            crate::CoreOptions {
+                config,
+                fetch: Some(fetch),
+                ..Default::default()
+            },
+        );
+        let first = core.check_for_updates(true).await;
+        assert!(matches!(first, UpdateCheck::Unavailable { .. }));
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(core.check_for_updates(true).await, first);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
     }
 
     #[test]
