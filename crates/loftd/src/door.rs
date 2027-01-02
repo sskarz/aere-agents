@@ -909,6 +909,31 @@ impl Engine for OnCore {
         .boxed()
     }
 
+    fn artifact_part(
+        &self,
+        id: Uuid,
+        version: u32,
+        file: String,
+        from: u64,
+        max_len: usize,
+    ) -> BoxFuture<'_, Result<Option<aere_door::ServedPart>, ErrorBody>> {
+        async move {
+            let found = self
+                .core
+                .device_artifact_part(id, version, file, from, max_len)
+                .await?;
+            Ok(
+                found.map(|(mime, total, data, stamp)| aere_door::ServedPart {
+                    mime,
+                    total,
+                    data,
+                    stamp,
+                }),
+            )
+        }
+        .boxed()
+    }
+
     fn work_here(&self) -> Option<WorkHere> {
         self.core.machine_work_here()
     }

@@ -240,6 +240,15 @@ impl ArtifactHost for Showing {
         method: String,
         address: String,
     ) -> Pin<Box<dyn Future<Output = Answer> + Send>> {
+        self.answer_with_range(method, address, None)
+    }
+
+    fn answer_with_range(
+        &self,
+        method: String,
+        address: String,
+        range: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Answer> + Send>> {
         let (core, shown) = (self.told.core.upgrade(), self.shown.clone());
         let given = self.live.as_ref().map(|live| live.given.clone());
         Box::pin(async move {
@@ -248,13 +257,18 @@ impl ArtifactHost for Showing {
             };
             let answer = core.on_shelf(move |all| {
                 let Some(given) = given else {
-                    return all.answer(&shown, &method, &address);
+                    return all.answer_range(&shown, &method, &address, range.as_deref());
                 };
                 let shows = all.shows(shown.artifact())?;
                 if address == shown.address() {
                     *lock(&given) = Some(shows);
                 }
-                all.answer(&shown.with_files_of(shows.0), &method, &address)
+                all.answer_range(
+                    &shown.with_files_of(shows.0),
+                    &method,
+                    &address,
+                    range.as_deref(),
+                )
             });
             answer.await.unwrap_or_else(|why| {
                 tracing::warn!(%why, "an artifact's page doesn't get a file");
@@ -406,6 +420,7 @@ pub(crate) fn kind_of(kind: Kind) -> ArtifactKind {
         Kind::Doc => ArtifactKind::Doc,
         Kind::Diagram => ArtifactKind::Diagram,
         Kind::Image => ArtifactKind::Image,
+        Kind::Video => ArtifactKind::Video,
     }
 }
 
@@ -417,6 +432,7 @@ fn from_tool(kind: ToolKind) -> Kind {
         ToolKind::Doc => Kind::Doc,
         ToolKind::Diagram => Kind::Diagram,
         ToolKind::Image => Kind::Image,
+        ToolKind::Video => Kind::Video,
     }
 }
 
@@ -428,6 +444,7 @@ fn to_tool(kind: Kind) -> ToolKind {
         Kind::Doc => ToolKind::Doc,
         Kind::Diagram => ToolKind::Diagram,
         Kind::Image => ToolKind::Image,
+        Kind::Video => ToolKind::Video,
     }
 }
 
@@ -439,6 +456,7 @@ fn format_of(format: Format) -> ArtifactFormat {
         Format::Mermaid => ArtifactFormat::Mermaid,
         Format::Svg => ArtifactFormat::Svg,
         Format::Image => ArtifactFormat::Image,
+        Format::Video => ArtifactFormat::Video,
         Format::Pdf => ArtifactFormat::Pdf,
         Format::Png => ArtifactFormat::Png,
         Format::Frames => ArtifactFormat::Frames,
@@ -514,9 +532,15 @@ fn versions(all: &Artifacts, artifact: &Artifact) -> Result<Vec<ArtifactVersion>
         let files = all.files(artifact.id, one.version)?.len();
         let formats = aere_artifacts::formats(artifact.kind, &one.entry, files);
         let is_picture = formats.contains(&Format::Image);
+        let is_video = formats.contains(&Format::Video);
         versions.push(ArtifactVersion {
             picture: if is_picture {
                 Format::Image.extension(&one.entry)
+            } else {
+                String::new()
+            },
+            video: if is_video {
+                Format::Video.extension(&one.entry)
             } else {
                 String::new()
             },
@@ -1412,6 +1436,8 @@ fn look(
                     Problem::Failed(format!("{artifact} lost the file of v{version}."))
                 })?);
                 words::Body::Picture(String::new())
+            } else if found.kind == Kind::Video && this.is_some() && name == entry {
+                words::Body::Binary
             } else {
                 let read = all.read_range(&found, Some(version), file.as_deref(), offset, limit)?;
                 // (Of a part it doesn't know what the person changed in the rest.)
@@ -2102,6 +2128,10 @@ impl Core {
         }
         for id in its {
             self.forgets_aside(id).await;
+            if let Some(place) = self.placed_artifacts() {
+                let dir = place.join(id.to_string());
+                let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await;
+            }
         }
     }
 
@@ -2366,6 +2396,12 @@ impl Core {
             return Ok(Response::ArtifactCopy { text: None, png });
         }
         let (id, kind) = (artifact.id, artifact.kind);
+        if kind == Kind::Video {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "Videos can’t be copied to the clipboard. Save it instead.",
+            ));
+        }
         let payload = self.for_person(move |all| all.payload(id, version)).await?;
         let (mut text, mut png) = (None, None);
         if kind == Kind::Image {
@@ -2405,6 +2441,45 @@ impl Core {
     ) -> CoreResult<Response> {
         let (artifact, version) = self.settled(id, version).await?;
         let (of, kind) = (artifact.id, artifact.kind);
+        let place = self.placed_artifacts().ok_or_else(isnt_there)?;
+        // One of each artifact; videos stay immutable per version so concurrent viewers never collide.
+        let _one_at_a_time = self.shelf.placing.lock().await;
+        if kind == Kind::Video {
+            let entry = self
+                .for_person(move |all| {
+                    let versions = all.versions(of)?;
+                    Ok(versions
+                        .into_iter()
+                        .find(|one| one.version == version)
+                        .map(|one| one.entry))
+                })
+                .await?
+                .ok_or_else(isnt_there)?;
+            let name = aere_artifacts::file_name(&artifact.title, &Format::Video.extension(&entry));
+            let to = tokio::task::spawn_blocking(move || {
+                loft_config::private_dir(&place)?;
+                let artifact_dir = place.join(of.to_string());
+                loft_config::private_dir(&artifact_dir)?;
+                let version_dir = artifact_dir.join(format!("v{version}"));
+                loft_config::private_dir(&version_dir)?;
+                Ok::<_, std::io::Error>(version_dir.join(name))
+            })
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
+            let text = to.to_string_lossy().into_owned();
+            let exists = tokio::task::spawn_blocking({
+                let to = to.clone();
+                move || to.is_file()
+            })
+            .await
+            .map_err(internal)?;
+            if !exists {
+                self.save_artifact(id, version, ArtifactFormat::Video, None, to)
+                    .await?;
+            }
+            return Ok(Response::Text { text });
+        }
         let payload = self.for_person(move |all| all.payload(of, version)).await?;
         // Its own form is the first. (A design is its pages.)
         let mut form = aere_artifacts::formats(kind, payload.entry(), payload.files().len());
@@ -2414,9 +2489,6 @@ impl Core {
             Format::Folder => aere_artifacts::folder_name(&artifact.title),
             _ => aere_artifacts::file_name(&artifact.title, &form.extension(payload.entry())),
         };
-        let place = self.placed_artifacts().ok_or_else(isnt_there)?;
-        // One of each artifact.
-        let _one_at_a_time = self.shelf.placing.lock().await;
         let place = tokio::task::spawn_blocking(move || {
             loft_config::private_dir(&place)?;
             let place = place.join(of.to_string());

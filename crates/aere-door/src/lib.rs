@@ -77,7 +77,7 @@ pub use door::{
 pub use engine::{
     Beginning, Change, Engine, GuestBrowser, GuestChat, Made, MadeThing, MadeVersion, NewChat,
     NewKey, NewProject, NewShell, NotKept, Read, Screen, ScreenCapture, ScreenShareInfo,
-    ServedFile, Shell, ShellChange, Shells, Usual, UsualChange,
+    ServedFile, ServedPart, Shell, ShellChange, Shells, Usual, UsualChange,
 };
 pub use host::Machine;
 pub use host_screen::HostScreen;

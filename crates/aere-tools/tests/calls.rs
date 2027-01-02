@@ -1122,12 +1122,43 @@ fn an_artifact_is_made() {
             skip_spec_reason: None,
         },
     );
+    reads(
+        CHAT,
+        "create_artifact",
+        json!({"title": "Demo", "kind": "video", "path": "out/demo.mp4"}),
+        Call::CreateArtifact {
+            title: "Demo".to_owned(),
+            kind: ArtifactKind::Video,
+            summary: String::new(),
+            content: Some(Content::Path("out/demo.mp4".to_owned())),
+            open: false,
+            based_on: None,
+            skip_spec_reason: None,
+        },
+    );
+    reads(
+        CHAT,
+        "create_artifact",
+        json!({"title": "Demo copy", "kind": "video", "based_on": "a1"}),
+        Call::CreateArtifact {
+            title: "Demo copy".to_owned(),
+            kind: ArtifactKind::Video,
+            summary: String::new(),
+            content: None,
+            open: false,
+            based_on: Some(aere_tools::BasedOn {
+                artifact: ArtifactId(1),
+                version: None,
+            }),
+            skip_spec_reason: None,
+        },
+    );
     let create = |arguments: Value, words: &str| refuses(CHAT, "create_artifact", arguments, words);
     create(
         json!({"kind": "doc", "content": "x"}),
         "create_artifact needs title.",
     );
-    let kinds = "kind must be page, design, slides, doc, diagram or image.";
+    let kinds = "kind must be page, design, slides, doc, diagram, image or video.";
     create(json!({"title": "A", "content": "x"}), kinds);
     create(json!({"title": "A", "kind": "exe", "content": "x"}), kinds);
     let content = "Give content (the text) or path (a file or folder in your working folder).";
@@ -1143,6 +1174,10 @@ fn an_artifact_is_made() {
     create(
         json!({"title": "A", "kind": "image", "content": "iVBOR"}),
         "An image needs path (a PNG, JPEG, WebP or GIF file), not content.",
+    );
+    create(
+        json!({"title": "A", "kind": "video", "content": "ftypisom"}),
+        "A video needs path (an MP4, MOV or WebM file), not content.",
     );
     create(
         json!({"title": "A", "kind": "doc", "path": "a\u{0}b"}),

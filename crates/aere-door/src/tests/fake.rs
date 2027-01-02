@@ -1091,6 +1091,7 @@ impl State {
                 at_ms: one.at_ms,
                 formats: Vec::new(),
                 picture: String::new(),
+                video: String::new(),
             })
             .collect();
         let comments = thing

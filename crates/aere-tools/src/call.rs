@@ -816,7 +816,7 @@ fn create(given: &mut Fields) -> Result<Call, Refusal> {
     let kind = given.word("kind")?.as_deref().and_then(ArtifactKind::named);
     let Some(kind) = kind else {
         return Err(Refusal::new(
-            "kind must be page, design, slides, doc, diagram or image.",
+            "kind must be page, design, slides, doc, diagram, image or video.",
         ));
     };
     let based_on = given
@@ -832,6 +832,11 @@ fn create(given: &mut Fields) -> Result<Call, Refusal> {
     if kind == ArtifactKind::Image && matches!(content, Some(Content::Text(_))) {
         return Err(Refusal::new(
             "An image needs path (a PNG, JPEG, WebP or GIF file), not content.",
+        ));
+    }
+    if kind == ArtifactKind::Video && matches!(content, Some(Content::Text(_))) {
+        return Err(Refusal::new(
+            "A video needs path (an MP4, MOV or WebM file), not content.",
         ));
     }
     Ok(Call::CreateArtifact {

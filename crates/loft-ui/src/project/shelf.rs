@@ -2,7 +2,7 @@
 //! What the project's agents made, on top of its threads: a line of cards that goes sideways, the last changed first, and "All" for the whole of
 //! it in the list's place. It is one row of the Threads tab's list and goes with it.
 
-use super::artifacts::{kind_icon, kind_name, title};
+use super::artifacts::{kind_icon, kind_name, title, video_play_badge};
 use super::list::ago;
 use super::search::{Filter, Query, fold};
 use super::thread_row::{Colors, PADDING, chevron, heading_words, marked};
@@ -19,7 +19,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, img, point,
     prelude::FluentBuilder as _, px, size,
 };
-use loft_protocol::{ArtifactId, ArtifactInfo, ThreadId};
+use loft_protocol::{ArtifactId, ArtifactInfo, ArtifactKind, ThreadId};
 use std::rc::Rc;
 
 /// Where a name is typed over.
@@ -419,6 +419,7 @@ impl ThreadsView {
             .hover(|d| d.border_color(p.muted_foreground))
             .child(
                 div()
+                    .relative()
                     .h(px(PICTURE))
                     .w_full()
                     .border_b_1()
@@ -431,8 +432,13 @@ impl ThreadsView {
                     .overflow_hidden()
                     .rounded_t(px(11.))
                     .map(|d| match picture {
-                        Some(picture) => {
-                            d.child(img(picture).size_full().object_fit(ObjectFit::Cover))
+                        Some(picture) => d
+                            .child(img(picture).size_full().object_fit(ObjectFit::Cover))
+                            .when(artifact.kind == ArtifactKind::Video, |d| {
+                                d.child(video_play_badge(30.))
+                            }),
+                        None if artifact.kind == ArtifactKind::Video => {
+                            d.child(video_play_badge(30.))
                         }
                         None => d.child(Icon::new(kind_icon(artifact.kind)).size(px(28.))),
                     }),

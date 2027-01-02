@@ -120,6 +120,37 @@ impl ArtifactView {
     }
 
     pub(super) fn toggle_comments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_video() {
+            if self.comments.draft.is_none()
+                && let Some(version) = self.version()
+            {
+                self.comments.is_on = true;
+                self.link = None;
+                let spot = ArtifactSpot {
+                    anchor: serde_json::json!({ "what": "video" }),
+                    place: "On the video".to_owned(),
+                    rects: Vec::new(),
+                };
+                self.write(
+                    Some(spot),
+                    None,
+                    version,
+                    "On the video".to_owned(),
+                    "",
+                    window,
+                    cx,
+                );
+                return;
+            }
+            if !self.comments.has_unsaved(cx) {
+                self.comments.draft = None;
+                self.comments.is_on = false;
+                cx.notify();
+            } else {
+                self.goes_to_unsaved(window, cx);
+            }
+            return;
+        }
         self.comments.is_on = !self.comments.is_on;
         if self.comments.is_on {
             self.link = None;
@@ -870,7 +901,11 @@ impl ArtifactView {
             let to = to.map_or_else(String::new, |to| format!(" to {to}"));
             format!("{} sent{to} · done when it’s updated", counted(sent.len()))
         } else if self.comments.is_on && self.comments.draft.is_none() {
-            "Click anything here, or select words, to comment on it.".into()
+            if self.is_video() {
+                "Add a comment on this video.".into()
+            } else {
+                "Click anything here, or select words, to comment on it.".into()
+            }
         } else {
             return None;
         };

@@ -169,7 +169,7 @@ pub struct Artifact {
     pub state: ArtifactState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// "page", "doc", "diagram" or "image".
+    /// "page", "design", "slides", "doc", "diagram", "image" or "video".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     /// The newest.
@@ -255,7 +255,7 @@ pub struct ArtifactItem {
     /// "a4" is 4.
     pub number: i64,
     pub title: String,
-    /// "page", "doc", "diagram" or "image".
+    /// "page", "design", "slides", "doc", "diagram", "image" or "video".
     pub kind: String,
     /// The newest.
     pub version: i64,

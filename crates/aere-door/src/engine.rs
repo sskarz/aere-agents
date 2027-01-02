@@ -206,6 +206,22 @@ pub trait Engine: Send + Sync + 'static {
         file: String,
     ) -> BoxFuture<'_, Result<Option<ServedFile>, ErrorBody>>;
 
+    /// A bounded slice of a version's file starting at `from`, up to `max_len` bytes, without reading the whole blob.
+    fn artifact_part(
+        &self,
+        id: Uuid,
+        version: u32,
+        file: String,
+        from: u64,
+        max_len: usize,
+    ) -> BoxFuture<'_, Result<Option<ServedPart>, ErrorBody>> {
+        async move {
+            let whole = self.artifact_file(id, version, file).await?;
+            Ok(whole.map(|file| crate::artifacts::slice_whole(file, from, max_len)))
+        }
+        .boxed()
+    }
+
     /// What the person's other machines are told about agents that work on this one. `None`: it can't be done here.
     fn work_here(&self) -> Option<WorkHere>;
 
@@ -699,6 +715,17 @@ pub struct MadeVersion {
 pub struct ServedFile {
     /// "text/html"
     pub mime: String,
+    pub data: Arc<[u8]>,
+    /// Of the version it is.
+    pub stamp: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ServedPart {
+    /// "video/mp4"
+    pub mime: String,
+    /// Full byte length of the file.
+    pub total: u64,
     pub data: Arc<[u8]>,
     /// Of the version it is.
     pub stamp: String,

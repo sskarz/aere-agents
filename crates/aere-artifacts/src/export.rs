@@ -21,6 +21,8 @@ pub enum Format {
     Svg,
     /// The picture as it was made.
     Image,
+    /// The video as it was made.
+    Video,
     // Made from the view (a PNG of an artifact that is a PNG is its own file).
     Pdf,
     Png,
@@ -41,6 +43,7 @@ impl Format {
             Self::Mermaid => "Mermaid",
             Self::Svg => "SVG",
             Self::Image => "Original Image",
+            Self::Video => "Video",
             Self::Pdf => "PDF",
             Self::Png => "PNG",
             Self::Frames if kind == Kind::Slides => "PNG, All Slides",
@@ -56,7 +59,7 @@ impl Format {
             Self::Html => "html".into(),
             Self::Markdown => "md".into(),
             Self::Folder | Self::Frames => String::new(),
-            Self::Mermaid | Self::Svg | Self::Image => extension(entry),
+            Self::Mermaid | Self::Svg | Self::Image | Self::Video => extension(entry),
             Self::Pdf => "pdf".into(),
             Self::Png => "png".into(),
             Self::Zip => "zip".into(),
@@ -94,6 +97,7 @@ pub fn formats(kind: Kind, entry: &str, files: usize) -> Vec<Format> {
         Kind::Diagram => Format::Mermaid,
         Kind::Image if extension(entry) == "png" => return vec![Format::Png],
         Kind::Image => return vec![Format::Image, Format::Png],
+        Kind::Video => return vec![Format::Video],
     };
     vec![own, Format::Pdf, Format::Png]
 }
@@ -107,6 +111,7 @@ pub fn copy_title(kind: Kind, entry: &str) -> &'static str {
         Kind::Diagram if extension(entry) == "svg" => "Copy SVG",
         Kind::Diagram => "Copy Mermaid",
         Kind::Image => "Copy Image",
+        Kind::Video => "Copy Video",
     }
 }
 
@@ -305,7 +310,7 @@ mod tests {
     #[test]
     fn what_each_kind_can_be_saved_as() {
         use Format::{
-            Folder, Frames, Html, Image, Markdown, Mermaid, Pdf, Png, PowerPoint, Svg, Zip,
+            Folder, Frames, Html, Image, Markdown, Mermaid, Pdf, Png, PowerPoint, Svg, Video, Zip,
         };
         for (kind, entry, files, expected, copied) in [
             (
@@ -359,11 +364,19 @@ mod tests {
             ),
             (Kind::Image, "image.png", 1, vec![Png], "Copy Image"),
             (Kind::Image, "image.jpg", 1, vec![Image, Png], "Copy Image"),
+            (Kind::Video, "video.mp4", 1, vec![Video], "Copy Video"),
+            (Kind::Video, "video.mov", 1, vec![Video], "Copy Video"),
+            (Kind::Video, "video.webm", 1, vec![Video], "Copy Video"),
         ] {
             assert_eq!(formats(kind, entry, files), expected);
             assert_eq!(copy_title(kind, entry), copied);
         }
         assert_eq!(PowerPoint.extension("design.json"), "pptx");
+        assert_eq!(Video.title(Kind::Video), "Video");
+        assert_eq!(
+            ["video.mp4", "video.mov", "video.webm"].map(|entry| Video.extension(entry)),
+            ["mp4", "mov", "webm"]
+        );
         assert_eq!(
             [Mermaid, Svg, Image].map(|format| format.extension("a.webp")),
             ["webp", "webp", "webp"]

@@ -15,7 +15,7 @@ icu_normalizer = { workspace = true }
 icu_properties = { workspace = true }
 loft-config = { workspace = true }
 percent-encoding = { workspace = true }
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, features = ["blob"] }
 serde_json = { workspace = true }
 unicode-segmentation = { workspace = true }
 uuid = { workspace = true }

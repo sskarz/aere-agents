@@ -24,16 +24,19 @@ pub enum Kind {
     Diagram,
     /// PNG, JPEG, WebP or GIF.
     Image,
+    /// MP4, MOV or WebM.
+    Video,
 }
 
 impl Kind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Page,
         Self::Design,
         Self::Slides,
         Self::Doc,
         Self::Diagram,
         Self::Image,
+        Self::Video,
     ];
 
     /// "page"
@@ -45,6 +48,7 @@ impl Kind {
             Self::Doc => "doc",
             Self::Diagram => "diagram",
             Self::Image => "image",
+            Self::Video => "video",
         }
     }
 
@@ -119,6 +123,11 @@ impl Payload {
             Kind::Image => {
                 return Problem::refused(
                     "An image needs path (a PNG, JPEG, WebP or GIF file), not content.",
+                );
+            }
+            Kind::Video => {
+                return Problem::refused(
+                    "A video needs path (an MP4, MOV or WebM file), not content.",
                 );
             }
         };
@@ -222,8 +231,8 @@ impl Payload {
                     shown_name(name)
                 ));
             }
-            if data.len() > file_limit(name) {
-                return Problem::refused(over_file_limit(name));
+            if data.len() > file_limit_for(kind, name) {
+                return Problem::refused(over_file_limit_for(kind, name));
             }
         }
         if matches!(kind, Kind::Doc | Kind::Diagram)
@@ -238,7 +247,9 @@ impl Payload {
             ));
         }
         // (PowerShell writes it with ">". A page in it would be shown as its text.)
-        if kind != Kind::Image && files.get(&entry).is_some_and(|data| is_wide(data)) {
+        if !matches!(kind, Kind::Image | Kind::Video)
+            && files.get(&entry).is_some_and(|data| is_wide(data))
+        {
             return Problem::refused(format!(
                 "{} is UTF-16 text. Save it as UTF-8.",
                 shown_name(&entry)
@@ -273,8 +284,12 @@ impl Payload {
             widthless: Vec::new(),
             diagnostics,
         };
-        if payload.bytes() > limits::VERSION_BYTES {
-            return Problem::refused("Over 25 MB, the limit for one version.");
+        if payload.bytes() > version_limit(kind) {
+            return Problem::refused(if kind == Kind::Video {
+                "Over 50 MB, the limit for one video version."
+            } else {
+                "Over 25 MB, the limit for one version."
+            });
         }
         if !payload.files.contains_key(&payload.entry) {
             return Problem::refused(format!("{} is missing.", shown_name(&payload.entry)));
@@ -402,6 +417,11 @@ impl Payload {
                 merged.extend(incoming.files.clone());
                 Self::checked(kind, incoming.entry().to_owned(), merged)
             }
+            Kind::Video => {
+                merged.retain(|name, _| !name.starts_with("video."));
+                merged.extend(incoming.files.clone());
+                Self::checked(kind, incoming.entry().to_owned(), merged)
+            }
             Kind::Diagram => {
                 for name in ["diagram.mmd", "diagram.svg"] {
                     if incoming.entry() != name {
@@ -452,7 +472,7 @@ impl Payload {
     /// A folder handed over on top of a base: only the files in the folder are replaced or added.
     pub(crate) fn overlay_folder(base: &Self, incoming: &Files) -> Result<Self, Problem> {
         let kind = base.kind;
-        if matches!(kind, Kind::Image | Kind::Diagram) {
+        if matches!(kind, Kind::Image | Kind::Video | Kind::Diagram) {
             return Problem::refused(format!(
                 "A {} is one file: pass the file's path, not a folder.",
                 kind.name()
@@ -493,11 +513,35 @@ pub(crate) fn file_limit(name: &str) -> usize {
     }
 }
 
+pub(crate) fn file_limit_for(kind: Kind, name: &str) -> usize {
+    if kind == Kind::Video {
+        limits::VIDEO_BYTES
+    } else {
+        file_limit(name)
+    }
+}
+
+pub(crate) fn version_limit(kind: Kind) -> usize {
+    if kind == Kind::Video {
+        limits::VIDEO_BYTES
+    } else {
+        limits::VERSION_BYTES
+    }
+}
+
 pub(crate) fn over_file_limit(name: &str) -> String {
     format!(
         "{} is over the limit for one file (20 MB, SVG 2 MB).",
         shown_name(name)
     )
+}
+
+pub(crate) fn over_file_limit_for(kind: Kind, name: &str) -> String {
+    if kind == Kind::Video {
+        format!("{} is over the 50 MB limit for a video.", shown_name(name))
+    } else {
+        over_file_limit(name)
+    }
 }
 
 /// A file's name with its folders, as Aere stores and serves it: never a way up or out, nothing that doesn't show, and no part that begins
@@ -911,6 +955,22 @@ mod tests {
             assert!(refusal(text(kind, limits::TEXT_BYTES + 1)).contains("is over 2 MB"));
         }
         assert!(text(Kind::Page, limits::TEXT_BYTES + 1).is_ok());
+    }
+
+    #[test]
+    fn video_payload_rules_and_limits() {
+        assert!(refusal(Payload::from_content("x", Kind::Video)).contains("not content"));
+        let mp4 = Payload::single(Kind::Video, "video.mp4", vec![0; 16]).unwrap();
+        let mov = Payload::single(Kind::Video, "video.mov", vec![1; 16]).unwrap();
+        let overlaid = Payload::overlay_payload(&mp4, &mov).unwrap();
+        assert_eq!(overlaid.entry(), "video.mov");
+        assert_eq!(overlaid.files().len(), 1);
+        assert!(refusal(Payload::overlay_folder(&mp4, mov.files())).contains("not a folder"));
+        // Video allows >25 MB (up to 50 MB) and refuses >50 MB.
+        let big = Payload::single(Kind::Video, "video.mp4", vec![0; limits::VERSION_BYTES + 1]);
+        assert!(big.is_ok());
+        let too_big = Payload::single(Kind::Video, "video.mp4", vec![0; limits::VIDEO_BYTES + 1]);
+        assert!(refusal(too_big).contains("50 MB"));
     }
 
     #[test]

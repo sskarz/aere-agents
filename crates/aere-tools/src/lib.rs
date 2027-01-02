@@ -135,16 +135,18 @@ pub enum ArtifactKind {
     Doc,
     Diagram,
     Image,
+    Video,
 }
 
 impl ArtifactKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Page,
         Self::Design,
         Self::Slides,
         Self::Doc,
         Self::Diagram,
         Self::Image,
+        Self::Video,
     ];
 
     pub fn name(self) -> &'static str {
@@ -155,6 +157,7 @@ impl ArtifactKind {
             Self::Doc => "doc",
             Self::Diagram => "diagram",
             Self::Image => "image",
+            Self::Video => "video",
         }
     }
 

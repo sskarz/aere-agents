@@ -1269,6 +1269,13 @@ fn an_artifact_is_read() {
         json["content"][1],
         json!({"type": "image", "data": "iVBOR", "mimeType": "image/png"})
     );
+    let binary = artifacts::read(read(Body::Binary), NONCE);
+    assert_eq!(binary.text, format!("{head}{about}"));
+    assert!(binary.picture.is_none());
+    assert_eq!(
+        Refusal::from(artifacts::Problem::IsVideo(ArtifactId(4))).0,
+        "a4 is a video; replace it with update_artifact and path."
+    );
     let long = artifacts::read(read(words("Hi", 0, 60_000, 60_001)), NONCE).text;
     assert!(
         long.contains("Hi\n… chars 0..60000 of 60001; pass offset: 60000 for more\n</untrusted"),

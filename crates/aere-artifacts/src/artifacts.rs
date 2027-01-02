@@ -325,6 +325,39 @@ pub(crate) fn file_of(
         .optional()?)
 }
 
+/// Total byte length and bounded slice `[offset .. offset + len]` of one stored file via SQLite
+/// incremental BLOB I/O (`sqlite3_blob_open` + `read_at`), never materializing the whole blob.
+pub(crate) fn file_slice(
+    db: &Connection,
+    id: Uuid,
+    version: u32,
+    name: &str,
+    offset: u64,
+    len: usize,
+) -> Result<Option<(u64, Vec<u8>)>, Problem> {
+    let sql = "SELECT rowid FROM files WHERE artifact = ?1 AND version = ?2 AND name = ?3";
+    let Some(rowid): Option<i64> = db
+        .prepare_cached(sql)?
+        .query_row(params![id.to_string(), version, name], |row| row.get(0))
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let blob = db.blob_open(rusqlite::MAIN_DB, "files", "data", rowid, true)?;
+    let total = blob.len();
+    let Some(start) = usize::try_from(offset).ok().filter(|&at| at < total) else {
+        return Ok(Some((total as u64, Vec::new())));
+    };
+    let want = (total - start).min(len);
+    if want == 0 {
+        return Ok(Some((total as u64, Vec::new())));
+    }
+    let mut buf = vec![0u8; want];
+    let read = blob.read_at(&mut buf, start)?;
+    buf.truncate(read);
+    Ok(Some((total as u64, buf)))
+}
+
 /// The name of a version's file that `name` means: that very one, or else the only one that the disk of a Mac or of Windows takes for the
 /// same (other capitals, an accent written another way). There the agent's page worked.
 pub(crate) fn name_of(
@@ -1140,11 +1173,20 @@ impl Artifacts {
     ) -> Result<Saved, Problem> {
         self.by_hands(by, |all, hands| {
             all.change(id, by, now, |db, artifact| {
-                if artifact.kind == Kind::Image {
-                    return Err(Problem::Slip(format!(
-                        "{} is an image; replace it with update_artifact and path.",
-                        artifact.handle()
-                    )));
+                match artifact.kind {
+                    Kind::Image => {
+                        return Err(Problem::Slip(format!(
+                            "{} is an image; replace it with update_artifact and path.",
+                            artifact.handle()
+                        )));
+                    }
+                    Kind::Video => {
+                        return Err(Problem::Slip(format!(
+                            "{} is a video; replace it with update_artifact and path.",
+                            artifact.handle()
+                        )));
+                    }
+                    Kind::Page | Kind::Design | Kind::Slides | Kind::Doc | Kind::Diagram => {}
                 }
                 let latest = payload_of(db, artifact, artifact.latest)?
                     .ok_or_else(|| files_missing(artifact))?;

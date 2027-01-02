@@ -19,7 +19,7 @@ use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use uuid::Uuid;
 
 use crate::chat::wire_id;
-use crate::engine::{Engine, MadeThing, ServedFile};
+use crate::engine::{Engine, MadeThing, ServedFile, ServedPart};
 use crate::jobs::{CANT_DO, Problem};
 use crate::text::one_line;
 
@@ -115,6 +115,7 @@ pub(crate) fn kind(kind: ArtifactKind) -> &'static str {
         ArtifactKind::Doc => "doc",
         ArtifactKind::Diagram => "diagram",
         ArtifactKind::Image => "image",
+        ArtifactKind::Video => "video",
     }
 }
 
@@ -217,6 +218,9 @@ async fn give(
     else {
         return missing();
     };
+    if thing.kind == ArtifactKind::Video {
+        return give_part(engine, id, version, &stamp, part, from as u64).await;
+    }
     let key = (id, version, part.file.clone(), stamp.clone());
     let known = lock(served).get(&key, now);
     let file = match known {
@@ -277,6 +281,70 @@ async fn give(
     Ok(Artifact {
         part: Some(part),
         stamp: Some(file.stamp),
+        ..Artifact::new(ArtifactState::Here)
+    })
+}
+
+/// Slice a whole [`ServedFile`] into one bounded [`ServedPart`] for engines that only implement `artifact_file`.
+pub(crate) fn slice_whole(whole: ServedFile, from: u64, max_len: usize) -> ServedPart {
+    let total = whole.data.len() as u64;
+    let data = usize::try_from(from)
+        .ok()
+        .and_then(|start| whole.data.get(start..))
+        .map(|rest| rest[..rest.len().min(max_len)].to_vec())
+        .unwrap_or_default();
+    ServedPart {
+        mime: whole.mime,
+        total,
+        data: Arc::from(data),
+        stamp: whole.stamp,
+    }
+}
+
+/// Serve one bounded slice of a video artifact directly from storage without caching or reading the whole file.
+async fn give_part(
+    engine: &dyn Engine,
+    id: Uuid,
+    version: u32,
+    stamp: &str,
+    part: &ArtifactAskPart,
+    from: u64,
+) -> Result<Artifact, ErrorBody> {
+    let missing = || Ok(Artifact::new(ArtifactState::Missing));
+    let Some(slice) = engine
+        .artifact_part(id, version, part.file.clone(), from, MAX_PART_BYTES)
+        .await?
+    else {
+        return match engine.artifact(id).await? {
+            None => Ok(Artifact::new(ArtifactState::Gone)),
+            Some(current) => {
+                let is_still = current
+                    .versions
+                    .iter()
+                    .any(|one| one.version == version && one.stamp == stamp);
+                if !is_still {
+                    Ok(Artifact::new(ArtifactState::Later))
+                } else {
+                    missing()
+                }
+            }
+        };
+    };
+    if slice.stamp != stamp {
+        return Ok(Artifact::new(ArtifactState::Later));
+    }
+    if from > slice.total {
+        return missing();
+    }
+    let part = ArtifactPart {
+        from: part.from,
+        total: slice.total as i64,
+        kind: slice.mime,
+        data: Bytes(slice.data.to_vec()),
+    };
+    Ok(Artifact {
+        part: Some(part),
+        stamp: Some(slice.stamp),
         ..Artifact::new(ArtifactState::Here)
     })
 }

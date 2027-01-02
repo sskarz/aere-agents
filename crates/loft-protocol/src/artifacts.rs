@@ -21,6 +21,7 @@ pub enum ArtifactKind {
     Doc,
     Diagram,
     Image,
+    Video,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -80,6 +81,10 @@ pub struct ArtifactVersion {
     /// saved as one ([`ArtifactFormat::Image`]).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub picture: String,
+    /// Which kind of video it is, as its file ends ("mp4", "mov", "webm"),
+    /// where it can be saved as one ([`ArtifactFormat::Video`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub video: String,
 }
 
 /// A way to save a version (`Request::SaveArtifact`).
@@ -94,6 +99,8 @@ pub enum ArtifactFormat {
     Svg,
     /// The picture as it was made.
     Image,
+    /// The video as it was made.
+    Video,
     Pdf,
     Png,
     /// A PNG of each of a design's frames, or of the slides, in a new folder.

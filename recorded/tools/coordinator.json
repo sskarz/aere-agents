@@ -388,7 +388,7 @@
         "openWorldHint" : false,
         "readOnlyHint" : false
       },
-      "description" : "Save something for the person to keep: design (HTML mockups/pages on canvas), slides, doc (Markdown), diagram (Mermaid/SVG) or image. Give `content` or `path` (inside your working folder), not both, or `based_on` (e.g. a13 or a13@v2) to copy/overlay; never for code changes. Details in aere-artifacts skill.",
+      "description" : "Save something for the person to keep: design (HTML mockups/pages on canvas), slides, doc (Markdown), diagram (Mermaid/SVG), image or video. Give `content` or `path` (inside your working folder), not both, or `based_on` (e.g. a13 or a13@v2) to copy/overlay; never for code changes. Details in aere-artifacts skill.",
       "inputSchema" : {
         "properties" : {
           "based_on" : {
@@ -396,7 +396,7 @@
             "type" : "string"
           },
           "content" : {
-            "description" : "Not for images.",
+            "description" : "Not for images or videos.",
             "type" : "string"
           },
           "kind" : {
@@ -406,7 +406,8 @@
               "slides",
               "doc",
               "diagram",
-              "image"
+              "image",
+              "video"
             ],
             "type" : "string"
           },

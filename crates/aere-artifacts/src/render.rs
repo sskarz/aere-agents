@@ -65,6 +65,26 @@ pub(crate) fn encoded(path: &str) -> String {
 
 /// Aere's view of an artifact whose own file `entry` holds `data`. A page's is the page itself.
 pub fn view_html(kind: Kind, entry: &str, data: &[u8]) -> String {
+    if kind == Kind::Video {
+        return document(
+            &format!(
+                "<video class=\"video\" controls playsinline preload=\"metadata\" src=\"{}\"></video>",
+                escape(&encoded(entry))
+            ),
+            "video",
+            "",
+        );
+    }
+    if kind == Kind::Image {
+        return document(
+            &format!(
+                "<img class=\"picture\" alt=\"\" src=\"{}\">",
+                escape(&encoded(entry))
+            ),
+            "picture",
+            "",
+        );
+    }
     let text = text_of(data);
     let text = &*text;
     match kind {
@@ -84,7 +104,7 @@ pub fn view_html(kind: Kind, entry: &str, data: &[u8]) -> String {
         Kind::Diagram if extension(entry) != "svg" => {
             document(&mermaid_html(text, ""), "diagram", "")
         }
-        Kind::Diagram | Kind::Image => document(
+        Kind::Diagram | Kind::Image | Kind::Video => document(
             &format!(
                 "<img class=\"picture\" alt=\"\" src=\"{}\">",
                 escape(&encoded(entry))
@@ -1002,6 +1022,14 @@ mod tests {
         }
         let picture = view_html(Kind::Image, "image.png", b"\x89PNG");
         assert!(picture.contains("<img class=\"picture\" alt=\"\" src=\"image.png\">"));
+        let video = view_html(Kind::Video, "video.mp4", b"\x00\x00\x00\x10ftypisom");
+        assert!(video.contains("<body class=\"video\">"), "{video}");
+        assert!(
+            video.contains(
+                "<video class=\"video\" controls playsinline preload=\"metadata\" src=\"video.mp4\"></video>"
+            ),
+            "{video}"
+        );
         assert!(view_html(Kind::Diagram, "diagram.svg", b"<svg/>").contains("src=\"diagram.svg\""));
         assert_eq!(view_html(Kind::Page, "index.html", b"<p>"), "<p>");
     }

@@ -17,9 +17,11 @@ use cap_std::fs::{Dir, OpenOptions};
 use crate::design::DESIGN_FILE;
 use crate::limits;
 use crate::payload::{
-    Kind, Payload, extension, file_limit, image_type, is_safe_name, over_file_limit,
+    Kind, Payload, extension, file_limit, file_limit_for, image_type, is_safe_name,
+    over_file_limit, over_file_limit_for,
 };
 use crate::problem::Problem;
+use crate::video::video_type;
 use crate::words::shown_name;
 
 /// Never part of an artifact, whatever is in them. Names that begin with a dot aren't either.
@@ -264,13 +266,13 @@ impl<'a> Reach<'a> {
         let mut left = limits::VERSION_BYTES;
         for found in walk.found {
             let data = match &found.link {
-                None => bytes(dir, Path::new(&found.name), &found.name, found.limit)?,
+                None => bytes(dir, Path::new(&found.name), &found.name, found.limit, None)?,
                 Some(target) => {
                     let root = self.open_root(target)?;
                     let inside = target
                         .strip_prefix(root.place)
                         .map_err(|_| self.outside())?;
-                    bytes(&root.dir, inside, &found.name, found.limit)?
+                    bytes(&root.dir, inside, &found.name, found.limit, None)?
                 }
             };
             left = left.checked_sub(data.len()).ok_or_else(folder_too_big)?;
@@ -290,7 +292,7 @@ impl<'a> Reach<'a> {
             Kind::Page => "index.html",
             Kind::Design | Kind::Slides => DESIGN_FILE,
             Kind::Doc => "doc.md",
-            Kind::Diagram | Kind::Image => {
+            Kind::Diagram | Kind::Image | Kind::Video => {
                 return Problem::refused(format!(
                     "A {} is one file: pass its path, not a folder.",
                     kind.name()
@@ -477,7 +479,7 @@ fn file(root: &Dir, inside: &Path, name: &str, kind: Kind) -> Result<Payload, Pr
         if !allowed.is_empty() && !allowed.contains(&extension.as_str()) {
             return Problem::refused(words);
         }
-        bytes(root, inside, name, file_limit(name))
+        bytes(root, inside, name, file_limit_for(kind, name), Some(kind))
     };
     match kind {
         Kind::Page => {
@@ -527,6 +529,13 @@ fn file(root: &Dir, inside: &Path, name: &str, kind: Kind) -> Result<Payload, Pr
                 None => Problem::refused("An image must be a PNG, JPEG, WebP or GIF file."),
             }
         }
+        Kind::Video => {
+            let data = data("", &[])?;
+            match video_type(&data) {
+                Some(found) => Payload::single(kind, &format!("video.{found}"), data),
+                None => Problem::refused("A video must be an MP4, MOV or WebM file."),
+            }
+        }
     }
 }
 
@@ -551,7 +560,17 @@ fn has_link(root: &Dir, inside: &Path) -> bool {
 }
 
 /// All of the file `inside` the open folder `root`: a plain file, not a link, nowhere else, and at most `limit` bytes.
-fn bytes(root: &Dir, inside: &Path, name: &str, limit: usize) -> Result<Vec<u8>, Problem> {
+fn bytes(
+    root: &Dir,
+    inside: &Path,
+    name: &str,
+    limit: usize,
+    kind: Option<Kind>,
+) -> Result<Vec<u8>, Problem> {
+    let too_big = || match kind {
+        Some(kind) => over_file_limit_for(kind, name),
+        None => over_file_limit(name),
+    };
     let mut options = OpenOptions::new();
     // (Not blocking: opening a pipe that nobody writes to would wait for ever.)
     options.read(true).follow(FollowSymlinks::No).nonblock(true);
@@ -585,7 +604,7 @@ fn bytes(root: &Dir, inside: &Path, name: &str, limit: usize) -> Result<Vec<u8>,
         ));
     }
     if facts.len() > limit as u64 {
-        return Problem::refused(over_file_limit(name));
+        return Problem::refused(too_big());
     }
     let mut data = Vec::new();
     // (It may grow meanwhile, or be one that has no end.)
@@ -594,7 +613,7 @@ fn bytes(root: &Dir, inside: &Path, name: &str, limit: usize) -> Result<Vec<u8>,
         .read_to_end(&mut data)
         .map_err(|error| couldnt_read(name, &error))?;
     if data.len() > limit {
-        return Problem::refused(over_file_limit(name));
+        return Problem::refused(too_big());
     }
     Ok(data)
 }
@@ -1228,12 +1247,12 @@ mod tests {
         // One that has a size of 0 and more to read than that.
         let dir = Dir::open_ambient_dir("/proc/self", ambient_authority()).unwrap();
         assert!(
-            !bytes(&dir, Path::new("status"), "status", 1 << 20)
+            !bytes(&dir, Path::new("status"), "status", 1 << 20, None)
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            matches!(bytes(&dir, Path::new("status"), "status", 10), Err(Problem::Refused(words)) if words.contains("over the limit"))
+            matches!(bytes(&dir, Path::new("status"), "status", 10, None), Err(Problem::Refused(words)) if words.contains("over the limit"))
         );
     }
 
@@ -1352,6 +1371,62 @@ mod tests {
             couldnt_read("a", &gone)
                 .words()
                 .contains("isn't there any more")
+        );
+    }
+
+    #[test]
+    fn videos_are_validated_by_magic_bytes_and_confined() {
+        use crate::video::test_fixtures::{ebml_with_doctype, isobmff, mov, mp4, webm};
+        let s = Scratch::new();
+        let mp4_bytes = mp4();
+        let mov_bytes = mov();
+        let webm_bytes = webm();
+        s.put("clip.mp4", &mp4_bytes);
+        s.put("demo.mov", &mov_bytes);
+        s.put("walk.webm", &webm_bytes);
+        assert_eq!(
+            s.read("clip.mp4", Kind::Video).unwrap().entry(),
+            "video.mp4"
+        );
+        assert_eq!(
+            s.read("demo.mov", Kind::Video).unwrap().entry(),
+            "video.mov"
+        );
+        assert_eq!(
+            s.read("walk.webm", Kind::Video).unwrap().entry(),
+            "video.webm"
+        );
+        // Fake text, audio-only/image-only ISO BMFF, MKV, truncated EBML, and folders are refused.
+        s.put("fake.mp4", b"not a video");
+        assert!(
+            s.refusal("fake.mp4", Kind::Video)
+                .contains("MP4, MOV or WebM")
+        );
+        s.put("audio.mp4", isobmff(b"isom", Some(b"soun")));
+        assert!(
+            s.refusal("audio.mp4", Kind::Video)
+                .contains("MP4, MOV or WebM")
+        );
+        s.put("photo.mp4", isobmff(b"heic", Some(b"vide")));
+        assert!(
+            s.refusal("photo.mp4", Kind::Video)
+                .contains("MP4, MOV or WebM")
+        );
+        s.put("movie.webm", ebml_with_doctype(b"matroska"));
+        assert!(
+            s.refusal("movie.webm", Kind::Video)
+                .contains("MP4, MOV or WebM")
+        );
+        s.put("short.webm", b"\x1A\x45\xDF\xA3\x9F\x42\x82\x84webm");
+        assert!(
+            s.refusal("short.webm", Kind::Video)
+                .contains("MP4, MOV or WebM")
+        );
+        s.put("dir/clip.mp4", &mp4_bytes);
+        assert!(s.refusal("dir", Kind::Video).contains("not a folder"));
+        assert!(
+            s.refusal("../out/secret.html", Kind::Video)
+                .starts_with("path is outside")
         );
     }
 
