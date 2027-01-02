@@ -4,7 +4,7 @@
 # Lays out the Finder window to match Aere Browser's exact 660x400 canvas:
 #   Aere Agents.app at (165, 200), Applications symlink at (495, 200),
 #   128 px icons, 13 pt bottom labels, and background.png + background@2x.png
-#   combined into a single Retina TIFF under hidden .background/.
+#   combined by tiffutil into a Retina .background.tiff at the image root.
 # Licence files sit below the visible fold (scroll to inspect) so the window
 # shows only Cue guiding the drag.
 import os.path

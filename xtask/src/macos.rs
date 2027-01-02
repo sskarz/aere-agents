@@ -197,24 +197,14 @@ environment: AERE_AGENTS_SIGN_IDENTITY, AERE_AGENTS_NOTARY_PROFILE";
 
         let dmg_name = format!("{}-{}-macos-{arch}.dmg", app.artifact_slug(), app.version);
         let dmg = out.join(&dmg_name);
-        let staging = out.join(".dmg-staging");
-        remove_dir_all_if_exists(&staging)?;
-        std::fs::create_dir_all(&staging)?;
-        let staged_app = staging.join(format!("{}.app", app.name));
-        let mut ditto = Command::new("ditto");
-        ditto.arg(&app_path).arg(&staged_app);
-        crate::run(&mut ditto).context("copy the signed app into the DMG staging folder")?;
-        std::os::unix::fs::symlink("/Applications", staging.join("Applications"))
-            .context("link /Applications in the DMG staging folder")?;
-        let mut hdiutil = Command::new("hdiutil");
-        hdiutil
-            .args(["create", "-volname", &app.name, "-srcfolder"])
-            .arg(&staging)
-            .args(["-ov", "-format", "UDZO", "-fs", "HFS+"])
-            .args(["-imagekey", "zlib-level=9"])
+        let make_dmg = root.join("packaging/macos/make-dmg.sh");
+        require_file(&make_dmg, "macOS DMG builder")?;
+        let mut dmg_cmd = Command::new(&make_dmg);
+        dmg_cmd
+            .args(["--volname", &app.name])
+            .arg(&app_path)
             .arg(&dmg);
-        crate::run(&mut hdiutil).context("create the UDZO disk image")?;
-        remove_dir_all_if_exists(&staging)?;
+        crate::run(&mut dmg_cmd).context("create the UDZO disk image")?;
 
         if let Some(id) = &developer_id {
             let mut sign_dmg = Command::new("codesign");

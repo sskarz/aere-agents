@@ -136,6 +136,8 @@ for doc in LICENSE LICENSE-APACHE THIRD_PARTY_NOTICES.md; do
   require_file "$root/$doc" "$doc"
 done
 require_file "$root/packaging/linux/app.desktop.in" "desktop entry template"
+require_file "$root/packaging/linux/appimage-integrate.sh" "AppImage integration helper"
+require_file "$root/assets/icon/$APP_EXECUTABLE.svg" "scalable SVG icon"
 [ -d "$root/$APP_LINUX_ICON_DIR" ] || die "missing icon directory: $APP_LINUX_ICON_DIR"
 
 icon_sizes="16 24 32 48 64 128 256 512"
@@ -229,6 +231,8 @@ copy_icons() {
     mkdir -p "$hicolor_dir/${size}x${size}/apps"
     cp "$icon" "$hicolor_dir/${size}x${size}/apps/$APP_BUNDLE_ID.png"
   done
+  mkdir -p "$hicolor_dir/scalable/apps"
+  cp "$root/assets/icon/$APP_EXECUTABLE.svg" "$hicolor_dir/scalable/apps/$APP_BUNDLE_ID.svg"
 }
 sha256() {
   if have sha256sum; then
@@ -322,11 +326,42 @@ if [ "$make_appimage" = 1 ] && [ "$appimage_ok" = 1 ]; then
   for doc in LICENSE LICENSE-APACHE THIRD_PARTY_NOTICES.md; do
     cp "$root/$doc" "$appdir/usr/share/doc/$pkg/$doc"
   done
+  cp "$root/packaging/app.conf" "$appdir/usr/lib/$pkg/app.conf"
+  cp "$root/packaging/linux/appimage-integrate.sh" "$appdir/usr/lib/$pkg/appimage-integrate.sh"
+  chmod 755 "$appdir/usr/lib/$pkg/appimage-integrate.sh"
   ln -s "../lib/$pkg/bin/$APP_EXECUTABLE" "$appdir/usr/bin/$APP_EXECUTABLE"
   ln -s "../lib/$pkg/bin/$APP_DAEMON" "$appdir/usr/bin/$APP_DAEMON"
   cat >"$appdir/AppRun" <<EOF
 #!/bin/sh
 here=\$(CDPATH= cd -- "\$(dirname -- "\$0")" && pwd)
+integrator="\$here/usr/lib/$pkg/appimage-integrate.sh"
+export AERE_AGENTS_APPIMAGE_INTEGRATOR="\$integrator"
+case "\${1:-}" in
+  --integrate-desktop) shift; exec "\$integrator" install "\$@" ;;
+  --uninstall-desktop) shift; exec "\$integrator" uninstall "\$@" ;;
+  --skip-desktop-integration) shift; exec "\$integrator" skip "\$@" ;;
+  --desktop-integration-status) shift; exec "\$integrator" status "\$@" ;;
+esac
+if [ -n "\${APPIMAGE:-}" ] && [ "\${AERE_AGENTS_NO_INTEGRATE:-0}" != "1" ] && [ -x "\$integrator" ]; then
+  (
+    status=\$(APPDIR="\$here" "\$integrator" status 2>/dev/null || true)
+    if [ "\$status" = "unconfigured" ] && [ -n "\${DISPLAY:-\${WAYLAND_DISPLAY:-}}" ]; then
+      if command -v zenity >/dev/null 2>&1; then
+        if zenity --question --title="$APP_NAME" --text="Add $APP_NAME to your apps?" --ok-label="Add to apps" --cancel-label="Just run"; then
+          APPDIR="\$here" "\$integrator" install
+        else
+          APPDIR="\$here" "\$integrator" skip
+        fi
+      elif command -v kdialog >/dev/null 2>&1; then
+        if kdialog --title "$APP_NAME" --yesno "Add $APP_NAME to your apps?" --yes-label "Add to apps" --no-label "Just run"; then
+          APPDIR="\$here" "\$integrator" install
+        else
+          APPDIR="\$here" "\$integrator" skip
+        fi
+      fi
+    fi
+  ) >/dev/null 2>&1 &
+fi
 exec "\$here/usr/bin/$APP_EXECUTABLE" "\$@"
 EOF
   chmod 755 "$appdir/AppRun"

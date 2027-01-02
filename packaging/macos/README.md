@@ -1,9 +1,11 @@
 # macOS package
 
 `cargo xtask dist-mac` builds the Release `.app`, keeps its `.dSYM` bundles,
-signs it, and makes a compressed `.dmg` with an `Applications` link and a
-`SHA256SUMS.txt` file. It reads its name, bundle identifier, version, binary
-names and icon paths from `packaging/app.conf` and `Cargo.toml`.
+signs it, and runs `packaging/macos/make-dmg.sh` to create a custom-layout
+compressed `.dmg` (`packaging/macos/dmg/`, with an `Applications` link and
+Retina background) plus a `SHA256SUMS.txt` file. It reads its name, bundle
+identifier, version, binary names and icon paths from `packaging/app.conf` and
+`Cargo.toml`.
 
 ```sh
 # arm64 on an Apple-silicon Mac (or x64 on an Intel Mac)
