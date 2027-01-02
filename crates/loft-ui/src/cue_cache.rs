@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 /// Maximum cached steady-state loop frames per `CueView`.
 const MAX_CACHED_FRAMES: usize = 32;
-/// Maximum cached steady-state loop frames per `CueButton`.
-const MAX_PEEK_CACHED_FRAMES: usize = 12;
+/// Maximum cached steady-state loop frames per `CueButton` (40 steps across
+/// `Peek::PEN = 3.9 s` = 97.5 ms/frame, matching the ~10 Hz spinner cadence).
+const MAX_PEEK_CACHED_FRAMES: usize = 40;
 
 /// Stationary rig state under which `aere_cue::draw` depends only on `Perch::seen`.
 #[derive(Clone, Copy, PartialEq)]

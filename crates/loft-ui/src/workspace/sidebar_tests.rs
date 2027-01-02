@@ -682,6 +682,7 @@ fn the_apps_keys_do_what_they_say(cx: &mut TestAppContext) {
 #[gpui::test]
 fn cue_shows_what_all_agents_do(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
+    app.cx.update(|window, _| window.activate_window());
     let engine = app.stands(&["Garden"], &[("a", 1), ("b", 9)]);
     app.opens("a");
     let (face, hint) = app.cue_rests();
@@ -717,6 +718,7 @@ fn cue_shows_what_all_agents_do(cx: &mut TestAppContext) {
 #[gpui::test]
 fn cue_counts_what_runs_on_and_not_a_chat_that_failed(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
+    app.cx.update(|window, _| window.activate_window());
     let engine = app.stands(&["Garden"], &[("a", 1), ("b", 9)]);
     app.opens("a");
     // What it left running is work, and its end is one.

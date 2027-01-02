@@ -186,6 +186,15 @@ impl Perch {
         self.asleep
     }
 
+    /// Snaps to the current static status pose without advancing acts or clocks.
+    pub fn snap_static(&mut self) {
+        self.pose();
+        self.play.snap_static();
+        for mate in &mut self.mates {
+            mate.up.set(mate.up.target);
+        }
+    }
+
     // What the app says.
 
     /// Where he stands. `aside`: words of the chat are where he would be, and he stays down.

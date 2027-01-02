@@ -570,6 +570,12 @@ impl Play {
         self.body.arrive();
     }
 
+    /// Snaps to the current static pose without running acts or advancing time.
+    pub fn snap_static(&mut self) {
+        self.recall();
+        self.up.set(self.up.target);
+    }
+
     // The clock.
 
     pub fn step(&mut self, seconds: f32) {

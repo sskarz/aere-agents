@@ -3,7 +3,13 @@
 use super::*;
 
 #[test]
-fn peek_loop_key_quantizes_into_twelve_canonical_buckets() {
+fn peek_loop_key_quantizes_into_forty_canonical_buckets() {
+    assert_eq!(PEEK_LOOP_STEPS, 40);
+    let step_s = Peek::PEN / PEEK_LOOP_STEPS as f64;
+    assert!(
+        (0.09..=0.105).contains(&step_s),
+        "pen step {step_s:.4}s should match ~10 Hz cadence"
+    );
     let mut keys = Vec::new();
     for i in 0..PEEK_LOOP_STEPS {
         let now = (i as f64 + 0.5) / PEEK_LOOP_STEPS as f64 * Peek::PEN;
@@ -70,9 +76,9 @@ mod window_tests {
         }
     }
 
-    fn thread_with_status(status: &str) -> loft_protocol::Thread {
+    fn thread_named(id: &str, status: &str) -> loft_protocol::Thread {
         serde_json::from_value(json!({
-            "id": "t1", "project_id": "p", "title": "t", "harness": "fake", "model": null,
+            "id": id, "project_id": "p", "title": id, "harness": "fake", "model": null,
             "interaction_mode": "ask", "cwd": "/", "status": status,
             "created_at_ms": 0, "updated_at_ms": 0,
         }))
@@ -99,42 +105,82 @@ mod window_tests {
         let (store, button) = host.read_with(vcx, |h, _| (h.store.clone(), h.button.clone()));
         draws(vcx);
 
-        // Trigger an autonomous animation (Agents::Ask knocks & moves) while window is inactive.
-        store.update(vcx, |store, cx| {
-            store.workspace.threads = vec![thread_with_status("waiting_approval")];
-            cx.notify();
-        });
-        draws(vcx);
-
-        let before_inactive = button.read_with(vcx, |button, _| {
+        // Window starts inactive: a forced redraw with unchanged status must not
+        // advance animation or arm a wake timer.
+        let (rest_state, rest_pic) = button.read_with(vcx, |button, _| {
             assert!(
                 button.wake.is_none(),
                 "inactive window must not arm CueButton wake timer"
             );
-            (button.stepped, button.drawn.as_ref().map(|d| d.at))
+            (
+                (button.stepped, button.drawn.as_ref().map(|d| d.at)),
+                button.drawn.as_ref().and_then(Drawn::snapshot),
+            )
         });
         vcx.executor().advance_clock(Duration::from_secs(10));
-        vcx.run_until_parked();
+        draws(vcx);
         button.read_with(vcx, |button, _| {
             assert!(button.wake.is_none());
             assert_eq!(
                 (button.stepped, button.drawn.as_ref().map(|d| d.at)),
-                before_inactive,
-                "inactive window must not step or redraw CueButton"
+                rest_state,
+                "forced inactive redraw with unchanged status must not step or redraw CueButton"
             );
         });
 
-        // Activating the window resumes CueButton cleanly without a manual notify.
+        // A static status update while inactive must still paint the new pose
+        // (e.g. Mark::Bang for waiting_approval) without stepping or arming wake.
+        store.update(vcx, |store, cx| {
+            store.workspace.threads = vec![thread_named("t1", "waiting_approval")];
+            cx.notify();
+        });
+        draws(vcx);
+        let ask_state = button.read_with(vcx, |button, _| {
+            assert!(button.wake.is_none());
+            assert_eq!(button.stepped, rest_state.0);
+            assert_eq!(button.peek.shows().0.mark, Some(aere_cue::Mark::Bang));
+            let drawn = button.drawn.as_ref().expect("drawn after status update");
+            assert_ne!(
+                drawn.snapshot(),
+                rest_pic,
+                "inactive status change must still paint new static pose"
+            );
+            (button.stepped, Some(drawn.at))
+        });
+
+        // Another forced redraw while still inactive must stay frozen.
+        vcx.executor().advance_clock(Duration::from_secs(10));
+        draws(vcx);
+        button.read_with(vcx, |button, _| {
+            assert!(button.wake.is_none());
+            assert_eq!(
+                (button.stepped, button.drawn.as_ref().map(|d| d.at)),
+                ask_state,
+                "subsequent forced inactive redraw must not advance animation"
+            );
+        });
+
+        // Activate window and trigger an active transition (Rest -> Ask knocks).
         vcx.update(|window, _| window.activate_window());
-        vcx.run_until_parked();
+        store.update(vcx, |store, cx| {
+            store.workspace.threads = vec![thread_named("t1", "idle")];
+            cx.notify();
+        });
+        draws(vcx);
+        store.update(vcx, |store, cx| {
+            store.workspace.threads = vec![thread_named("t1", "waiting_approval")];
+            cx.notify();
+        });
+        draws(vcx);
         button.read_with(vcx, |button, _| {
             assert!(
                 button.wake.is_some(),
-                "activating window must arm CueButton wake timer while moving"
+                "active CueButton must arm wake timer while animating"
             );
         });
 
-        // Deactivating cancels the armed timer immediately.
+        // Deactivating mid-animation cancels the timer immediately, and forced
+        // inactive redraws must not advance the paused animation.
         vcx.deactivate_window();
         vcx.run_until_parked();
         let after_deactivate = button.read_with(vcx, |button, _| {
@@ -144,14 +190,24 @@ mod window_tests {
             );
             (button.stepped, button.drawn.as_ref().map(|d| d.at))
         });
-        vcx.executor().advance_clock(Duration::from_secs(10));
-        vcx.run_until_parked();
+        vcx.executor().advance_clock(Duration::from_secs(2));
+        draws(vcx);
         button.read_with(vcx, |button, _| {
             assert!(button.wake.is_none());
             assert_eq!(
                 (button.stepped, button.drawn.as_ref().map(|d| d.at)),
                 after_deactivate,
-                "deactivated window must not step or redraw CueButton"
+                "deactivated window must not step or redraw CueButton on forced refresh"
+            );
+        });
+
+        // Reactivating resumes CueButton automatically without a manual notify.
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+        button.read_with(vcx, |button, _| {
+            assert!(
+                button.wake.is_some(),
+                "reactivating window must resume paused CueButton wake timer"
             );
         });
     }
@@ -165,32 +221,31 @@ mod window_tests {
         draws(vcx);
 
         store.update(vcx, |store, cx| {
-            store.workspace.threads = vec![thread_with_status("running")];
+            store.workspace.threads = vec![thread_named("t1", "running")];
             cx.notify();
         });
         draws(vcx);
         // Settle the initial rise/pen fade-in into the steady-state working loop.
         plays(vcx, 1_500);
 
-        // Cycle 1: populate all 12 quantized poses and record their RenderImage pointers.
+        // Step at the exact 97.5 ms cadence across one full 3.9 s PEN cycle.
+        let step = Duration::from_micros(97_500);
         let mut first_cycle: HashMap<u8, Arc<RenderImage>> = HashMap::new();
-        for _ in 0..42 {
-            vcx.executor().advance_clock(Duration::from_millis(100));
+        for _ in 0..PEEK_LOOP_STEPS {
+            vcx.executor().advance_clock(step);
             draws(vcx);
             button.read_with(vcx, |button, _| {
-                if let Some(drawn) = &button.drawn
-                    && let Some(key) = drawn.cached
-                    && let Some(img) = &drawn.image
-                {
-                    assert!(drawn.picture.is_none());
-                    first_cycle.entry(key).or_insert_with(|| img.clone());
-                }
+                let drawn = button.drawn.as_ref().expect("drawn during cycle 1");
+                let key = drawn.cached.expect("steady-state pose must hit PeekCache");
+                let img = drawn.image.as_ref().expect("cached image");
+                assert!(drawn.picture.is_none());
+                first_cycle.entry(key).or_insert_with(|| img.clone());
             });
         }
         assert_eq!(
             first_cycle.len(),
             PEEK_LOOP_STEPS,
-            "expected all 12 loop poses cached after one PEN cycle"
+            "expected all 40 loop poses cached after one PEN cycle"
         );
         button.read_with(vcx, |button, _| {
             assert_eq!(button.cache.len(), PEEK_LOOP_STEPS);
@@ -198,8 +253,8 @@ mod window_tests {
 
         // Cycle 2: every repeated pose must reuse the exact same Arc<RenderImage>.
         let mut reused = 0usize;
-        for _ in 0..42 {
-            vcx.executor().advance_clock(Duration::from_millis(100));
+        for _ in 0..PEEK_LOOP_STEPS {
+            vcx.executor().advance_clock(step);
             draws(vcx);
             button.read_with(vcx, |button, _| {
                 let drawn = button.drawn.as_ref().expect("drawn during cycle 2");
@@ -213,7 +268,7 @@ mod window_tests {
                 reused += 1;
             });
         }
-        assert!(reused >= PEEK_LOOP_STEPS);
+        assert_eq!(reused, PEEK_LOOP_STEPS);
         drop(first_cycle);
 
         // Hiding CueButton drops DetachGuard and evicts all cached textures.
@@ -244,7 +299,7 @@ mod window_tests {
 
         vcx.update(|_, cx| cx.set_reduce_motion(true));
         store.update(vcx, |store, cx| {
-            store.workspace.threads = vec![thread_with_status("waiting_approval")];
+            store.workspace.threads = vec![thread_named("t1", "waiting_approval")];
             cx.notify();
         });
         draws(vcx);
@@ -256,6 +311,94 @@ mod window_tests {
             assert!(
                 button.old.is_some(),
                 "toggling Reduce Motion mid-loop must crossfade from cached frame"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn cue_button_completion_pose_bypasses_warmed_cache_and_resumes_after_expiry(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (host, vcx) = cx.add_window_view(|window, cx| Host::new(window, cx));
+        let (store, button) = host.read_with(vcx, |h, _| (h.store.clone(), h.button.clone()));
+        vcx.update(|window, _| window.activate_window());
+        draws(vcx);
+
+        // Two running threads warm the full working PeekCache.
+        store.update(vcx, |store, cx| {
+            store.workspace.threads =
+                vec![thread_named("t1", "running"), thread_named("t2", "running")];
+            cx.notify();
+        });
+        draws(vcx);
+        plays(vcx, 1_500);
+
+        let step = Duration::from_micros(97_500);
+        let mut warmed: HashMap<u8, Arc<RenderImage>> = HashMap::new();
+        for _ in 0..PEEK_LOOP_STEPS {
+            vcx.executor().advance_clock(step);
+            draws(vcx);
+            button.read_with(vcx, |button, _| {
+                let drawn = button.drawn.as_ref().expect("warmed frame");
+                let key = drawn.cached.expect("cached while working");
+                let img = drawn.image.as_ref().expect("image");
+                warmed.entry(key).or_insert_with(|| img.clone());
+            });
+        }
+        assert_eq!(warmed.len(), PEEK_LOOP_STEPS);
+
+        // Press before t1 finishes so Peek enters the settled completion pose
+        // (Agents::Work + happy_until without Act::Finishes), then release and
+        // let springs settle while happy_until is still active.
+        button.update(vcx, |button, cx| button.press(true, cx));
+        draws(vcx);
+        store.update(vcx, |store, cx| {
+            store.workspace.threads =
+                vec![thread_named("t1", "idle"), thread_named("t2", "running")];
+            cx.notify();
+        });
+        draws(vcx);
+        button.update(vcx, |button, cx| button.press(false, cx));
+        plays(vcx, 1_100);
+
+        button.read_with(vcx, |button, _| {
+            assert!(button.peek.loops(), "t2 is still working");
+            assert!(!button.peek.moves(), "springs settled before happy expiry");
+            assert!(!button.peek.is_interactive());
+            assert!(button.peek.next().is_some(), "happy_until still active");
+            assert!(
+                !button.peek.is_steady_loop(),
+                "completion pose must be excluded from steady loop cache"
+            );
+            assert_eq!(button.peek.shows().0.eyes, aere_cue::Eyes::Happy);
+            assert!(button.peek.shows().0.stamped);
+            let drawn = button.drawn.as_ref().expect("drawn in completion pose");
+            assert!(
+                drawn.cached.is_none(),
+                "warmed normal cache must never suppress the completion pose"
+            );
+        });
+
+        // Advance past the 2.4 s completion deadline and settle back into normal work.
+        plays(vcx, 2_500);
+        vcx.executor().advance_clock(step);
+        draws(vcx);
+
+        button.read_with(vcx, |button, _| {
+            assert!(button.peek.is_steady_loop());
+            assert_eq!(button.peek.shows().0.eyes, aere_cue::Eyes::Open);
+            assert!(!button.peek.shows().0.stamped);
+            let drawn = button
+                .drawn
+                .as_ref()
+                .expect("drawn after completion expiry");
+            let key = drawn.cached.expect("must resume hitting PeekCache");
+            let img = drawn.image.as_ref().expect("cached image");
+            let prev = warmed.get(&key).expect("warmed key");
+            assert!(
+                Arc::ptr_eq(img, prev),
+                "completion pose must not poison warmed PeekCache entries"
             );
         });
     }

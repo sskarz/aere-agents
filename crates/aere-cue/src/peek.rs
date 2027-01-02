@@ -184,6 +184,24 @@ impl Peek {
         self.hovered || self.pressed
     }
 
+    /// True when the button is in its plain, stationary working loop (not moving,
+    /// not interactive, and not showing a temporary completion pose), so `draw_peek`
+    /// depends only on `Inks` and the `PEN` cycle phase.
+    pub fn is_steady_loop(&self) -> bool {
+        self.loops()
+            && !self.moves()
+            && !self.hovered
+            && !self.pressed
+            && self.happy_until.is_none()
+    }
+
+    /// Snaps to the current static status pose without advancing acts or clocks.
+    pub fn snap_static(&mut self) {
+        self.pose();
+        self.play.snap_static();
+        self.pen.set(self.pen.target);
+    }
+
     /// The pen runs for as long as an agent works: a slow clock will do.
     pub fn loops(&self) -> bool {
         self.agents == Agents::Work && !self.play.is_reduced()

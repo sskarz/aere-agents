@@ -311,11 +311,10 @@ fn turns_page_settles_briskly_at_ambient_cadence() {
         assert_eq!(chat.perch.play.act(), Some(Act::TurnsPage));
         assert!(chat.perch.moves());
 
-        let started = chat.now;
-        let mut elapsed = 0.;
+        let mut elapsed = step;
         while chat.perch.moves() && elapsed < 2. {
             chat.now += step;
-            elapsed = chat.now - started;
+            elapsed += step;
             chat.perch.step(step as f32, chat.now);
         }
         assert!(
@@ -323,8 +322,8 @@ fn turns_page_settles_briskly_at_ambient_cadence() {
             "TurnsPage must settle cleanly (step={step})"
         );
         assert!(
-            elapsed <= 0.72,
-            "TurnsPage took {elapsed:.3}s at step={step:.4}s, expected <= 0.72s"
+            elapsed <= 0.70,
+            "TurnsPage took {elapsed:.3}s at step={step:.4}s, expected <= 0.70s"
         );
     }
 }

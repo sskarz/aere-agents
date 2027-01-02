@@ -9,7 +9,7 @@
 mod cache;
 
 use crate::theme::Palette;
-use aere_cue::{Doing, Ended, Inks, Job, News, Perch, Picture, Point, Seat, State, at};
+use aere_cue::{Doing, Ended, Face, Inks, Job, News, Perch, Picture, Point, Seat, State, at};
 #[cfg(all(test, feature = "test-support"))]
 pub(crate) use cache::FrameCache;
 pub(crate) use cache::{DetachGuard, PeekCache, picture_of};
@@ -86,6 +86,7 @@ struct Drawn {
     at: f64,
     inks: Inks,
     seat: Seat,
+    status: (Job, Face, bool),
     origin: (i32, i32),
     /// `Some(key)` when `image` is owned by `LoopCache` (dropped on cache eviction/clear).
     cached: Option<FrameKey>,
@@ -291,15 +292,16 @@ impl CueView {
             })
             // (All of him has to fit over it.)
             .filter(|seat| seat.edge > 110. && seat.right - seat.left > 200.);
+        let active = window.is_window_active();
         let less = cx.reduce_motion();
         self.perch.play.reduce(less);
         self.perch.sit_at(seat, self.aside, now);
         if self.perch.said_hello() {
             SAID_HELLO.store(true, Ordering::Relaxed);
         }
-        let due = self.perch.next().is_some_and(|due| now >= due);
+        let due = active && self.perch.next().is_some_and(|due| now >= due);
         let (moves, loops) = (self.perch.moves(), self.perch.loops());
-        if moves || loops || due {
+        if active && (moves || loops || due) {
             let ran = std::mem::replace(&mut self.ran, true);
             // (After a rest, or a hitch, he goes on from where he was.)
             let seconds = if ran { now - self.stepped } else { 1. / 60. };
@@ -321,19 +323,24 @@ impl CueView {
             red: rgb(self.colors[2]),
             pixels: window.scale_factor(),
         };
-        // (With less motion he is in his next pose at once, and nothing says that he moves.)
-        let stale = less
-            || self.drawn.as_ref().is_none_or(|drawn| {
-                Some(drawn.seat) != seat
-                    || drawn.inks != inks
-                    || moves
-                    || due
-                    || self.perch.moves()
-                    || (loops && now - drawn.at >= LOOP)
-            });
-        if stale || self.old.is_some() {
+        let status = (self.perch.job(), *self.perch.play.face(), self.aside);
+        // Static status/geometry/palette changes still update while inactive;
+        // ambient animation stepping and loop ticks only advance while active.
+        let static_stale = self.drawn.as_ref().is_none_or(|drawn| {
+            Some(drawn.seat) != seat || drawn.inks != inks || drawn.status != status
+        });
+        let anim_stale = active
+            && (less
+                || self.old.is_some()
+                || self.drawn.as_ref().is_none_or(|drawn| {
+                    moves || due || self.perch.moves() || (loops && now - drawn.at >= LOOP)
+                }));
+        if static_stale || anim_stale {
+            if !active && static_stale {
+                self.perch.snap_static();
+            }
             self.draw(seat, inks, now, window, cx);
-        } else if (!loops || less) && !self.cache.is_empty() {
+        } else if active && (!loops || less) && !self.cache.is_empty() {
             if self.drawn.as_ref().is_some_and(|d| d.cached.is_some()) {
                 self.draw(seat, inks, now, window, cx);
             } else {
@@ -393,6 +400,7 @@ impl CueView {
         cx: &mut Context<Self>,
     ) {
         let less = cx.reduce_motion();
+        let status = (self.perch.job(), *self.perch.play.face(), self.aside);
         if let Some(seat) = seat
             .filter(|_| !less && self.old.is_none() && self.perch.loops() && !self.perch.moves())
         {
@@ -400,6 +408,7 @@ impl CueView {
             if let Some(was) = &mut self.drawn
                 && was.seat == seat
                 && was.inks == inks
+                && was.status == status
                 && was.cached == Some(key)
                 && self.cache.scope == Some(scope)
             {
@@ -415,6 +424,7 @@ impl CueView {
                 at: now,
                 inks,
                 seat,
+                status,
                 origin,
                 cached: Some(key),
                 picture: None,
@@ -430,7 +440,7 @@ impl CueView {
             && self.old.is_none()
         {
             // He is on the screen already.
-            (was.at, was.inks) = (now, inks);
+            (was.at, was.inks, was.status) = (now, inks, status);
             if !self.perch.loops() || less {
                 self.cache.clear(Some(window), cx);
             }
@@ -438,7 +448,7 @@ impl CueView {
         }
         let was = self.drawn.take();
         let mut shown = None;
-        if less {
+        if less && window.is_window_active() {
             let prev = was
                 .as_ref()
                 .filter(|old| Some(old.seat) == seat)
@@ -465,6 +475,7 @@ impl CueView {
             at: now,
             inks,
             seat,
+            status,
             origin,
             cached: None,
             picture,

@@ -16,9 +16,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use web_time::{Duration, Instant};
 
-/// Quantized steps across one `Peek::PEN` cycle; matches `PeekCache` capacity
-/// so steady-state working loops stay 100% cached after one cycle with zero thrash.
-const PEEK_LOOP_STEPS: usize = 12;
+/// Quantized steps across one `Peek::PEN` cycle (3.9 s / 40 = 97.5 ms/frame),
+/// matching both the ~10 Hz spinner cadence and `PeekCache` capacity so
+/// steady-state working loops stay 100% cached after one cycle with zero thrash.
+const PEEK_LOOP_STEPS: usize = 40;
 
 fn peek_loop_key(now: f64) -> (u8, f64) {
     let phase = (now / Peek::PEN).rem_euclid(1.0);
@@ -192,15 +193,18 @@ impl CueButton {
     /// His clock and his picture, for this frame.
     fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = self.now(cx);
+        let active = window.is_window_active();
         let less = cx.reduce_motion();
         self.peek.reduce(less);
         // (While he was out of sight it came and went.)
-        if self.finished.take().is_some_and(|at| now - at < 1.) {
+        if active && self.finished.take().is_some_and(|at| now - at < 1.) {
             self.peek.finished(now);
+        } else if !active {
+            self.finished = None;
         }
-        let due = self.peek.next().is_some_and(|due| now >= due);
+        let due = active && self.peek.next().is_some_and(|due| now >= due);
         let (moves, loops) = (self.peek.moves(), self.peek.loops());
-        if moves || due {
+        if active && (moves || due) {
             let ran = std::mem::replace(&mut self.ran, true);
             // (After a rest, or a hitch, he goes on from where he was.)
             let seconds = if ran { now - self.stepped } else { 1. / 60. };
@@ -213,17 +217,20 @@ impl CueButton {
         let p = Palette::of(cx);
         let inks = inks(&p, p.background, window);
         let dirty = std::mem::take(&mut self.dirty);
-        let stale = dirty
-            || self.drawn.as_ref().is_none_or(|drawn| {
-                drawn.inks != inks
-                    || moves
-                    || due
-                    || self.peek.moves()
-                    || (!less && loops && now - drawn.at >= LOOP)
-            });
-        if stale || self.old.is_some() {
+        // Static status/palette updates still paint while inactive;
+        // ambient animation stepping and loop ticks only advance while active.
+        let static_stale = dirty || self.drawn.as_ref().is_none_or(|drawn| drawn.inks != inks);
+        let anim_stale = active
+            && (self.old.is_some()
+                || self.drawn.as_ref().is_none_or(|drawn| {
+                    moves || due || self.peek.moves() || (!less && loops && now - drawn.at >= LOOP)
+                }));
+        if static_stale || anim_stale {
+            if !active && static_stale {
+                self.peek.snap_static();
+            }
             self.draw(inks, now, window, cx);
-        } else if (!loops || less) && !self.cache.is_empty() {
+        } else if active && (!loops || less) && !self.cache.is_empty() {
             if self.drawn.as_ref().is_some_and(|d| d.cached.is_some()) {
                 self.draw(inks, now, window, cx);
             } else {
@@ -235,12 +242,7 @@ impl CueButton {
 
     fn draw(&mut self, inks: Inks, now: f64, window: &mut Window, cx: &mut Context<Self>) {
         let less = cx.reduce_motion();
-        if !less
-            && self.old.is_none()
-            && self.peek.loops()
-            && !self.peek.moves()
-            && !self.peek.is_interactive()
-        {
+        if !less && self.old.is_none() && self.peek.is_steady_loop() {
             let (key, sample_now) = peek_loop_key(now);
             if let Some(was) = &mut self.drawn
                 && was.inks == inks
@@ -281,7 +283,7 @@ impl CueButton {
         }
         let was = self.drawn.take();
         let mut shown = None;
-        if less {
+        if less && window.is_window_active() {
             // One pose fades into the next.
             let prev = was.as_ref().and_then(Drawn::snapshot);
             if prev != picture
