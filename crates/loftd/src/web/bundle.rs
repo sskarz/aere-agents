@@ -127,10 +127,10 @@ impl AcceptEncoding {
                     continue;
                 };
                 let merge = |slot: &mut Option<u16>| {
-                    *slot = Some(match *slot {
-                        Some(0) | None if q == 0 => 0,
-                        Some(prev) => prev.max(q),
-                        None => q,
+                    *slot = Some(match (*slot, q) {
+                        (Some(0), _) | (_, 0) => 0,
+                        (Some(prev), q) => prev.max(q),
+                        (None, q) => q,
                     });
                 };
                 if coding.eq_ignore_ascii_case("br") {
@@ -335,7 +335,9 @@ impl Asset {
 
 /// Weak comparison for `If-None-Match` (RFC 9110 §13.1.2).
 pub(crate) fn if_none_match(header: &str, etag: &str) -> bool {
-    let strip_weak = |tag: &str| tag.strip_prefix("W/").unwrap_or(tag);
+    fn strip_weak(tag: &str) -> &str {
+        tag.strip_prefix("W/").unwrap_or(tag)
+    }
     let current = strip_weak(etag);
     header.split(',').any(|candidate| {
         let candidate = candidate.trim();
@@ -749,6 +751,28 @@ mod tests {
             wasm.select(AcceptEncoding::parse(["*;q=0"])),
             Selection::NotAcceptable
         );
+
+        // Explicit q=0 exclusion wins across duplicate codings in either order.
+        for headers in [
+            ["br;q=0", "br, gzip"],
+            ["br, gzip", "br;q=0"],
+            ["br;q=0, br;q=0.9, gzip", ""],
+            ["br;q=0.9, br;q=0, gzip", ""],
+        ] {
+            let Selection::Deliver(d) = wasm.select(AcceptEncoding::parse(headers)) else {
+                panic!("expected gzip fallback for {headers:?}");
+            };
+            assert_eq!(d.encoding(), Some("gzip"), "{headers:?}");
+        }
+        let Selection::Deliver(d) =
+            wasm.select(AcceptEncoding::parse(["br;q=0.2", "br;q=0.8, gzip;q=0.5"]))
+        else {
+            panic!("positive duplicate codings should take max weight");
+        };
+        assert_eq!(d.encoding(), Some("br"));
+        assert!(if_none_match("W/\"a-1-br\"", "\"a-1-br\""));
+        assert!(if_none_match("*", "\"a-1-br\""));
+        assert!(!if_none_match("\"a-1-id\"", "\"a-1-br\""));
     }
 
     #[test]
