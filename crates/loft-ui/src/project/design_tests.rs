@@ -688,6 +688,25 @@ fn floating_mode_palette_renders_on_design(cx: &mut TestAppContext) {
     );
 }
 
+#[test]
+fn a26_top_bar_actions_are_fixed_squares_with_room_for_their_glyph() {
+    use crate::project::design_chrome::ACTION_SIDE;
+    // A 16pt glyph in a fixed square with breathing room on both sides: `low()`'s 9px horizontal
+    // padding inside a 24px icon button left only a 6px clipped sliver.
+    assert!(ACTION_SIDE >= 24.);
+    let chrome = include_str!("design_chrome.rs");
+    for button in [
+        "buttons::glyph(\"design-dials\")",
+        "buttons::glyph(\"artifact-share\")",
+        "buttons::glyph(\"artifact-full-page\")",
+        "buttons::glyph(\"artifact-more\")",
+    ] {
+        assert!(chrome.contains(button), "missing {button}");
+    }
+    assert!(chrome.contains("action(self.play_button(cx))"));
+    assert!(!chrome.contains(".low().icon("));
+}
+
 #[gpui::test]
 fn design_top_bar_actions_never_clip_with_long_titles(cx: &mut TestAppContext) {
     use crate::project::design_chrome::ACTION_SIDE;

@@ -112,8 +112,8 @@ impl ArtifactView {
                     );
                 let button = buttons::bare("artifact-title-menu")
                     .low()
-                    .flex_1()
                     .min_w_0()
+                    .max_w_full()
                     .overflow_hidden()
                     .h(px(36.))
                     .px(px(8.))
@@ -121,9 +121,16 @@ impl ArtifactView {
                     .accessibility_label(format!("Versions of {title}"));
                 #[cfg(all(test, feature = "test-support"))]
                 let button = button.debug_selector(|| "versions".into());
-                button
+                let menu = button
                     .child(heading)
-                    .dropdown_menu(self.versions_menu(view.clone()))
+                    .dropdown_menu(self.versions_menu(view.clone()));
+                // The popover's trigger wrapper is what the top bar lays out, so the shrinking
+                // and truncating styles belong on a container around it.
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(menu)
                     .into_any_element()
             }
         };
@@ -249,23 +256,5 @@ mod tests {
         assert!(!shows_canvas_dock(false, true, false), "still picture");
         assert!(!shows_canvas_dock(true, false, false), "empty design");
         assert!(!shows_canvas_dock(true, true, true), "slides");
-    }
-
-    #[test]
-    fn a26_top_bar_actions_are_fixed_squares_with_room_for_their_glyph() {
-        // A 16pt glyph in a fixed square with breathing room on both sides: `low()`'s 9px horizontal
-        // padding inside a 24px icon button left only a 6px clipped sliver.
-        assert!(ACTION_SIDE >= 24.);
-        let chrome = include_str!("design_chrome.rs");
-        for button in [
-            "buttons::glyph(\"design-dials\")",
-            "buttons::glyph(\"artifact-share\")",
-            "buttons::glyph(\"artifact-full-page\")",
-            "buttons::glyph(\"artifact-more\")",
-        ] {
-            assert!(chrome.contains(button), "missing {button}");
-        }
-        assert!(chrome.contains("action(self.play_button(cx))"));
-        assert!(!chrome.contains(".low().icon("));
     }
 }
