@@ -268,14 +268,10 @@ fn a_reader_hears_each_agent_at_the_first_start(cx: &mut TestAppContext) {
         true => "Claude Code: Not on this Mac yet",
         false => "Claude Code: Not on this computer yet",
     };
-    let antigravity_missing = match crate::host::is_mac() {
-        true => "Antigravity: Not on this Mac yet",
-        false => "Antigravity: Not on this computer yet",
-    };
     for words in [
         missing,
         "Codex: ✓ Ready · your ChatGPT sign-in",
-        antigravity_missing,
+        "Antigravity: Not installed",
     ] {
         assert!(said.iter().any(|it| it == words), "{words}: {said:#?}");
     }
