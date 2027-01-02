@@ -61,6 +61,7 @@ fn is_at_work(thread: &loft_protocol::Thread) -> bool {
 struct Drawn {
     at: f64,
     inks: Inks,
+    reduced: bool,
     origin: (i32, i32),
     /// `Some(key)` when `image` is owned by `PeekCache` (dropped on cache eviction/clear).
     cached: Option<u8>,
@@ -217,9 +218,13 @@ impl CueButton {
         let p = Palette::of(cx);
         let inks = inks(&p, p.background, window);
         let dirty = std::mem::take(&mut self.dirty);
-        // Static status/palette updates still paint while inactive;
+        // Static status/palette/motion-mode updates still paint while inactive;
         // ambient animation stepping and loop ticks only advance while active.
-        let static_stale = dirty || self.drawn.as_ref().is_none_or(|drawn| drawn.inks != inks);
+        let static_stale = dirty
+            || self
+                .drawn
+                .as_ref()
+                .is_none_or(|drawn| drawn.inks != inks || drawn.reduced != less);
         let anim_stale = active
             && (self.old.is_some()
                 || self.drawn.as_ref().is_none_or(|drawn| {
@@ -246,6 +251,7 @@ impl CueButton {
             let (key, sample_now) = peek_loop_key(now);
             if let Some(was) = &mut self.drawn
                 && was.inks == inks
+                && was.reduced == less
                 && was.cached == Some(key)
                 && self.cache.scope == Some(inks)
             {
@@ -260,6 +266,7 @@ impl CueButton {
             self.drawn = Some(Drawn {
                 at: now,
                 inks,
+                reduced: less,
                 origin,
                 cached: Some(key),
                 picture: None,
@@ -275,7 +282,7 @@ impl CueButton {
             && self.old.is_none()
         {
             // He is on the screen already.
-            (was.at, was.inks) = (now, inks);
+            (was.at, was.inks, was.reduced) = (now, inks, less);
             if !self.peek.loops() || less {
                 self.cache.clear(Some(window), cx);
             }
@@ -307,6 +314,7 @@ impl CueButton {
         self.drawn = Some(Drawn {
             at: now,
             inks,
+            reduced: less,
             origin,
             cached: None,
             picture,

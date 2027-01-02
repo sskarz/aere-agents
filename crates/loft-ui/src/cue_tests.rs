@@ -242,6 +242,7 @@ fn cached_production_frame_preserves_reduce_motion_crossfade_source() {
         },
         seat,
         status: (Job::Rest, Face::default(), false),
+        reduced: false,
         origin: (old_pic.x, old_pic.y),
         cached: Some(key),
         picture: None,
@@ -572,6 +573,85 @@ mod window_cache_tests {
                 "grabbed Cue must stay at 60 Hz"
             );
             cue.up(cx);
+        });
+    }
+
+    #[gpui::test]
+    fn inactive_work_to_work_update_during_debounce_applies_static_pose(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (host, vcx) = cx.add_window_view(|window, cx| {
+            let mut host = Host::new(window, cx);
+            host.news.job = Job::Work {
+                doing: Doing::Think,
+                many: false,
+            };
+            host
+        });
+        let cue = host.read_with(vcx, |h, _| h.cue.clone());
+        draws(vcx);
+
+        let (think_stepped, think_pic) = cue.read_with(vcx, |cue, _| {
+            assert!(!cue.has_wake());
+            let drawn = cue.drawn.as_ref().expect("drawn while thinking");
+            assert_eq!(
+                drawn.status.0,
+                Job::Work {
+                    doing: Doing::Think,
+                    many: false,
+                }
+            );
+            assert!(drawn.status.1.thinks);
+            (cue.stepped, drawn.snapshot())
+        });
+
+        // Within the 1.2 s DOES debounce window, switch directly from Think to Write
+        // while the window remains inactive.
+        vcx.executor().advance_clock(Duration::from_millis(200));
+        host.update(vcx, |h, cx| {
+            h.news.job = Job::Work {
+                doing: Doing::Write,
+                many: false,
+            };
+            cx.notify();
+        });
+        draws(vcx);
+
+        let write_state = cue.read_with(vcx, |cue, _| {
+            assert!(!cue.has_wake(), "inactive work switch must not arm wake");
+            assert_eq!(cue.stepped, think_stepped, "inactive switch must not step");
+            assert!(
+                !cue.perch.has_pending_job(),
+                "inactive snap must apply pending work job immediately"
+            );
+            let drawn = cue.drawn.as_ref().expect("drawn after write switch");
+            assert_eq!(
+                drawn.status.0,
+                Job::Work {
+                    doing: Doing::Write,
+                    many: false,
+                }
+            );
+            assert!(drawn.status.1.words);
+            assert_ne!(
+                drawn.snapshot(),
+                think_pic,
+                "inactive work-to-work switch must render the new static pose"
+            );
+            (cue.stepped, Some(drawn.at))
+        });
+
+        // Subsequent forced inactive redraw stays frozen with no ambient stepping.
+        vcx.executor().advance_clock(Duration::from_secs(5));
+        draws(vcx);
+        cue.read_with(vcx, |cue, _| {
+            assert!(!cue.has_wake());
+            assert_eq!(
+                (cue.stepped, cue.drawn.as_ref().map(|d| d.at)),
+                write_state,
+                "subsequent forced inactive redraw must stay frozen"
+            );
         });
     }
 }

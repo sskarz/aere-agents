@@ -448,4 +448,70 @@ mod window_tests {
             assert!(weak3.upgrade().is_none(), "clear must drop image 3");
         });
     }
+
+    #[gpui::test]
+    fn cue_button_reduce_motion_toggle_while_inactive_clears_cache_and_updates_pose(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (host, vcx) = cx.add_window_view(|window, cx| Host::new(window, cx));
+        let (store, button) = host.read_with(vcx, |h, _| (h.store.clone(), h.button.clone()));
+        vcx.update(|window, _| window.activate_window());
+        draws(vcx);
+
+        store.update(vcx, |store, cx| {
+            store.workspace.threads = vec![thread_named("t1", "running")];
+            cx.notify();
+        });
+        draws(vcx);
+        plays(vcx, 1_500);
+
+        // Populate cached loop frame, then deactivate the window.
+        vcx.executor().advance_clock(Duration::from_micros(97_500));
+        draws(vcx);
+        vcx.deactivate_window();
+        vcx.run_until_parked();
+
+        let before = button.read_with(vcx, |button, _| {
+            assert!(!button.cache.is_empty(), "cache warm before deactivation");
+            assert!(button.drawn.as_ref().is_some_and(|d| d.cached.is_some()));
+            assert!(button.wake.is_none());
+            button.stepped
+        });
+
+        // Toggle Reduce Motion alone (no status or inks change) while inactive.
+        vcx.update(|_, cx| cx.set_reduce_motion(true));
+        draws(vcx);
+
+        let reduced_state = button.read_with(vcx, |button, _| {
+            assert!(
+                button.wake.is_none(),
+                "inactive mode toggle must not arm wake"
+            );
+            assert_eq!(button.stepped, before, "inactive mode toggle must not step");
+            assert!(
+                button.cache.is_empty(),
+                "toggling Reduce Motion while inactive must evict cached loop images"
+            );
+            assert!(
+                button.old.is_none(),
+                "inactive Reduce Motion toggle must snap without crossfade timer"
+            );
+            let drawn = button.drawn.as_ref().expect("drawn in Reduce Motion");
+            assert!(drawn.cached.is_none());
+            assert!(drawn.reduced);
+            (button.stepped, Some(drawn.at))
+        });
+
+        // Another forced inactive redraw must stay frozen.
+        vcx.executor().advance_clock(Duration::from_secs(5));
+        draws(vcx);
+        button.read_with(vcx, |button, _| {
+            assert!(button.wake.is_none());
+            assert_eq!(
+                (button.stepped, button.drawn.as_ref().map(|d| d.at)),
+                reduced_state
+            );
+        });
+    }
 }

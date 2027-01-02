@@ -87,6 +87,7 @@ struct Drawn {
     inks: Inks,
     seat: Seat,
     status: (Job, Face, bool),
+    reduced: bool,
     origin: (i32, i32),
     /// `Some(key)` when `image` is owned by `LoopCache` (dropped on cache eviction/clear).
     cached: Option<FrameKey>,
@@ -323,11 +324,17 @@ impl CueView {
             red: rgb(self.colors[2]),
             pixels: window.scale_factor(),
         };
+        if !active && self.perch.has_pending_job() {
+            self.perch.snap_static(now);
+        }
         let status = (self.perch.job(), *self.perch.play.face(), self.aside);
-        // Static status/geometry/palette changes still update while inactive;
+        // Static status/geometry/palette/motion-mode changes still update while inactive;
         // ambient animation stepping and loop ticks only advance while active.
         let static_stale = self.drawn.as_ref().is_none_or(|drawn| {
-            Some(drawn.seat) != seat || drawn.inks != inks || drawn.status != status
+            Some(drawn.seat) != seat
+                || drawn.inks != inks
+                || drawn.status != status
+                || drawn.reduced != less
         });
         let anim_stale = active
             && (less
@@ -337,7 +344,7 @@ impl CueView {
                 }));
         if static_stale || anim_stale {
             if !active && static_stale {
-                self.perch.snap_static();
+                self.perch.snap_static(now);
             }
             self.draw(seat, inks, now, window, cx);
         } else if active && (!loops || less) && !self.cache.is_empty() {
@@ -409,6 +416,7 @@ impl CueView {
                 && was.seat == seat
                 && was.inks == inks
                 && was.status == status
+                && was.reduced == less
                 && was.cached == Some(key)
                 && self.cache.scope == Some(scope)
             {
@@ -425,6 +433,7 @@ impl CueView {
                 inks,
                 seat,
                 status,
+                reduced: less,
                 origin,
                 cached: Some(key),
                 picture: None,
@@ -440,7 +449,7 @@ impl CueView {
             && self.old.is_none()
         {
             // He is on the screen already.
-            (was.at, was.inks, was.status) = (now, inks, status);
+            (was.at, was.inks, was.status, was.reduced) = (now, inks, status, less);
             if !self.perch.loops() || less {
                 self.cache.clear(Some(window), cx);
             }
@@ -476,6 +485,7 @@ impl CueView {
             inks,
             seat,
             status,
+            reduced: less,
             origin,
             cached: None,
             picture,
