@@ -461,7 +461,7 @@ impl ArtifactsView {
         ];
         let here = {
             let store = store.read(cx);
-            here_label(&store)
+            here_label(store)
         };
         let mut this = Self {
             was_connected: store.read(cx).client().is_some(),
@@ -510,7 +510,7 @@ impl ArtifactsView {
     fn hears_of_projects(&mut self, cx: &mut Context<Self>) {
         let here = {
             let store = self.store.read(cx);
-            here_label(&store)
+            here_label(store)
         };
         if self.here != here {
             self.here = here;
@@ -651,7 +651,7 @@ impl ArtifactsView {
         let store = self.store.read(cx);
         self.machine_ids()
             .into_iter()
-            .map(|id| machine_scope_of(&id, &self.here, &store))
+            .map(|id| machine_scope_of(&id, &self.here, store))
             .collect()
     }
 
@@ -678,7 +678,7 @@ impl ArtifactsView {
             machines
                 .iter()
                 .map(|id| {
-                    let name = machine_scope_of(id, &self.here, &store).name;
+                    let name = machine_scope_of(id, &self.here, store).name;
                     (id.clone(), name)
                 })
                 .collect()
@@ -786,14 +786,17 @@ impl ArtifactsView {
         let by_label =
             crate::command_text::words_on_a_line(&by_full, if is_narrow { 14 } else { 22 });
         let view = cx.weak_entity();
-        let item = move |words: String, is_on: bool, filters: Filters| {
+        let item = {
             let view = view.clone();
-            PopupMenuItem::new(words)
-                .checked(is_on)
-                .on_click(move |_, _, cx| {
-                    let filters = filters.clone();
-                    _ = view.update(cx, |view, cx| view.filter(filters, cx));
-                })
+            move |words: String, is_on: bool, filters: Filters| {
+                let view = view.clone();
+                PopupMenuItem::new(words)
+                    .checked(is_on)
+                    .on_click(move |_, _, cx| {
+                        let filters = filters.clone();
+                        _ = view.update(cx, |view, cx| view.filter(filters, cx));
+                    })
+            }
         };
         let makers = self.makers();
         let now = filters.clone();
@@ -1198,7 +1201,7 @@ impl ArtifactsView {
         let updated = self.was_updated(&artifact.id);
         let machine = {
             let store = self.store.read(cx);
-            machine_scope_of(machine_of(artifact), &self.here, &store)
+            machine_scope_of(machine_of(artifact), &self.here, store)
         };
         let machine_name = machine.name.clone();
         let made = self.store.read(cx).made.as_ref();
