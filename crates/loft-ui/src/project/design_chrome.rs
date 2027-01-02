@@ -7,12 +7,28 @@ use crate::theme::Palette;
 #[cfg(all(test, feature = "test-support"))]
 use gpui_kit::InteractiveElement as _;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
 use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::{
     Anchor, AnyElement, Context, FontWeight, IntoElement as _, ParentElement as _, Styled as _,
     WeakEntity, div, px,
 };
+
+/// Side of an icon-only action in the design top bar, in logical px.
+pub(crate) const ACTION_SIDE: f32 = 28.;
+
+/// An icon-only action in the design top bar: a fixed square that never shrinks or pads its glyph
+/// into a clipped sliver (icon buttons carry their own square size, so `low()`'s horizontal
+/// padding would eat into it).
+fn action(button: Button) -> Button {
+    button
+        .small()
+        .flex_none()
+        .w(px(ACTION_SIDE))
+        .h(px(ACTION_SIDE))
+        .min_w(px(ACTION_SIDE))
+}
 
 /// Percentage presets offered by the standalone bottom-right zoom pill.
 pub(super) const ZOOM_PRESETS: [u32; 3] = [50, 100, 200];
@@ -54,20 +70,16 @@ impl ArtifactView {
             Some((field, _)) => div()
                 .flex_1()
                 .min_w_0()
-                .max_w(px(420.))
+                .overflow_hidden()
                 .child(field.clone())
                 .into_any_element(),
             None => {
-                let button = buttons::bare("artifact-title-menu")
-                    .low()
-                    .h(px(36.))
-                    .px(px(8.))
-                    .rounded(px(10.))
+                let heading = h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .items_center()
                     .gap(px(8.))
-                    .accessibility_label(format!("Versions of {title}"));
-                #[cfg(all(test, feature = "test-support"))]
-                let button = button.debug_selector(|| "versions".into());
-                button
                     .child(
                         div()
                             .flex_none()
@@ -97,32 +109,55 @@ impl ArtifactView {
                             .xsmall()
                             .flex_none()
                             .text_color(p.muted_foreground),
-                    )
-                    .dropdown_menu(self.versions_menu(view.clone()))
+                    );
+                let button = buttons::bare("artifact-title-menu")
+                    .low()
+                    .min_w_0()
+                    .max_w_full()
+                    .overflow_hidden()
+                    .h(px(36.))
+                    .px(px(8.))
+                    .rounded(px(10.))
+                    .accessibility_label(format!("Versions of {title}"));
+                #[cfg(all(test, feature = "test-support"))]
+                let button = button.debug_selector(|| "versions".into());
+                let menu = button
+                    .child(heading)
+                    .dropdown_menu(self.versions_menu(view.clone()));
+                // The popover's trigger wrapper is what the top bar lays out, so the shrinking
+                // and truncating styles belong on a container around it.
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(menu)
                     .into_any_element()
             }
         };
-        let play = self.play_button(cx).low();
+        let play = action(self.play_button(cx));
         let dials = (self.hand.dials > 0 && self.is_live()).then(|| {
-            let button = buttons::glyph("design-dials")
-                .low()
-                .icon(IconName::SlidersHorizontal)
-                .tip("Dials");
+            let button = action(
+                buttons::glyph("design-dials")
+                    .icon(IconName::SlidersHorizontal)
+                    .tip("Dials"),
+            );
             #[cfg(all(test, feature = "test-support"))]
             let button = button.debug_selector(|| "dials".into());
             button.on_click(cx.listener(|this, _, _, cx| this.opens_dials(cx)))
         });
-        let share = buttons::glyph("artifact-share")
-            .low()
-            .icon(IconName::Share)
-            .tip("Share");
+        let share = action(
+            buttons::glyph("artifact-share")
+                .icon(IconName::Share)
+                .tip("Share"),
+        );
         #[cfg(all(test, feature = "test-support"))]
         let share = share.debug_selector(|| "share".into());
         let whole = (!self.store.read(cx).artifacts_open).then(|| {
-            let button = buttons::glyph("artifact-full-page")
-                .low()
-                .icon(IconName::ArrowUpRight)
-                .tip(super::made::FULL_PAGE);
+            let button = action(
+                buttons::glyph("artifact-full-page")
+                    .icon(IconName::ArrowUpRight)
+                    .tip(super::made::FULL_PAGE),
+            );
             #[cfg(all(test, feature = "test-support"))]
             let button = button.debug_selector(|| "full page".into());
             button.on_click(cx.listener(|this, _, _, cx| {
@@ -135,21 +170,18 @@ impl ArtifactView {
                 });
             }))
         });
-        let more = buttons::glyph("artifact-more")
-            .low()
-            .accessibility_label("More")
-            .icon(IconName::Ellipsis);
+        let more = action(
+            buttons::glyph("artifact-more")
+                .accessibility_label("More")
+                .icon(IconName::Ellipsis),
+        );
         #[cfg(all(test, feature = "test-support"))]
         let more = more.debug_selector(|| "more".into());
         let can_save = !self.store.read(cx).is_elsewhere();
-        h_flex()
+        let actions = h_flex()
             .flex_none()
-            .h(px(56.))
-            .px(px(18.))
-            .gap(px(6.))
             .items_center()
-            .child(left)
-            .child(div().flex_1())
+            .gap(px(6.))
             .child(play)
             .children(dials)
             .child(share.dropdown_menu_with_anchor(
@@ -157,7 +189,16 @@ impl ArtifactView {
                 self.share_menu(view.clone(), can_save),
             ))
             .children(whole)
-            .child(more.dropdown_menu_with_anchor(Anchor::TopRight, self.more_menu(view)))
+            .child(more.dropdown_menu_with_anchor(Anchor::TopRight, self.more_menu(view)));
+        h_flex()
+            .flex_none()
+            .w_full()
+            .h(px(56.))
+            .px(px(18.))
+            .gap(px(6.))
+            .items_center()
+            .child(left)
+            .child(actions)
             .into_any_element()
     }
 

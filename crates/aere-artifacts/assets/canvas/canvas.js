@@ -648,6 +648,7 @@ const canvas = (() => {
     it.isLoaded = true;
     if (state.isPhone !== undefined) { it.isPhone = !!state.isPhone; document.documentElement.classList.toggle('phone', it.isPhone); }
     // Only to be looked at, without a tool in sight: a small picture, a file that is saved.
+    const wasStill = it.isStill;
     if (state.isStill !== undefined) { it.isStill = !!state.isStill; document.documentElement.classList.toggle('still', it.isStill); }
     // What the app has over the bottom of it.
     if (state.below !== undefined) { it.below = Number(state.below) || 0; root.style.setProperty('--below', `${it.below}px`); }
@@ -670,7 +671,8 @@ const canvas = (() => {
       it.mode = state.mode === 'comment' || (state.mode === undefined && it.mode === 'comment') ? 'comment' : 'edit';
     } else if (state.mode && ['interact', 'edit', 'comment'].includes(state.mode)) {
       it.mode = state.mode;
-    } else if (!['interact', 'edit', 'comment'].includes(it.mode)) {
+    } else if (wasStill || !['interact', 'edit', 'comment'].includes(it.mode)) {
+      // A live design opens in Interact, never the Edit a still preview was put in.
       it.mode = 'interact';
     }
     root.dataset.mode = it.mode;
