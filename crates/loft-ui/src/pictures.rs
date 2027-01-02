@@ -213,13 +213,7 @@ thread_local! {
 /// The file at `path` is this version of it: one that was written again is
 /// read again.
 pub(crate) fn is_version(path: &std::path::Path, version: u64) {
-    const MAX_VERSIONS: usize = 2048;
-    VERSIONS.with_borrow_mut(|all| {
-        if all.len() >= MAX_VERSIONS && !all.contains_key(path) {
-            all.clear();
-        }
-        all.insert(path.to_path_buf(), version);
-    });
+    VERSIONS.with_borrow_mut(|all| all.insert(path.to_path_buf(), version));
 }
 
 pub(crate) fn version(path: &std::path::Path) -> u64 {

@@ -8,51 +8,49 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{App, HighlightStyle};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::hash::{Hash as _, Hasher as _};
 use std::ops::Range;
-use std::sync::Arc;
 
-const MAX_HIGHLIGHT_CACHE: usize = 128;
+const MAX_TOKEN_CACHE: usize = 128;
+const MAX_TOKEN_CACHE_ENTRY_BYTES: usize = 4 * 1024;
+const MAX_TOKEN_CACHE_TOTAL_BYTES: usize = 128 * 1024;
 
 #[derive(Default)]
-struct HighlightCache {
-    entries: HashMap<(usize, u64), (String, Vec<(Range<usize>, HighlightStyle)>)>,
-    order: VecDeque<(usize, u64)>,
+struct TokenCache {
+    entries: HashMap<String, Vec<(Range<usize>, Kind)>>,
+    order: VecDeque<String>,
+    total_bytes: usize,
 }
 
-impl HighlightCache {
-    fn get(&self, theme_id: usize, command: &str) -> Option<Vec<(Range<usize>, HighlightStyle)>> {
-        let key = (theme_id, hash_str(command));
-        self.entries
-            .get(&key)
-            .filter(|(cached, _)| cached == command)
-            .map(|(_, spans)| spans.clone())
+impl TokenCache {
+    fn entry_bytes(command: &str, spans: &[(Range<usize>, Kind)]) -> usize {
+        command.len() + spans.len() * std::mem::size_of::<(Range<usize>, Kind)>()
     }
 
-    fn insert(
-        &mut self,
-        theme_id: usize,
-        command: &str,
-        spans: Vec<(Range<usize>, HighlightStyle)>,
-    ) {
-        let key = (theme_id, hash_str(command));
-        if !self.entries.contains_key(&key) {
-            if self.order.len() >= MAX_HIGHLIGHT_CACHE
-                && let Some(oldest) = self.order.pop_front()
-            {
-                self.entries.remove(&oldest);
-            }
-            self.order.push_back(key);
+    fn get_or_tokenize(&mut self, command: &str) -> Vec<(Range<usize>, Kind)> {
+        if command.len() > MAX_TOKEN_CACHE_ENTRY_BYTES {
+            return tokens(command);
         }
-        self.entries.insert(key, (command.to_owned(), spans));
+        if let Some(spans) = self.entries.get(command) {
+            return spans.clone();
+        }
+        let spans = tokens(command);
+        let added = Self::entry_bytes(command, &spans);
+        while (self.entries.len() >= MAX_TOKEN_CACHE
+            || self.total_bytes.saturating_add(added) > MAX_TOKEN_CACHE_TOTAL_BYTES)
+            && let Some(oldest) = self.order.pop_front()
+        {
+            if let Some(old_spans) = self.entries.remove(&oldest) {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(Self::entry_bytes(&oldest, &old_spans));
+            }
+        }
+        let key = command.to_owned();
+        self.total_bytes = self.total_bytes.saturating_add(added);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, spans.clone());
+        spans
     }
-}
-
-fn hash_str(s: &str) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.len().hash(&mut h);
-    s.hash(&mut h);
-    h.finish()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,27 +82,22 @@ impl Kind {
     }
 }
 
-/// Highlights for `command`, as byte ranges (cached per theme + command).
+/// Highlights for `command`, as byte ranges. Caches theme-agnostic token ranges
+/// and applies the live syntax theme on every call so theme changes never serve
+/// stale styles.
 pub fn highlights(command: &str, cx: &App) -> Vec<(Range<usize>, HighlightStyle)> {
     thread_local! {
-        static CACHE: RefCell<HighlightCache> = RefCell::default();
+        static CACHE: RefCell<TokenCache> = RefCell::default();
     }
     let theme = &cx.theme().highlight_theme;
-    let theme_id = Arc::as_ptr(theme).addr();
-    CACHE.with(|cache| {
-        if let Some(hit) = cache.borrow().get(theme_id, command) {
-            return hit;
-        }
-        let spans: Vec<(Range<usize>, HighlightStyle)> = tokens(command)
-            .into_iter()
-            .filter_map(|(range, kind)| {
-                let style = kind.theme_names().iter().find_map(|n| theme.style(n))?;
-                Some((range, style))
-            })
-            .collect();
-        cache.borrow_mut().insert(theme_id, command, spans.clone());
-        spans
-    })
+    let spans = CACHE.with(|cache| cache.borrow_mut().get_or_tokenize(command));
+    spans
+        .into_iter()
+        .filter_map(|(range, kind)| {
+            let style = kind.theme_names().iter().find_map(|n| theme.style(n))?;
+            Some((range, style))
+        })
+        .collect()
 }
 
 const KEYWORDS: &[&str] = &[
@@ -376,25 +369,27 @@ mod tests {
     }
 
     #[test]
-    fn highlight_cache_hits_invalidates_on_theme_change_and_evicts() {
-        let mut cache = HighlightCache::default();
-        let sample = vec![(0..3, HighlightStyle::default())];
-        cache.insert(1, "git status", sample.clone());
-        assert_eq!(cache.get(1, "git status"), Some(sample.clone()));
-        // Different theme invalidates cleanly.
-        assert_eq!(cache.get(2, "git status"), None);
-        // Different command text misses cleanly.
-        assert_eq!(cache.get(1, "git diff"), None);
-        // Bounded capacity evicts the oldest entry.
-        for i in 0..(MAX_HIGHLIGHT_CACHE + 16) {
-            cache.insert(1, &format!("cmd-{i}"), sample.clone());
+    fn token_cache_reuses_entries_respects_byte_cap_and_evicts() {
+        let mut cache = TokenCache::default();
+        let first = cache.get_or_tokenize("git status --short");
+        assert_eq!(cache.entries.len(), 1);
+        let second = cache.get_or_tokenize("git status --short");
+        assert_eq!(first, second);
+        assert_eq!(cache.entries.len(), 1);
+        // Same-length different command misses cleanly and produces its own tokens.
+        let other = cache.get_or_tokenize("git diff   --stat ");
+        assert_ne!(first, other);
+        assert_eq!(cache.entries.len(), 2);
+        // Oversized commands are tokenized without being retained in cache.
+        let huge = format!("echo {}", "a".repeat(MAX_TOKEN_CACHE_ENTRY_BYTES + 1));
+        assert!(!cache.get_or_tokenize(&huge).is_empty());
+        assert!(!cache.entries.contains_key(&huge));
+        // Both count and total byte footprint stay strictly bounded.
+        for i in 0..(MAX_TOKEN_CACHE + 32) {
+            let cmd = format!("cargo test --package crate-{i} {}", "x".repeat(1200));
+            let _ = cache.get_or_tokenize(&cmd);
         }
-        assert!(cache.entries.len() <= MAX_HIGHLIGHT_CACHE);
-        assert_eq!(cache.get(1, "git status"), None);
-        assert!(
-            cache
-                .get(1, &format!("cmd-{}", MAX_HIGHLIGHT_CACHE + 15))
-                .is_some()
-        );
+        assert!(cache.entries.len() <= MAX_TOKEN_CACHE);
+        assert!(cache.total_bytes <= MAX_TOKEN_CACHE_TOTAL_BYTES);
     }
 }

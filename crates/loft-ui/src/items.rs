@@ -492,46 +492,62 @@ pub(crate) fn plain_markdown(text: &str) -> String {
     out
 }
 
-/// Cached [`plain_markdown`] per `(item_id, folded)`: reuses the exact same
-/// [`SharedString`] pointer across frames so `gpui-kit`'s `TextViewState`
-/// skips byte comparisons and re-escaping on every streaming repaint.
+/// Cached [`plain_markdown`] per `(item_id, folded)`: compares exact source
+/// bytes (zero hash-collision risk), bounds both entry count and total byte
+/// footprint, and reuses the exact same [`SharedString`] pointer across frames
+/// so `gpui-kit`'s `TextViewState` hits its O(1) fast path on every repaint.
 const MAX_PLAIN_MD_CACHE: usize = 128;
+const MAX_PLAIN_MD_ENTRY_BYTES: usize = 8 * 1024;
+const MAX_PLAIN_MD_TOTAL_BYTES: usize = 256 * 1024;
 
 #[derive(Default)]
 struct PlainMarkdownCache {
-    entries: std::collections::HashMap<(loft_protocol::ItemId, bool), (usize, u64, SharedString)>,
+    entries: std::collections::HashMap<(loft_protocol::ItemId, bool), (String, SharedString)>,
     order: std::collections::VecDeque<(loft_protocol::ItemId, bool)>,
+    total_bytes: usize,
 }
 
 impl PlainMarkdownCache {
+    fn entry_bytes(source: &str, escaped: &SharedString) -> usize {
+        source.len() + escaped.len()
+    }
+
     fn get_or_build(
         &mut self,
         id: &loft_protocol::ItemId,
         is_folded: bool,
         text: &str,
     ) -> SharedString {
-        use std::hash::{Hash as _, Hasher as _};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        text.hash(&mut h);
-        let hash = h.finish();
+        if text.len() > MAX_PLAIN_MD_ENTRY_BYTES {
+            return SharedString::from(plain_markdown(text));
+        }
         let key = (id.clone(), is_folded);
-        if let Some((len, cached_hash, escaped)) = self.entries.get(&key)
-            && *len == text.len()
-            && *cached_hash == hash
+        if let Some((cached_source, escaped)) = self.entries.get(&key)
+            && cached_source == text
         {
             return escaped.clone();
         }
         let escaped = SharedString::from(plain_markdown(text));
-        if !self.entries.contains_key(&key) {
-            if self.order.len() >= MAX_PLAIN_MD_CACHE
-                && let Some(oldest) = self.order.pop_front()
-            {
-                self.entries.remove(&oldest);
-            }
-            self.order.push_back(key.clone());
+        let added = Self::entry_bytes(text, &escaped);
+        if let Some((old_src, old_esc)) = self.entries.remove(&key) {
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(Self::entry_bytes(&old_src, &old_esc));
+            self.order.retain(|k| k != &key);
         }
-        self.entries
-            .insert(key, (text.len(), hash, escaped.clone()));
+        while (self.entries.len() >= MAX_PLAIN_MD_CACHE
+            || self.total_bytes.saturating_add(added) > MAX_PLAIN_MD_TOTAL_BYTES)
+            && let Some(oldest) = self.order.pop_front()
+        {
+            if let Some((old_src, old_esc)) = self.entries.remove(&oldest) {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(Self::entry_bytes(&old_src, &old_esc));
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(added);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, (text.to_owned(), escaped.clone()));
         escaped
     }
 }
@@ -1483,6 +1499,7 @@ fn render_now_line(
     let line = h_flex()
         .id(SharedString::from(format!("work-{}", turn.id.0)))
         .debug_selector(|| "now-line".into())
+        .relative()
         .min_w_0()
         .max_w_full()
         .gap(px(10.))
@@ -1490,10 +1507,21 @@ fn render_now_line(
         .text_color(p.muted_foreground)
         // (While it waits the pen rests.)
         .child(ink::wave(!shown.is_still, p))
-        // Piggyback on the shared low-rate clock rather than waking at 120 Hz:
-        // when `!shown.is_still`, `ink::wave` already registers on that clock.
-        .when(fading && shown.is_still, |d| {
-            d.child(crate::spinner::stepping(|_| div().into_any_element()))
+        // Register the shared 20 Hz fade clock out of flow (`absolute().size_0()`)
+        // so it adds zero flex gap and never shifts the row horizontally when the
+        // 180 ms fade finishes (instead of waking at 120 Hz via request_animation_frame).
+        .when(fading, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_0()
+                    .child(crate::spinner::looping(
+                        web_time::Duration::from_millis(180),
+                        |_| div().into_any_element(),
+                    )),
+            )
         })
         .child(
             h_flex()
@@ -4650,17 +4678,24 @@ mod tests {
         assert_eq!(first.as_ref(), "hello \\*world\\*");
         // Identical pointer so TextViewState::set_element_text hits its O(1) fast path.
         assert_eq!(first.as_ptr(), second.as_ptr());
-        // Folded and changed text invalidate cleanly.
+        // Folded and same-length different text invalidate via exact equality.
         let folded_val = cache.get_or_build(&id, true, "hello *world*");
         assert_ne!(first.as_ptr(), folded_val.as_ptr());
-        let updated = cache.get_or_build(&id, false, "changed #text");
-        assert_eq!(updated.as_ref(), "changed \\#text");
-        // Eviction keeps memory bounded.
+        let same_len = cache.get_or_build(&id, false, "hello #world#");
+        assert_eq!(same_len.as_ref(), "hello \\#world\\#");
+        // Oversized messages bypass cache retention.
+        let huge = "a".repeat(MAX_PLAIN_MD_ENTRY_BYTES + 1);
+        let _ = cache.get_or_build(&ItemId("huge".into()), false, &huge);
+        assert!(!cache.entries.contains_key(&(ItemId("huge".into()), false)));
+        // Eviction keeps both entry count and byte footprint bounded.
+        let chunk = "x".repeat(4 * 1024);
         for i in 0..(MAX_PLAIN_MD_CACHE + 16) {
             let k = ItemId(format!("u-{i}"));
-            let _ = cache.get_or_build(&k, false, "msg");
+            let _ = cache.get_or_build(&k, false, &chunk);
         }
         assert!(cache.entries.len() <= MAX_PLAIN_MD_CACHE);
+        assert_eq!(cache.order.len(), cache.entries.len());
+        assert!(cache.total_bytes <= MAX_PLAIN_MD_TOTAL_BYTES);
     }
 
     /// The numbers and the "…" are those of today's app (`AgentPastedText.folded`).
