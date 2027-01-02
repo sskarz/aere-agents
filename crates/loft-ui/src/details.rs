@@ -531,22 +531,24 @@ impl DetailsCard {
         if let Some(thread) = store.read(cx).threads.get(&thread_id).cloned() {
             let recount_on_finish = place != Place::Window;
             cx.observe(&thread, move |this, thread, cx| {
-                let Some((snap, done)) = ({
+                let (snap, done) = {
                     let state = thread.read(cx);
-                    state.model.as_ref().map(|model| {
-                        let snap = subagents_fingerprint(model);
-                        let done = recount_on_finish
-                            .then(|| {
-                                model
-                                    .last_turn()
-                                    .filter(|t| t.status.is_terminal())
-                                    .map(|t| t.id.clone())
-                            })
-                            .flatten();
-                        (snap, done)
-                    })
-                }) else {
-                    return;
+                    state
+                        .model
+                        .as_ref()
+                        .map(|model| {
+                            let snap = subagents_fingerprint(model);
+                            let done = recount_on_finish
+                                .then(|| {
+                                    model
+                                        .last_turn()
+                                        .filter(|t| t.status.is_terminal())
+                                        .map(|t| t.id.clone())
+                                })
+                                .flatten();
+                            (snap, done)
+                        })
+                        .unwrap_or_default()
                 };
                 let mut changed = snap != this.subagents_fp;
                 if changed {

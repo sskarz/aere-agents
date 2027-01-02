@@ -67,12 +67,20 @@ fn on_another_computer(path: &std::path::Path, cwd: &std::path::Path) -> bool {
 /// Width ÷ height of the image file at `path`, read from its header
 /// (cached, bounded).
 #[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static RATIOS: std::cell::RefCell<
+        std::collections::HashMap<(u64, std::path::PathBuf), Option<f32>>,
+    > = Default::default();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn forget_image_ratio(path: &std::path::Path) {
+    RATIOS.with(|cache| cache.borrow_mut().retain(|(_, p), _| p != path));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn image_ratio(path: &std::path::Path) -> Option<f32> {
     const MAX_RATIOS: usize = 512;
-    thread_local! {
-        static RATIOS: std::cell::RefCell<std::collections::HashMap<(u64, std::path::PathBuf), Option<f32>>> =
-            Default::default();
-    }
     RATIOS.with(|cache| {
         let mut cache = cache.borrow_mut();
         let key = (crate::pictures::version(path), path.to_path_buf());

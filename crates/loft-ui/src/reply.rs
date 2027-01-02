@@ -119,10 +119,7 @@ pub(crate) fn has_reply_content(item: &Item) -> bool {
         }
         _ => return false,
     };
-    if text.trim().is_empty() {
-        return false;
-    }
-    let mut buf = CleanedBuffer::new(1, 4);
+    let mut buf = CleanedBuffer::presence();
     strip_markdown_into(text, &mut buf);
     !buf.out.is_empty()
 }
@@ -140,6 +137,7 @@ struct CleanedBuffer {
     chars_count: usize,
     pending_space: bool,
     overflowed: bool,
+    stop_on_first: bool,
 }
 
 impl CleanedBuffer {
@@ -151,6 +149,19 @@ impl CleanedBuffer {
             chars_count: 0,
             pending_space: false,
             overflowed: max_chars == 0 || max_bytes == 0,
+            stop_on_first: false,
+        }
+    }
+
+    fn presence() -> Self {
+        Self {
+            out: String::with_capacity(4),
+            max_chars: 1,
+            max_bytes: 4,
+            chars_count: 0,
+            pending_space: false,
+            overflowed: false,
+            stop_on_first: true,
         }
     }
 
@@ -186,6 +197,9 @@ impl CleanedBuffer {
         }
         self.out.push(ch);
         self.chars_count += 1;
+        if self.stop_on_first {
+            self.overflowed = true;
+        }
     }
 
     fn push_str(&mut self, text: &str) {
@@ -271,43 +285,92 @@ fn clean_markdown(input: &str, max_chars: usize, max_bytes: usize) -> String {
     buf.finish()
 }
 
-fn strip_markdown_into(input: &str, out: &mut CleanedBuffer) {
+fn trim_line_start(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    for (idx, ch) in s.char_indices() {
+        if ch == '\n' || (ch == '\r' && bytes.get(idx + 1) == Some(&b'\n')) || !ch.is_whitespace() {
+            return &s[idx..];
+        }
+    }
+    ""
+}
+
+fn skip_line_ending(s: &str) -> &str {
+    s.strip_prefix("\r\n")
+        .or_else(|| s.strip_prefix('\n'))
+        .unwrap_or(s)
+}
+
+fn skip_rest_of_line(s: &str) -> &str {
+    match s.find('\n') {
+        Some(nl) => &s[nl + 1..],
+        None => "",
+    }
+}
+
+/// Streams Markdown lines directly from `input` without calling `str::lines()`
+/// (which scans to the next newline before yielding) and returns how many
+/// source bytes were inspected before stopping.
+fn strip_markdown_into(input: &str, out: &mut CleanedBuffer) -> usize {
+    let total = input.len();
+    let mut rest = input;
     let mut in_fence = false;
-    for raw_line in input.lines() {
-        if out.is_full() {
+    while !rest.is_empty() && !out.is_full() {
+        rest = trim_line_start(rest);
+        if rest.is_empty() {
             break;
         }
-        let line = raw_line.trim();
-        if line.starts_with("```") || line.starts_with("~~~") {
-            in_fence = !in_fence;
+        if let Some(after) = rest
+            .strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix('\n'))
+        {
+            rest = after;
             continue;
         }
-        if line.is_empty() {
+        if rest.starts_with("```") || rest.starts_with("~~~") {
+            in_fence = !in_fence;
+            rest = skip_rest_of_line(rest);
             continue;
         }
         out.mark_break();
         if in_fence {
-            out.push_str(line);
+            let bytes = rest.as_bytes();
+            let mut consumed = 0;
+            for (idx, ch) in rest.char_indices() {
+                if ch == '\n' || (ch == '\r' && bytes.get(idx + 1) == Some(&b'\n')) {
+                    consumed = idx;
+                    break;
+                }
+                out.push_char(ch);
+                consumed = idx + ch.len_utf8();
+                if out.is_full() {
+                    break;
+                }
+            }
+            rest = &rest[consumed..];
+            if !out.is_full() {
+                rest = skip_line_ending(rest);
+            }
             continue;
         }
         // Strip leading blockquote markers, headings, and list bullets/numbers.
-        let mut s = line;
-        while let Some(rest) = s.strip_prefix('>') {
-            s = rest.trim_start();
+        let mut s = rest;
+        while let Some(after) = s.strip_prefix('>') {
+            s = trim_line_start(after);
         }
         let hashes = s.bytes().take_while(|&b| b == b'#').count();
         if (1..=6).contains(&hashes) && s.as_bytes().get(hashes) == Some(&b' ') {
-            s = s[hashes + 1..].trim_start();
+            s = trim_line_start(&s[hashes + 1..]);
         }
-        if let Some(rest) = s
+        if let Some(after) = s
             .strip_prefix("- ")
             .or_else(|| s.strip_prefix("* "))
             .or_else(|| s.strip_prefix("+ "))
         {
-            s = rest.trim_start();
+            s = trim_line_start(after);
             for check in ["[x] ", "[X] ", "[ ] "] {
-                if let Some(after) = s.strip_prefix(check) {
-                    s = after;
+                if let Some(after_check) = s.strip_prefix(check) {
+                    s = after_check;
                     break;
                 }
             }
@@ -318,34 +381,45 @@ fn strip_markdown_into(input: &str, out: &mut CleanedBuffer) {
                 && matches!(s.as_bytes().get(digits), Some(b'.' | b')'))
                 && s.as_bytes().get(digits + 1) == Some(&b' ')
             {
-                s = s[digits + 2..].trim_start();
+                s = trim_line_start(&s[digits + 2..]);
             }
         }
-        strip_inline_markdown_into(s, out);
+        let consumed = strip_inline_markdown_into(s, out);
+        rest = &s[consumed..];
+        if !out.is_full() {
+            rest = skip_line_ending(rest);
+        }
     }
+    total - rest.len()
 }
 
 fn find_closing_backticks(s: &str, ticks: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut j = 0;
-    while let Some(rel) = s[j..].find('`') {
-        let run_start = j + rel;
-        let run_len = bytes[run_start..]
-            .iter()
-            .take_while(|&&b| b == b'`')
-            .count();
-        if run_len >= ticks {
-            return Some(run_start + run_len - ticks);
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\n' => return None,
+            b'\r' if bytes.get(j + 1) == Some(&b'\n') => return None,
+            b'`' => {
+                let run_len = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+                if run_len >= ticks {
+                    return Some(j + run_len - ticks);
+                }
+                j += run_len;
+            }
+            _ => j += 1,
         }
-        j = run_start + run_len;
     }
     None
 }
 
-fn strip_inline_markdown_into(line: &str, out: &mut CleanedBuffer) {
+fn strip_inline_markdown_into(line: &str, out: &mut CleanedBuffer) -> usize {
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < line.len() && !out.is_full() {
+        if bytes[i] == b'\n' || (bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n')) {
+            break;
+        }
         let Some(ch) = line[i..].chars().next() else {
             break;
         };
@@ -418,15 +492,33 @@ fn strip_inline_markdown_into(line: &str, out: &mut CleanedBuffer) {
         out.push_char(ch);
         i += ch.len_utf8();
     }
+    i
 }
 
 fn parse_md_link(line: &str, start: usize) -> Option<(&str, usize)> {
-    let cb = start + 1 + line[start + 1..].find(']')?;
-    if line.as_bytes().get(cb + 1) != Some(&b'(') {
+    let bytes = line.as_bytes();
+    let mut cb = start + 1;
+    while cb < bytes.len() {
+        match bytes[cb] {
+            b'\n' => return None,
+            b'\r' if bytes.get(cb + 1) == Some(&b'\n') => return None,
+            b']' => break,
+            _ => cb += 1,
+        }
+    }
+    if bytes.get(cb) != Some(&b']') || bytes.get(cb + 1) != Some(&b'(') {
         return None;
     }
-    let cp = cb + 2 + line[cb + 2..].find(')')?;
-    Some((&line[start + 1..cb], cp + 1))
+    let mut cp = cb + 2;
+    while cp < bytes.len() {
+        match bytes[cp] {
+            b'\n' => return None,
+            b'\r' if bytes.get(cp + 1) == Some(&b'\n') => return None,
+            b')' => return Some((&line[start + 1..cb], cp + 1)),
+            _ => cp += 1,
+        }
+    }
+    None
 }
 
 /// Formats the structured prompt prefix sent strictly in the user message text.
@@ -818,8 +910,17 @@ mod tests {
             "Hello"
         );
 
-        // Giant single-line message stops early without scanning the full line.
+        // Giant single-line message stops early without scanning the 100 KB line.
         let huge_line = "word ".repeat(20_000);
+        let mut presence = CleanedBuffer::presence();
+        let presence_scanned = strip_markdown_into(&huge_line, &mut presence);
+        assert_eq!(presence.out, "w");
+        assert_eq!(presence_scanned, 1);
+
+        let mut excerpt_buf = CleanedBuffer::new(MAX_EXCERPT_CHARS, MAX_EXCERPT_BYTES);
+        let excerpt_scanned = strip_markdown_into(&huge_line, &mut excerpt_buf);
+        assert!(excerpt_scanned < 512);
+
         let huge_msg = make_item(
             "h1",
             json!({"kind": "assistant_message", "text": huge_line}),
