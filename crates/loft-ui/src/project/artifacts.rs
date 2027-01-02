@@ -99,6 +99,18 @@ fn machine_of(artifact: &ArtifactInfo) -> &str {
 fn in_machine_scope(artifact: &ArtifactInfo, machine: Option<&str>) -> bool {
     machine.is_none_or(|id| machine_of(artifact) == id)
 }
+/// Whether the search finds an artifact by its own machine's ID or resolved name.
+fn machine_is_found(
+    artifact: &ArtifactInfo,
+    query: &Query,
+    machine_names: &HashMap<String, SharedString>,
+) -> bool {
+    let id = machine_of(artifact);
+    query.finds(&fold(id))
+        || machine_names
+            .get(id)
+            .is_some_and(|name| query.finds(&fold(name)))
+}
 /// One machine's scope, with its display name and whether it is online.
 fn machine_scope_of(id: &str, here: &SharedString, store: &AppStore) -> MachineScope {
     if id == HERE {
@@ -680,19 +692,14 @@ impl ArtifactsView {
             .by
             .take_if(|by| !self.artifacts.iter().any(|a| a.by == *by));
         self.machine
-            .take_if(|id| !machines.iter().any(|machine| machine == id));
-        let here = self.here.clone();
+            .take_if(|id| machines.len() <= 1 || !machines.iter().any(|machine| machine == id));
         let machine = self.machine.clone();
         let names = self.project.is_none().then_some(&self.named);
         let name = |a: &ArtifactInfo| names.and_then(|names| names.get(&a.project_id));
         let is_found = |a: &ArtifactInfo| {
             super::shelf::is_found(a, &self.query)
                 || name(a).is_some_and(|(name, _)| self.query.finds(&fold(name)))
-                || self.query.finds(&fold(&here))
-                || self.query.finds(&fold(machine_of(a)))
-                || machine_names
-                    .get(machine_of(a))
-                    .is_some_and(|machine| self.query.finds(&fold(machine)))
+                || machine_is_found(a, &self.query, &machine_names)
         };
         let is_scoped = |a: &ArtifactInfo| in_machine_scope(a, machine.as_deref());
         let found = self.artifacts.iter().enumerate();
@@ -811,69 +818,72 @@ impl ArtifactsView {
             .selected(filters.by.is_some())
             .dropdown_menu(by_maker);
         let machines = self.machines(cx);
-        let mut machine_choices: Vec<(Option<String>, SharedString, bool, bool)> =
-            vec![(None, all_machines_label(), self.machine.is_none(), true)];
-        for machine in machines {
-            let is_on = self.machine.as_deref() == Some(machine.id.as_str());
-            let name = crate::command_text::words_on_a_line(
-                &machine.name,
-                if is_narrow { 14 } else { 24 },
-            );
-            machine_choices.push((
-                Some(machine.id),
-                SharedString::from(name),
-                is_on,
-                machine.is_on,
-            ));
-        }
-        let machine_total = machine_choices.len();
-        let mut segments: Vec<AnyElement> = Vec::new();
-        for (ix, (id, label, is_on, online)) in machine_choices.into_iter().enumerate() {
-            let seg_view = view.clone();
-            let accessible = match &id {
-                Some(_) => format!(
-                    "Machine: {label}, {}",
-                    match online {
-                        true => "online",
-                        false => "away",
-                    }
-                ),
-                None => format!("All machines: {label}"),
-            };
-            let segment =
-                buttons::pick(SharedString::from(format!("artifact-machine-{ix}")), is_on);
-            #[cfg(all(test, feature = "test-support"))]
-            let segment = {
-                let words = format!("machine {label}");
-                segment.debug_selector(move || words.clone())
-            };
-            let segment = machine_segment(segment, is_on, p);
-            let segment = match ix + 1 < machine_total {
-                true => segment.border_r_1().border_color(p.border),
-                false => segment,
-            };
-            segments.push(
-                segment
-                    .label(label)
-                    .accessibility_label(accessible)
-                    .selected(is_on)
-                    .on_click(move |_, _, cx| {
-                        let id = id.clone();
-                        _ = seg_view.update(cx, |view, cx| view.filter_machine(id, cx));
-                    })
-                    .into_any_element(),
-            );
-        }
-        let machine_bar = h_flex()
-            .flex_none()
-            .items_center()
-            .rounded(px(8.))
-            .border(px(1.4))
-            .border_color(p.foreground)
-            .bg(p.background)
-            .overflow_hidden()
-            .shadow(ink_shadow(2., p))
-            .children(segments);
+        let machine_bar = (machines.len() > 1).then(|| {
+            let mut machine_choices: Vec<(Option<String>, SharedString, bool, bool)> =
+                vec![(None, all_machines_label(), self.machine.is_none(), true)];
+            for machine in machines {
+                let is_on = self.machine.as_deref() == Some(machine.id.as_str());
+                let name = crate::command_text::words_on_a_line(
+                    &machine.name,
+                    if is_narrow { 14 } else { 24 },
+                );
+                machine_choices.push((
+                    Some(machine.id),
+                    SharedString::from(name),
+                    is_on,
+                    machine.is_on,
+                ));
+            }
+            let machine_total = machine_choices.len();
+            let mut segments: Vec<AnyElement> = Vec::new();
+            for (ix, (id, label, is_on, online)) in machine_choices.into_iter().enumerate() {
+                let seg_view = view.clone();
+                let accessible = match &id {
+                    Some(_) => format!(
+                        "Machine: {label}, {}",
+                        match online {
+                            true => "online",
+                            false => "away",
+                        }
+                    ),
+                    None => format!("All machines: {label}"),
+                };
+                let segment =
+                    buttons::pick(SharedString::from(format!("artifact-machine-{ix}")), is_on);
+                #[cfg(all(test, feature = "test-support"))]
+                let segment = {
+                    let words = format!("machine {label}");
+                    segment.debug_selector(move || words.clone())
+                };
+                let segment = machine_segment(segment, is_on, p);
+                let segment = match ix + 1 < machine_total {
+                    true => segment.border_r_1().border_color(p.border),
+                    false => segment,
+                };
+                segments.push(
+                    segment
+                        .label(label)
+                        .accessibility_label(accessible)
+                        .selected(is_on)
+                        .on_click(move |_, _, cx| {
+                            let id = id.clone();
+                            _ = seg_view.update(cx, |view, cx| view.filter_machine(id, cx));
+                        })
+                        .into_any_element(),
+                );
+            }
+            h_flex()
+                .flex_none()
+                .items_center()
+                .rounded(px(8.))
+                .border(px(1.4))
+                .border_color(p.foreground)
+                .bg(p.background)
+                .overflow_hidden()
+                .shadow(ink_shadow(2., p))
+                .children(segments)
+                .into_any_element()
+        });
         let mut choices: Vec<Option<ArtifactKind>> = vec![None];
         choices.extend(
             KINDS
@@ -921,7 +931,7 @@ impl ArtifactsView {
             v_flex()
                 .w_full()
                 .gap(px(8.))
-                .child(h_flex().w_full().child(machine_bar))
+                .children(machine_bar)
                 .child(
                     h_flex()
                         .w_full()
@@ -944,7 +954,7 @@ impl ArtifactsView {
                 .w_full()
                 .items_center()
                 .gap(px(8.))
-                .child(machine_bar)
+                .children(machine_bar)
                 .child(maker)
                 .child(
                     h_flex()
@@ -1613,5 +1623,26 @@ mod tests {
         assert!(!in_machine_scope(&other, Some(HERE)));
         assert!(in_machine_scope(&other, Some("mini")));
         assert!(!in_machine_scope(&local, Some("mini")));
+    }
+
+    #[test]
+    fn searching_a_local_machine_name_does_not_match_a_remote_artifact() {
+        let local = of_kind(ArtifactKind::Page);
+        let mut other = of_kind(ArtifactKind::Design);
+        other.thread_id = loft_protocol::ThreadId::there("mini", "chat");
+        other.title = "Other clip".into();
+        let names = std::collections::HashMap::from([
+            (HERE.to_owned(), SharedString::from("Local Studio")),
+            ("mini".to_owned(), SharedString::from("Mac Mini")),
+        ]);
+        let local_name = Query::new("Local Studio");
+        assert!(machine_is_found(&local, &local_name, &names));
+        assert!(!machine_is_found(&other, &local_name, &names));
+        let other_name = Query::new("Mac Mini");
+        assert!(machine_is_found(&other, &other_name, &names));
+        assert!(!machine_is_found(&local, &other_name, &names));
+        // By machine ID too.
+        assert!(machine_is_found(&other, &Query::new("mini"), &names));
+        assert!(!machine_is_found(&local, &Query::new("mini"), &names));
     }
 }
