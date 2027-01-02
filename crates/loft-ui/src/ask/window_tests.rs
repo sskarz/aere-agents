@@ -356,3 +356,64 @@ fn no_button_is_pressed_as_it_comes(cx: &mut TestAppContext) {
         assert_eq!(app.told().is_empty(), is_first_of_three, "{kind} {button}");
     }
 }
+
+/// An in-chat permission card carrying `ALLOW_HERE` offers "Always allow in this project"
+/// when disclosure is complete, and withholds it when disclosure is incomplete.
+#[gpui::test]
+fn permission_card_offers_and_sends_allow_here_when_complete(cx: &mut TestAppContext) {
+    let mut app = Shown::with_box(cx);
+    app.store.update(app.cx, |store, _| {
+        store.stand_in = Some(std::rc::Rc::new(|_| Ok(loft_protocol::Response::Ok)));
+    });
+    app.told();
+    app.asks_for(
+        "chat",
+        "perm-ok",
+        "tool_approval",
+        json!({
+            "tool": "mcp__agentloft__notify_person",
+            "input": { "message": "Done" },
+            loft_protocol::ALLOW_HERE: loft_protocol::Allowed::ProjectTools,
+        }),
+    );
+    assert!(app.is_there("AllowOnce"));
+    assert!(app.is_there("AllowHere"));
+    app.waits(5_000);
+    app.presses_on("AllowHere");
+    app.cx.run_until_parked();
+    let sent = built::sent();
+    assert!(
+        sent.iter().any(|req| matches!(
+            req,
+            Request::PressCard {
+                thread_id,
+                request_id,
+                press: loft_protocol::CardPress::AllowHere,
+                ..
+            } if thread_id.as_str() == "chat" && request_id.as_str() == "perm-ok"
+        )),
+        "expected request-scoped CardPress::AllowHere in {sent:?}"
+    );
+    assert!(
+        !sent
+            .iter()
+            .any(|req| matches!(req, Request::PutBackAllowed { .. })),
+        "in-chat AllowHere must not use terminal-gated PutBackAllowed: {sent:?}"
+    );
+
+    // Oversized payload triggers incomplete-disclosure safety guard: no AllowOnce or AllowHere.
+    app.hears("chat", "perm-ok");
+    app.asks_for(
+        "chat",
+        "perm-huge",
+        "tool_approval",
+        json!({
+            "tool": "mcp__agentloft__notify_person",
+            "input": { "message": "x".repeat(40_000) },
+            loft_protocol::ALLOW_HERE: loft_protocol::Allowed::ProjectTools,
+        }),
+    );
+    assert!(!app.is_there("AllowOnce"));
+    assert!(!app.is_there("AllowHere"));
+    assert!(app.is_there("Deny"));
+}

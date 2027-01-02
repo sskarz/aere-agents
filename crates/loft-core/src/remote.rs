@@ -843,7 +843,7 @@ impl Core {
             Request::PressCard {
                 thread_id,
                 request_id,
-                press: CardPress::AllowOnce,
+                press: CardPress::AllowOnce | CardPress::AllowHere,
                 ..
             } if self.asks_for_a_browser(thread_id, request_id)? => {
                 Err(forbidden("Setting up a browser"))
@@ -861,11 +861,9 @@ impl Core {
             Request::MachineWork | Request::SetMachineWork { .. } => {
                 Err(forbidden("Saying where agents may work"))
             }
-            // A yes for good is one to commands.
-            Request::PressCard {
-                press: CardPress::AllowHere,
-                ..
-            } if !policy.allow_terminal => Err(terminals_off()),
+            // Request-scoped `CardPress::AllowHere` is validated against an open
+            // request's `ALLOW_HERE` metadata on the host, so it does not require
+            // terminal access (unlike arbitrary `PutBackAllowed`).
             Request::RespondRequest { .. } | Request::PressCard { .. } => Ok(()),
             Request::ListAllowed { .. } | Request::TakeBackAllowed { .. } => Ok(()),
             // Which program runs here, and downloading one.
@@ -2027,7 +2025,9 @@ mod tests {
         };
         assert!(f.core.check_remote(&allow, &WEB).is_err());
         assert!(f.core.check_remote(&allow, &with_terminal).is_ok());
-        // So is one for good, and having it back.
+        // Request-scoped `CardPress::AllowHere` works without terminal access
+        // (validated against the open request on the host); arbitrary `PutBackAllowed`
+        // still requires terminal access.
         let press = Request::PressCard {
             project_id: f.project_id.clone(),
             thread_id: ThreadId::new(),
@@ -2039,10 +2039,10 @@ mod tests {
             allowed: loft_protocol::Allowed::Read,
             at: 0,
         };
-        for yes in [press, back] {
-            assert!(f.core.check_remote(&yes, &WEB).is_err());
-            assert!(f.core.check_remote(&yes, &with_terminal).is_ok());
-        }
+        assert!(f.core.check_remote(&press, &WEB).is_ok());
+        assert!(f.core.check_remote(&press, &with_terminal).is_ok());
+        assert!(f.core.check_remote(&back, &WEB).is_err());
+        assert!(f.core.check_remote(&back, &with_terminal).is_ok());
         assert!(
             f.core
                 .check_remote_topic(&Topic::Terminal(id), &with_terminal)

@@ -723,6 +723,7 @@ fn waits(
             "search" => "Search all files of the project",
             "edit" => "Change any file of the project",
             "memory" => "Use the project\u{2019}s memory",
+            "project" => "Use this project\u{2019}s Aere tools",
             _ => "Run exactly this command in this folder",
         },
         Wants::Question(_) => "",

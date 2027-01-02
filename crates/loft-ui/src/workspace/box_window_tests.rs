@@ -423,6 +423,66 @@ fn the_waiting_messages_have_their_buttons(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn queued_reply_renders_ink_tether_and_restores_quote_bar_on_edit(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    let body = "Line one of the queued reply.\n\nLine two keeps full multiline detail.";
+    let live_reply = json!({
+        "id": 10,
+        "queued_at_ms": 0,
+        "text": format!("Replying to Antigravity:\n> Cue mockups ready.\n\n{body}"),
+        "from": {
+            "who": "reply",
+            "target": "chat-0",
+            "speaker": "Antigravity",
+            "excerpt": "Cue mockups ready.",
+        },
+    });
+    app.works("claude", vec![live_reply]);
+    assert!(app.is_shown("queued-0"));
+    assert!(app.is_shown("reply ink tether"));
+    assert!(!app.is_shown("reply ink tether trimmed"));
+    let body_bounds = app
+        .cx
+        .debug_bounds("queued-reply-body-0")
+        .expect("queued reply body bubble");
+    assert!(
+        body_bounds.size.height > px(28.),
+        "multiline queued reply must not be clipped to a 28px single-line preview: {body_bounds:?}"
+    );
+    let spoken = app.tree().names();
+    assert!(
+        spoken.iter().any(
+            |n| n.contains("Replying to Antigravity (Cue mockups ready.)")
+                && n.contains("Line one of the queued reply.")
+                && n.contains("Line two keeps full multiline detail.")
+        ),
+        "expected full spoken reply accessibility name in {spoken:?}"
+    );
+
+    // Editing a queued reply restores the docked quote bar and full multiline body (not raw header).
+    app.reader_presses("Put this queued message back in the box");
+    assert_eq!(app.asked(), [TookOut(10)]);
+    assert_eq!(app.holds(), body);
+    assert!(app.is_shown("reply quote bar"));
+
+    // A queued reply whose target was trimmed renders in the muted trimmed tether state.
+    let trimmed_reply = json!({
+        "id": 11,
+        "queued_at_ms": 0,
+        "text": "Replying to Antigravity:\n> Gone.\n\nStill queued",
+        "from": {
+            "who": "reply",
+            "target": "missing-target",
+            "speaker": "Antigravity",
+            "excerpt": "Gone.",
+        },
+    });
+    app.has_waiting(vec![trimmed_reply]);
+    assert!(app.is_shown("queued-0"));
+    assert!(app.is_shown("reply ink tether trimmed"));
+}
+
+#[gpui::test]
 fn a_waiting_message_is_dragged_to_its_place(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.works("claude", waiting(&["one", "two", "three"]));

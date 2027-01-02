@@ -388,8 +388,11 @@ fn stopped_at(store: &Store, id: &ThreadId, turns: &[Turn]) -> anyhow::Result<Op
 
 /// Whether the person said this: typed, answered or allowed it.
 pub(crate) fn is_their_word(message: &QueuedMessage) -> bool {
-    use MessageFrom::{Allowed, Answer};
-    matches!(message.from, None | Some(Answer { .. } | Allowed))
+    use MessageFrom::{Allowed, Answer, Reply};
+    matches!(
+        message.from,
+        None | Some(Answer { .. } | Allowed | Reply { .. })
+    )
 }
 
 /// Whether a message that no agent got goes back in line when the person stops
@@ -410,7 +413,8 @@ pub(crate) fn was_stopped(thread: &Thread, turn: &Turn) -> bool {
 fn has_persons(stopped_at: Option<i64>, line: &[QueuedMessage]) -> bool {
     let is_held =
         |m: &QueuedMessage| is_their_word(m) && stopped_at.is_some_and(|at| m.queued_at_ms <= at);
-    line.iter().any(|m| m.from.is_none() || is_held(m))
+    line.iter()
+        .any(|m| matches!(m.from, None | Some(MessageFrom::Reply { .. })) || is_held(m))
 }
 
 /// Whether all of `line` was there when the person stopped the thread, or
@@ -613,20 +617,6 @@ fn notice(waits: Waits) -> aere_inbox::Notice {
 /// is allowed in the thread. `folder`: where the thread works.
 fn permission(request: &RuntimeRequest, folder: &str) -> Wants {
     let detail = &request.detail;
-    if request.is_notify_person() {
-        let message = detail["message"].as_str().unwrap_or_default();
-        let tool = if message.is_empty() {
-            request.title.clone()
-        } else {
-            format!("{} — {message}", request.title)
-        };
-        return Wants::Permission {
-            tool,
-            kind: "execute".to_owned(),
-            offers_always: false,
-            no_always: None,
-        };
-    }
     let offers = Allowed::deserialize(&detail[ALLOW_HERE]).ok();
     let no_always = detail[NOT_HERE].as_str().map(str::to_owned);
     if let Some((kind, tool)) = about_files(request, folder, offers.as_ref()) {
@@ -1485,10 +1475,10 @@ fn in_coordinator(now: Duration, known: &mut Known, home: &mut Home, event: &Eve
                 && item.turn_id == known.turn
                 && !is_lost(item)
             {
-                known.is_persons = from.is_none();
+                known.is_persons = matches!(from, None | Some(MessageFrom::Reply { .. }));
                 known.rests = None;
                 match from {
-                    None => {
+                    None | Some(MessageFrom::Reply { .. }) => {
                         let message = Outgoing::typed(text.clone(), attachments.clone());
                         // A command is for the agent's program.
                         home.latest = (!text.starts_with('/')).then_some(message);
@@ -2504,6 +2494,23 @@ impl Core {
             Some(is_taken)
         });
         if is_taken != Some(true) {
+            // An in-chat permission card (such as the coordinator's own) is not tracked
+            // as a thread card in the inbox; once `would_allow` verified the open request
+            // still matches `ALLOW_HERE`, approve it and persist the project rule.
+            if matches!(press, CardPress::AllowHere)
+                && let Some(what) = for_good
+            {
+                self.respond(
+                    thread,
+                    request.clone(),
+                    DecisionKind::AllowOnce,
+                    None,
+                    None,
+                    is_elsewhere,
+                )
+                .await?;
+                return self.allow_here(project, what, None).map(|()| Response::Ok);
+            }
             let chat = self.coordinator_of(project);
             let is_there = self.with_store(|s| {
                 let is_it = |r: &RuntimeRequest| r.id == *request;

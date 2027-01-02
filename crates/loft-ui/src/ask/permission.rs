@@ -236,6 +236,26 @@ pub(crate) fn allowed_decisions(req: &RuntimeRequest, is_incomplete: bool) -> Ve
         .collect()
 }
 
+/// Project-scoped "Always allow in this project" rule offered by the host via
+/// `ALLOW_HERE`, including on remote threads. Withheld only for genuine safety
+/// guards: incomplete/truncated disclosure, requests that do not allow approval,
+/// web-only browser setup blocks, or requests with no durable rule scope (such
+/// as temporary single-tab lends or non-project requests).
+pub(crate) fn offered_allow_here(
+    req: &RuntimeRequest,
+    is_incomplete: bool,
+) -> Option<loft_protocol::Allowed> {
+    if is_incomplete
+        || !req.options.contains(&DecisionKind::AllowOnce)
+        || !crate::browser_setup::may_answer(req, DecisionKind::AllowOnce)
+    {
+        return None;
+    }
+    req.detail
+        .get(loft_protocol::ALLOW_HERE)
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+}
+
 /// Formats a string as a canonical JSON-quoted, bidi/control-escaped string literal
 /// so type and whitespace boundaries remain unambiguous without reserializing content.
 fn json_str(text: &str) -> String {
@@ -387,7 +407,7 @@ pub(crate) fn card(
         .is_none()
         .then(|| disclosure_of(req, cwd))
         .flatten();
-    let asked = asked_lines(req, cwd, crate::workspace::harness_name(harness));
+    let mut asked = asked_lines(req, cwd, crate::workspace::harness_name(harness));
     let is_incomplete = is_card_incomplete(
         is_grant_cut,
         grant_lines.is_some(),
@@ -395,6 +415,23 @@ pub(crate) fn card(
         asked.body.is_some(),
     );
     let options = allowed_decisions(req, is_incomplete).into_iter();
+    let allow_here = offered_allow_here(req, is_incomplete).and_then(|_| {
+        store
+            .read(cx)
+            .workspace
+            .thread(&req.thread_id)
+            .map(|thread| thread.project_id.clone())
+    });
+    if allow_here.is_none()
+        && !is_incomplete
+        && let Some(why) = req
+            .detail
+            .get(loft_protocol::NOT_HERE)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    {
+        asked.notes.push(why.to_owned());
+    }
     let body_text = grant_lines
         .clone()
         .or_else(|| disclosure.as_ref().map(|d| d.text.clone()))
@@ -434,14 +471,59 @@ pub(crate) fn card(
         no.append(&mut yes);
         buttons::row(extras, no)
     } else {
-        let rows = options.enumerate().map(|(at, decision)| {
+        let mut rows = Vec::new();
+        let mut insert_here = allow_here;
+        let push_here = |rows: &mut Vec<gpui_kit::Stateful<gpui_kit::Div>>,
+                         project_id: loft_protocol::ProjectId| {
+            let at = rows.len() + 1;
+            let row = answer(
+                SharedString::from(format!("{}-AllowHere", req.id)),
+                at,
+                "Always allow in this project",
+                true,
+                p,
+            );
+            #[cfg(all(test, feature = "test-support"))]
+            let row = row.debug_selector(|| "AllowHere".into());
+            let store = store.clone();
+            let (thread_id, request_id) = (req.thread_id.clone(), req.id.clone());
+            rows.push(
+                row.on_click(move |e: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    if crate::just_came::ignores(&store, &request_id, e, cx) {
+                        return;
+                    }
+                    let (project_id, thread_id, request_id) =
+                        (project_id.clone(), thread_id.clone(), request_id.clone());
+                    store.update(cx, |s, cx| {
+                        s.press_card(
+                            project_id,
+                            thread_id,
+                            request_id,
+                            loft_protocol::CardPress::AllowHere,
+                            cx,
+                            |_| {},
+                        );
+                    });
+                }),
+            );
+        };
+        for decision in options {
+            if matches!(decision, DecisionKind::Deny | DecisionKind::DenyAndStop)
+                && let Some(project_id) = insert_here.take()
+            {
+                push_here(&mut rows, project_id);
+            }
+            let at = rows.len() + 1;
             let words = req.label(decision);
-            let row = answer(id(decision), at + 1, words, true, p);
+            let row = answer(id(decision), at, words, true, p);
             #[cfg(all(test, feature = "test-support"))]
             let row = row.debug_selector(|| format!("{decision:?}"));
-            row.on_click(press(decision))
-        });
-        answers(rows.collect(), is_low(window))
+            rows.push(row.on_click(press(decision)));
+        }
+        if let Some(project_id) = insert_here.take() {
+            push_here(&mut rows, project_id);
+        }
+        answers(rows, is_low(window))
     };
     let face = crate::ask::card::Face {
         key: SharedString::from(req.id.0.clone()),
@@ -816,5 +898,55 @@ mod tests {
             allowed_decisions(&make(json!({}), all_opts), true),
             vec![DecisionKind::Deny]
         );
+    }
+
+    #[test]
+    fn offered_allow_here_respects_completeness_and_local_guards() {
+        let make = |thread_id: &str, detail: Value, options: Vec<DecisionKind>| -> RuntimeRequest {
+            serde_json::from_value(json!({
+                "id": "r", "thread_id": thread_id, "turn_id": null, "item_id": null,
+                "kind": "tool_approval", "title": "Tool call", "options": options,
+                "status": "open", "decision": null, "opened_at_ms": 0, "detail": detail,
+            }))
+            .unwrap()
+        };
+        let detail = json!({
+            "tool": "mcp__agentloft__notify_person",
+            "input": {"message": "Done"},
+            loft_protocol::ALLOW_HERE: loft_protocol::Allowed::ProjectTools,
+        });
+        let once_deny = vec![DecisionKind::AllowOnce, DecisionKind::Deny];
+
+        // Normal tool permission with ALLOW_HERE offers project-wide Always Allow even when
+        // the harness itself only sent [AllowOnce, Deny].
+        let req = make("t1", detail.clone(), once_deny.clone());
+        assert_eq!(
+            offered_allow_here(&req, false),
+            Some(loft_protocol::Allowed::ProjectTools)
+        );
+
+        // Safety guard: truncated/incomplete disclosure withholds Always Allow too.
+        assert_eq!(offered_allow_here(&req, true), None);
+
+        // Withheld when AllowOnce is not among the request's choices.
+        let deny_only = make("t1", detail.clone(), vec![DecisionKind::Deny]);
+        assert_eq!(offered_allow_here(&deny_only, false), None);
+
+        // Remote threads also offer project-scoped Always Allow when the host sends ALLOW_HERE,
+        // while still withholding it when disclosure is incomplete.
+        let remote = make(
+            loft_protocol::ThreadId::there("mini", "c").as_str(),
+            detail,
+            once_deny.clone(),
+        );
+        assert_eq!(
+            offered_allow_here(&remote, false),
+            Some(loft_protocol::Allowed::ProjectTools)
+        );
+        assert_eq!(offered_allow_here(&remote, true), None);
+
+        // Requests without durable ALLOW_HERE metadata (e.g., temporary lends) stay Allow-Once.
+        let plain_req = make("t1", json!({"tool": "Bash", "input": {}}), once_deny);
+        assert_eq!(offered_allow_here(&plain_req, false), None);
     }
 }

@@ -518,7 +518,7 @@ fn notify_person() -> Tool {
     tool(
         Name::NotifyPerson,
         Does::Change,
-        "Send a desktop notification on this Mac after the person approves it (rate-limited). Use sparingly for urgent \
+        "Send a desktop notification on this Mac (rate-limited). Use sparingly for urgent \
          updates or milestones needing attention outside this chat. Not forwarded to iPhones yet.",
         Schema::object(
             [

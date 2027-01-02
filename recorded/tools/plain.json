@@ -107,7 +107,7 @@
         "openWorldHint" : false,
         "readOnlyHint" : false
       },
-      "description" : "Send a desktop notification on this Mac after the person approves it (rate-limited). Use sparingly for urgent updates or milestones needing attention outside this chat. Not forwarded to iPhones yet.",
+      "description" : "Send a desktop notification on this Mac (rate-limited). Use sparingly for urgent updates or milestones needing attention outside this chat. Not forwarded to iPhones yet.",
       "inputSchema" : {
         "properties" : {
           "message" : {
