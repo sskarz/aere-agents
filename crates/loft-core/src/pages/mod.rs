@@ -120,8 +120,13 @@ const STARTS_WITHIN: Duration = Duration::from_secs(60);
 const TITLE_EVERY: Duration = Duration::from_millis(1500);
 /// The browser stops this long after its last page closes.
 const IDLE_BROWSER: Duration = Duration::from_secs(300);
+/// The artifacts browser stops sooner once no artifact is open.
+const IDLE_ARTIFACTS_BROWSER: Duration = Duration::from_secs(60);
 const MOVING_QUALITY: u32 = 72;
 const STILL_QUALITY: u32 = 88;
+/// Retry delays (ms) when `Page.startScreencast` is rejected mid-navigation.
+const START_PICTURES_RETRY_MS: [u64; 7] = [10, 15, 25, 40, 60, 100, 150];
+const START_PICTURES_ATTEMPTS: usize = 25;
 /// A view (ADR-0018) is small, and mostly text and thin lines that are
 /// read while they move (a slider's number, a chart redrawing): every
 /// picture of one is taken at the viewer's real scale.
@@ -138,9 +143,13 @@ const PREVIEW_RETRY: Duration = Duration::from_millis(700);
 const PREVIEW_PATIENCE: Duration = Duration::from_secs(45);
 /// A browser tab nobody watches or uses is closed after this long.
 const UNUSED_TAB: Duration = Duration::from_secs(60 * 60);
-/// A file preview or an artifact nobody watches is closed after this long.
+/// A file preview nobody watches is closed after this long.
 const IDLE_PREVIEW: Duration = Duration::from_secs(120);
+/// An artifact nobody watches is closed after this long so its context and
+/// renderer process are reclaimed promptly.
+const IDLE_ARTIFACT: Duration = Duration::from_secs(45);
 const UNUSED_CHECK: Duration = Duration::from_secs(60);
+const IDLE_ARTIFACT_CHECK: Duration = Duration::from_secs(15);
 /// A paste or an input method's text is cut off here.
 const MAX_TEXT: usize = 100_000;
 
@@ -192,6 +201,7 @@ enum NotStarted {
 struct Browser {
     /// The program it is.
     exe: PathBuf,
+    is_for: For,
     cdp: Arc<Cdp>,
     /// What it was started with ([`Pages::keep_from`]).
     kept_from: Vec<String>,
@@ -1293,6 +1303,13 @@ impl Browser {
         }
         if start {
             self.start_pictures(page).await;
+            if page
+                .artifact
+                .as_ref()
+                .is_some_and(|a| a.is_open() && a.has_loaded())
+            {
+                self.ensure_first_artifact_frame(page);
+            }
         } else if stop {
             if let Some(view) = &page.view {
                 view.left_alone();
@@ -1328,6 +1345,7 @@ impl Browser {
             .map_err(NotStarted::Program)?;
         let browser = Arc::new(Self {
             exe: exe.to_owned(),
+            is_for,
             cdp,
             kept_from: kept_from.to_vec(),
             bus,
@@ -1359,6 +1377,44 @@ impl Browser {
 
     /// What there is to say to it before the first page opens.
     async fn get_ready(&self) -> Result<(), ErrorBody> {
+        if self.is_for == For::Artifacts {
+            let failed = |e: String| internal(format!("the browser didn't start: {e}"));
+            let outcomes = self
+                .cdp
+                .send_batch(
+                    vec![
+                        (
+                            "Target.setDiscoverTargets",
+                            json!({ "discover": true }),
+                            None,
+                        ),
+                        ("Fetch.enable", holds::patterns(), None),
+                        (
+                            "Browser.setPermission",
+                            json!({ "setting": "denied", "permission": { "name": "microphone" } }),
+                            None,
+                        ),
+                        (
+                            "Browser.setPermission",
+                            json!({ "setting": "denied", "permission": { "name": "camera" } }),
+                            None,
+                        ),
+                        (
+                            "Browser.setDownloadBehavior",
+                            json!({ "behavior": "deny" }),
+                            None,
+                        ),
+                    ],
+                    cdp::COMMAND_TIMEOUT,
+                )
+                .await
+                .map_err(failed)?;
+            // First four are required; `Browser.setDownloadBehavior` is best-effort.
+            for outcome in outcomes.into_iter().take(4) {
+                outcome.map_err(failed)?;
+            }
+            return Ok(());
+        }
         // Hear about titles, and about windows pages open; and nothing loads
         // unasked (`holds.rs`), or there is no browser.
         for (method, params) in [
@@ -1415,8 +1471,8 @@ impl Browser {
         }
     }
 
-    /// Run the browser with its sound extension; one that won't load it
-    /// runs again, muted.
+    /// Run the browser with its sound extension for tabs; artifacts run muted
+    /// with extensions disabled (no service worker or startup polling).
     async fn launch(
         is_for: For,
         exe: &Path,
@@ -1431,6 +1487,14 @@ impl Browser {
         String,
     > {
         let args = |sound| chrome::args(profile, sound, kept_from, is_for);
+        if is_for == For::Artifacts {
+            let (cdp, events) = Cdp::launch(exe, &args(false))?;
+            if let Err(reason) = answers(&cdp).await {
+                cdp.kill_and_wait().await;
+                return Err(reason);
+            }
+            return Ok((cdp, events, None));
+        }
         let (cdp, events) = Cdp::launch(exe, &args(true))?;
         if let Err(reason) = answers(&cdp).await {
             // The next one may use this profile.
@@ -1532,8 +1596,13 @@ impl Browser {
             let emptied = Instant::now();
             *lock(&self.emptied) = emptied;
             let browser = self.clone();
+            let idle = if self.is_for == For::Artifacts {
+                IDLE_ARTIFACTS_BROWSER
+            } else {
+                IDLE_BROWSER
+            };
             tokio::spawn(async move {
-                tokio::time::sleep(IDLE_BROWSER).await;
+                tokio::time::sleep(idle).await;
                 if lock(&browser.pages).is_empty() && *lock(&browser.emptied) == emptied {
                     tracing::info!("browser idle; stopping it");
                     browser.stop("The browser was idle.");
@@ -1972,15 +2041,27 @@ impl Browser {
 
     /// Ask Chrome for pictures of the page. It refuses for a moment while a
     /// navigation is being committed ("not attached to an active page"), so
-    /// a refusal is tried again a few times while someone is still watching.
+    /// a refusal is tried again while someone is still watching (with faster
+    /// initial backoff for artifact pages).
     async fn start_pictures(self: &Arc<Self>, page: &Arc<Page>) {
         if self.try_pictures(page).await.is_ok() {
             return;
         }
+        let is_artifact = page.artifact.is_some();
+        let attempts = if is_artifact {
+            START_PICTURES_ATTEMPTS
+        } else {
+            20
+        };
         let (browser, page) = (self.clone(), page.clone());
         tokio::spawn(async move {
-            for _ in 0..20 {
-                tokio::time::sleep(Duration::from_millis(150)).await;
+            for attempt in 0..attempts {
+                let delay = if is_artifact {
+                    start_pictures_delay(attempt)
+                } else {
+                    Duration::from_millis(150)
+                };
+                tokio::time::sleep(delay).await;
                 if browser.dead.load(Ordering::Relaxed) || lock(&page.state).viewers == 0 {
                     return;
                 }
@@ -1994,6 +2075,25 @@ impl Browser {
     }
 
     async fn try_pictures(&self, page: &Page) -> Result<(), String> {
+        if page.artifact.as_ref().is_some_and(|a| !a.is_open()) {
+            // Unseen off-screen draw page (`draw_artifact`): keep Chrome's
+            // compositor/rAF ticking without encoding full-size JPEGs.
+            return self
+                .cdp
+                .send(
+                    "Page.startScreencast",
+                    json!({
+                        "format": "jpeg",
+                        "quality": 1,
+                        "maxWidth": 16,
+                        "maxHeight": 16,
+                        "everyNthFrame": 60,
+                    }),
+                    Some(&page.session),
+                )
+                .await
+                .map(|_| ());
+        }
         let (info, pictures) = {
             let mut state = lock(&page.state);
             state.cast = state.pictures();
@@ -2485,17 +2585,19 @@ impl Browser {
     /// while. Closing a view of it doesn't close it (the web client or an
     /// agent may be using it), so nothing else would.
     async fn close_when_left(self: Arc<Self>, page: Arc<Page>) {
+        let (check_every, limit) = if page.artifact.is_some() {
+            (IDLE_ARTIFACT_CHECK, IDLE_ARTIFACT)
+        } else if page.preview {
+            (UNUSED_CHECK, IDLE_PREVIEW)
+        } else {
+            (UNUSED_CHECK, UNUSED_TAB)
+        };
         loop {
-            tokio::time::sleep(UNUSED_CHECK).await;
+            tokio::time::sleep(check_every).await;
             if self.dead.load(Ordering::Relaxed) || !lock(&self.pages).contains_key(&page.id) {
                 return;
             }
             // A tab an agent named, or one waiting for a person, stays.
-            let limit = if page.preview || page.artifact.is_some() {
-                IDLE_PREVIEW
-            } else {
-                UNUSED_TAB
-            };
             let left = {
                 let state = lock(&page.state);
                 state.viewers == 0 && state.used.elapsed() >= limit
@@ -2532,6 +2634,23 @@ impl Browser {
     /// A screencast picture: keep it, announce it, and let Chrome send the
     /// next one after a beat.
     fn on_picture(self: &Arc<Self>, page: &Arc<Page>, params: &Value) {
+        if page.artifact.as_ref().is_some_and(|a| !a.is_open()) {
+            // Unseen `draw_artifact` page: only acknowledge so Chrome keeps
+            // ticking; skip Base64 decode, bus broadcast, and still-shot work.
+            let ack = params["sessionId"].clone();
+            let (browser, paced) = (self.clone(), page.clone());
+            tokio::spawn(async move {
+                let _ = browser
+                    .cdp
+                    .send(
+                        "Page.screencastFrameAck",
+                        json!({ "sessionId": ack }),
+                        Some(&paced.session),
+                    )
+                    .await;
+            });
+            return;
+        }
         let Some(jpeg) = params["data"]
             .as_str()
             .and_then(|data| base64::engine::general_purpose::STANDARD.decode(data).ok())
@@ -2613,24 +2732,44 @@ impl Browser {
             let Some(jpeg) = browser.screenshot(&page, STILL_QUALITY).await else {
                 return;
             };
+            let is_artifact = page.artifact.is_some();
+            let print = is_artifact.then(|| self::fingerprint(&jpeg));
             let seq = {
                 let mut state = lock(&page.state);
                 if state.motion != motion {
                     return;
                 }
-                state.seq += 1;
-                state.frame = Some(Arc::new(jpeg));
-                state.seq
+                if let Some(print) = print
+                    && state.last_cast == print
+                    && state.frame.is_some()
+                {
+                    None
+                } else {
+                    if let Some(print) = print {
+                        state.last_cast = print;
+                    }
+                    state.seq += 1;
+                    state.frame = Some(Arc::new(jpeg));
+                    Some(state.seq)
+                }
             };
-            let _ = browser.bus.send(BusMsg::PageFrame {
-                id: page.id.clone(),
-                seq,
-            });
+            if let Some(seq) = seq {
+                let _ = browser.bus.send(BusMsg::PageFrame {
+                    id: page.id.clone(),
+                    seq,
+                });
+            }
             // Held still: where its text fields are now (it may have
             // scrolled, or laid out anew).
             browser.check_fields(&page).await;
         });
     }
+}
+
+/// Retry delay for `Browser::start_pictures` attempt `attempt`.
+fn start_pictures_delay(attempt: usize) -> Duration {
+    let idx = attempt.min(START_PICTURES_RETRY_MS.len() - 1);
+    Duration::from_millis(START_PICTURES_RETRY_MS[idx])
 }
 
 fn metrics(info: &PageInfo) -> Value {
@@ -2847,6 +2986,14 @@ fn input_command(input: PageInput) -> (&'static str, Value) {
 mod tests {
     use super::*;
     use loft_protocol::page_modifiers::{META, SHIFT};
+
+    #[test]
+    fn start_pictures_retries_quickly_then_backs_off() {
+        assert_eq!(start_pictures_delay(0), Duration::from_millis(10));
+        assert_eq!(start_pictures_delay(1), Duration::from_millis(15));
+        assert_eq!(start_pictures_delay(6), Duration::from_millis(150));
+        assert_eq!(start_pictures_delay(20), Duration::from_millis(150));
+    }
 
     #[test]
     fn no_two_ids_share_a_folder() {
