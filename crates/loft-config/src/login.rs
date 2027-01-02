@@ -1,11 +1,13 @@
 //! Start at login: the computer's login item is asked for once, and only what
-//! Aere itself asked for is taken back. State is kept in
-//! `<home>/private/login-item`.
+//! Aere itself installed is taken back. State is kept in
+//! `<home>/private/login-item`, with a token that identifies the entry Aere
+//! made so a replacement at the same place is never removed.
 //!
 //! macOS asks its own `SMAppService`; Linux writes an XDG autostart entry;
-//! Windows writes the per-user Run value. All of them launch Aere Agents with
-//! `--background` (macOS's main-app login item has no arguments; the app sees
-//! `kAELaunchedAsLogInItem` instead). Elsewhere this is quietly a no-op.
+//! Windows writes the per-user Run value through the registry API. All of them
+//! launch Aere Agents with `--background` (macOS's main-app login item has no
+//! arguments; the app sees `kAELaunchedAsLogInItem` instead). Elsewhere this is
+//! quietly a no-op.
 
 use std::io;
 use std::path::Path;
@@ -29,19 +31,79 @@ impl Whose {
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim() {
-            "aere" => Some(Self::Aere),
+        Marker::parse(raw).map(|marker| marker.whose())
+    }
+}
+
+/// What was recorded about the entry: whose it is, and for Aere's own the
+/// token that identifies the exact entry it made.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Marker {
+    Person,
+    Aere { token: String },
+}
+
+impl Marker {
+    fn whose(&self) -> Whose {
+        match self {
+            Self::Person => Whose::Person,
+            Self::Aere { .. } => Whose::Aere,
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        match lines.next()?.trim() {
             "person" => Some(Self::Person),
+            "aere" => Some(Self::Aere {
+                token: lines.next().map(str::trim).unwrap_or("").to_owned(),
+            }),
             _ => None,
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Self::Person => "person\n".into(),
+            Self::Aere { token } => format!("aere\n{token}\n"),
         }
     }
 }
 
+/// Whether an entry is there (enabled, or waiting for the person's approval).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Presence {
+    Absent,
+    Present,
+}
+
+/// What turning the login item on did.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Installed {
+    /// Aere created the entry; `token` identifies it for taking it back.
+    Created(String),
+    /// Something was already there; it is left as it is.
+    AlreadyThere,
+}
+
+/// What taking the login item back did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Removal {
+    Removed,
+    AlreadyGone,
+    /// The entry there now is not the one Aere made.
+    NotOurs,
+}
+
 /// What the computer (or a test's stand-in) does with the login item.
 pub trait Service {
-    fn is_on(&self) -> bool;
-    fn turn_on(&self) -> io::Result<()>;
-    fn turn_off(&self) -> io::Result<()>;
+    /// Whether an entry exists. Errors mean the state couldn't be read, not
+    /// that it is absent.
+    fn presence(&self) -> io::Result<Presence>;
+    /// Installs Aere's entry without replacing one that is already there.
+    fn turn_on(&self) -> io::Result<Installed>;
+    /// Removes the entry only if `token` still identifies it.
+    fn turn_off(&self, token: &str) -> io::Result<Removal>;
 }
 
 /// Whether start-at-login should be registered for the current settings.
@@ -54,50 +116,104 @@ pub fn state_file(private_dir: &Path) -> std::path::PathBuf {
     private_dir.join("login-item")
 }
 
-/// Reads whose login item was recorded.
-pub fn whose_at(state_file: &Path) -> Option<Whose> {
+fn marker_at(state_file: &Path) -> Option<Marker> {
     std::fs::read_to_string(state_file)
         .ok()
-        .and_then(|text| Whose::parse(&text))
+        .and_then(|text| Marker::parse(&text))
+}
+
+/// Reads whose login item was recorded.
+pub fn whose_at(state_file: &Path) -> Option<Whose> {
+    marker_at(state_file).map(|marker| marker.whose())
+}
+
+fn save_marker(state_file: &Path, marker: &Marker) -> bool {
+    if let Some(folder) = state_file.parent() {
+        let _ = crate::private_dir(folder);
+    }
+    if let Err(err) = crate::replace_private(state_file, marker.text().as_bytes()) {
+        tracing::warn!(%err, "login item state wasn't saved");
+        return false;
+    }
+    true
+}
+
+fn remove_marker(state_file: &Path) {
+    match std::fs::remove_file(state_file) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => tracing::warn!(%err, "login item state wasn't removed"),
+    }
 }
 
 /// Follows the wanted state, returning false if the service refused.
 pub fn follow(wanted: bool, state_file: &Path, service: &dyn Service) -> bool {
-    let whose = whose_at(state_file);
-    if wanted && whose.is_none() {
-        let is_theirs = service.is_on();
-        if !is_theirs && let Err(err) = service.turn_on() {
-            tracing::debug!(%err, "login item wasn't turned on");
-            return false;
+    let marker = marker_at(state_file);
+    if wanted {
+        if marker.is_some() {
+            return true;
         }
-        let who = if is_theirs {
-            Whose::Person
-        } else {
-            Whose::Aere
-        };
-        if let Some(folder) = state_file.parent() {
-            let _ = crate::private_dir(folder);
-        }
-        if let Err(err) = crate::replace_private(state_file, who.as_str().as_bytes()) {
-            tracing::warn!(%err, "login item state wasn't saved");
-            if !is_theirs && let Err(err) = service.turn_off() {
-                tracing::warn!(%err, "login item couldn't be turned back off");
+        return match service.presence() {
+            Ok(Presence::Present) => save_marker(state_file, &Marker::Person),
+            Ok(Presence::Absent) => match service.turn_on() {
+                Ok(Installed::AlreadyThere) => save_marker(state_file, &Marker::Person),
+                Ok(Installed::Created(token)) => {
+                    let marker = Marker::Aere {
+                        token: token.clone(),
+                    };
+                    if save_marker(state_file, &marker) {
+                        true
+                    } else {
+                        match service.turn_off(&token) {
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::warn!(%err, "login item couldn't be turned back off")
+                            }
+                        }
+                        false
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(%err, "login item wasn't turned on");
+                    false
+                }
+            },
+            Err(err) => {
+                tracing::debug!(%err, "login item state couldn't be read");
+                false
             }
-            return false;
-        }
+        };
+    }
+    let Some(marker) = marker else {
         return true;
-    }
-    if !wanted && let Some(whose) = whose {
-        if whose == Whose::Aere
-            && service.is_on()
-            && let Err(err) = service.turn_off()
-        {
-            tracing::debug!(%err, "login item wasn't turned off");
-            return false;
+    };
+    match marker {
+        Marker::Person => {
+            remove_marker(state_file);
+            true
         }
-        let _ = std::fs::remove_file(state_file);
+        Marker::Aere { token } => match service.turn_off(&token) {
+            Ok(Removal::Removed | Removal::AlreadyGone | Removal::NotOurs) => {
+                remove_marker(state_file);
+                true
+            }
+            Err(err) => {
+                tracing::debug!(%err, "login item wasn't turned off");
+                false
+            }
+        },
     }
-    true
+}
+
+/// Hex of `bytes`, for ownership tokens kept in the marker file.
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes.iter().copied() {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// Whether macOS opened this app as Aere's login item (an Apple event that is
@@ -121,7 +237,7 @@ mod system {
         reason = "SMAppService and NSAppleEventManager have no safe wrapper among our dependencies"
     )]
 
-    use super::Service;
+    use super::{Installed, Presence, Removal, Service};
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, Bool};
     use objc2::{class, msg_send};
@@ -133,6 +249,12 @@ mod system {
 
     pub struct System;
 
+    const MAIN_APP: &str = "macos-main-app";
+    const NOT_REGISTERED: isize = 0;
+    const ENABLED: isize = 1;
+    const REQUIRES_APPROVAL: isize = 2;
+    const NOT_FOUND: isize = 3;
+
     fn main_service() -> io::Result<Retained<AnyObject>> {
         // SAFETY: `SMAppService.mainAppService` exists on macOS 13+ and returns a retained object.
         let service: Option<Retained<AnyObject>> =
@@ -140,39 +262,53 @@ mod system {
         service.ok_or_else(|| io::Error::other("the login item service isn't available"))
     }
 
+    fn status() -> io::Result<isize> {
+        let service = main_service()?;
+        // SAFETY: `status` returns an integer status for the main app service.
+        Ok(unsafe { msg_send![&*service, status] })
+    }
+
     impl Service for System {
-        fn is_on(&self) -> bool {
-            let status: isize = match main_service() {
-                Ok(service) => {
-                    // SAFETY: `status` returns an integer status for the main app service.
-                    unsafe { msg_send![&*service, status] }
-                }
-                Err(_) => 3,
-            };
-            status == 1
+        fn presence(&self) -> io::Result<Presence> {
+            match status()? {
+                NOT_REGISTERED | NOT_FOUND => Ok(Presence::Absent),
+                ENABLED | REQUIRES_APPROVAL => Ok(Presence::Present),
+                other => Err(io::Error::other(format!(
+                    "unknown login item status {other}"
+                ))),
+            }
         }
 
-        fn turn_on(&self) -> io::Result<()> {
+        fn turn_on(&self) -> io::Result<Installed> {
+            if self.presence()? == Presence::Present {
+                return Ok(Installed::AlreadyThere);
+            }
             let service = main_service()?;
             let mut error: *mut NSError = std::ptr::null_mut();
             let place: *mut *mut NSError = &raw mut error;
             // SAFETY: `registerAndReturnError:` takes an optional NSError out-parameter and returns BOOL.
             let ok: Bool = unsafe { msg_send![&*service, registerAndReturnError: place] };
             if ok.as_bool() {
-                Ok(())
+                Ok(Installed::Created(MAIN_APP.into()))
             } else {
                 Err(io::Error::other("macOS refused the login item"))
             }
         }
 
-        fn turn_off(&self) -> io::Result<()> {
+        fn turn_off(&self, token: &str) -> io::Result<Removal> {
+            if token != MAIN_APP {
+                return Ok(Removal::NotOurs);
+            }
+            if self.presence()? == Presence::Absent {
+                return Ok(Removal::AlreadyGone);
+            }
             let service = main_service()?;
             let mut error: *mut NSError = std::ptr::null_mut();
             let place: *mut *mut NSError = &raw mut error;
             // SAFETY: `unregisterAndReturnError:` takes an optional NSError out-parameter and returns BOOL.
             let ok: Bool = unsafe { msg_send![&*service, unregisterAndReturnError: place] };
             if ok.as_bool() {
-                Ok(())
+                Ok(Removal::Removed)
             } else {
                 Err(io::Error::other("macOS refused to remove the login item"))
             }
@@ -217,62 +353,137 @@ mod system {
 
 #[cfg(target_os = "linux")]
 mod system {
-    use super::{BACKGROUND_ARG, Service};
-    use std::io;
+    use super::{BACKGROUND_ARG, Installed, Presence, Removal, Service, hex_encode};
+    use std::fs::OpenOptions;
+    use std::io::{self, Read as _, Write as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
     use std::path::{Path, PathBuf};
 
     pub struct System;
 
-    fn autostart_file() -> Option<PathBuf> {
+    const FILE_NAME: &str = "aere-agents.desktop";
+
+    fn autostart_file() -> io::Result<PathBuf> {
         let base = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
-            .or_else(|| std::env::home_dir().map(|home| home.join(".config")))?;
-        Some(base.join("autostart").join("aere-agents.desktop"))
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                std::env::home_dir()
+                    .filter(|home| home.is_absolute())
+                    .map(|home| home.join(".config"))
+            })
+            .ok_or_else(|| io::Error::other("there is no config folder for autostart"))?;
+        Ok(base.join("autostart").join(FILE_NAME))
     }
 
-    fn quote_executable(exe: &Path) -> String {
-        let mut out = String::from("\"");
-        for ch in exe.to_string_lossy().chars() {
+    /// Quotes one argument for the Exec key, then escapes the Desktop Entry
+    /// string value layer that is unescaped before Exec parsing.
+    fn exec_argument(exe: &Path) -> io::Result<String> {
+        if !exe.is_absolute() {
+            return Err(io::Error::other("the executable path isn't absolute"));
+        }
+        let path = exe.to_str().ok_or_else(|| {
+            io::Error::other("the executable path isn't valid UTF-8 for a desktop entry")
+        })?;
+        if path.is_empty() || path.chars().any(char::is_control) {
+            return Err(io::Error::other(
+                "the executable path can't be written in a desktop entry",
+            ));
+        }
+        let mut quoted = String::from("\"");
+        for ch in path.chars() {
             match ch {
                 '"' | '`' | '$' | '\\' => {
-                    out.push('\\');
-                    out.push(ch);
+                    quoted.push('\\');
+                    quoted.push(ch);
                 }
-                '%' => out.push_str("%%"),
-                other => out.push(other),
+                '%' => quoted.push_str("%%"),
+                other => quoted.push(other),
             }
         }
-        out.push('"');
-        out
+        quoted.push('"');
+        // Desktop Entry string values unescape backslashes before Exec sees them.
+        let mut value = String::with_capacity(quoted.len() + 8);
+        for ch in quoted.chars() {
+            if ch == '\\' {
+                value.push_str("\\\\");
+            } else {
+                value.push(ch);
+            }
+        }
+        Ok(value)
+    }
+
+    fn entry_for(exe: &Path) -> io::Result<String> {
+        let argument = exec_argument(exe)?;
+        Ok(format!(
+            "[Desktop Entry]\nType=Application\nName=Aere Agents\nExec={argument} {BACKGROUND_ARG}\nX-GNOME-Autostart-enabled=true\n"
+        ))
     }
 
     impl Service for System {
-        fn is_on(&self) -> bool {
-            autostart_file().is_some_and(|file| file.is_file())
+        fn presence(&self) -> io::Result<Presence> {
+            let file = autostart_file()?;
+            match std::fs::symlink_metadata(&file) {
+                Ok(_) => Ok(Presence::Present),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Presence::Absent),
+                Err(err) => Err(err),
+            }
         }
 
-        fn turn_on(&self) -> io::Result<()> {
-            let file = autostart_file()
-                .ok_or_else(|| io::Error::other("there is no config folder for autostart"))?;
-            let exe = std::env::current_exe()?;
+        fn turn_on(&self) -> io::Result<Installed> {
+            let file = autostart_file()?;
+            let entry = entry_for(&std::env::current_exe()?)?;
             if let Some(dir) = file.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            let entry = format!(
-                "[Desktop Entry]\nType=Application\nName=Aere Agents\nExec={} {BACKGROUND_ARG}\nX-GNOME-Autostart-enabled=true\n",
-                quote_executable(&exe)
-            );
-            std::fs::write(file, entry)
+            // `create_new` is O_CREAT|O_EXCL: it never follows a symlink or
+            // replaces an entry someone else made at the same path.
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true).mode(0o600);
+            let mut handle = match options.open(&file) {
+                Ok(handle) => handle,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    return Ok(Installed::AlreadyThere);
+                }
+                Err(err) => return Err(err),
+            };
+            let written = handle
+                .write_all(entry.as_bytes())
+                .and_then(|()| handle.sync_all());
+            drop(handle);
+            if let Err(err) = written {
+                let _ = std::fs::remove_file(&file);
+                return Err(err);
+            }
+            Ok(Installed::Created(hex_encode(entry.as_bytes())))
         }
 
-        fn turn_off(&self) -> io::Result<()> {
-            let Some(file) = autostart_file() else {
-                return Ok(());
+        fn turn_off(&self, token: &str) -> io::Result<Removal> {
+            let file = autostart_file()?;
+            let mut options = OpenOptions::new();
+            options.read(true).custom_flags(libc::O_NOFOLLOW);
+            let mut handle = match options.open(&file) {
+                Ok(handle) => handle,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return Ok(Removal::AlreadyGone);
+                }
+                Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                    return Ok(Removal::NotOurs);
+                }
+                Err(err) => return Err(err),
             };
+            if !handle.metadata()?.file_type().is_file() {
+                return Ok(Removal::NotOurs);
+            }
+            let mut bytes = Vec::new();
+            handle.read_to_end(&mut bytes)?;
+            if hex_encode(&bytes) != token {
+                return Ok(Removal::NotOurs);
+            }
             match std::fs::remove_file(&file) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Ok(()) => Ok(Removal::Removed),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Removal::AlreadyGone),
                 Err(err) => Err(err),
             }
         }
@@ -281,68 +492,208 @@ mod system {
 
 #[cfg(target_os = "windows")]
 mod system {
-    use super::{BACKGROUND_ARG, Service};
+    #![expect(
+        unsafe_code,
+        reason = "the Win32 registry API has no safe wrapper among our dependencies"
+    )]
+
+    use super::{BACKGROUND_ARG, Installed, Presence, Removal, Service, hex_encode};
     use std::io;
-    use std::os::windows::process::CommandExt as _;
-    use std::path::PathBuf;
-    use std::process::{Command, Stdio};
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW,
+        RegQueryValueExW, RegSetValueExW,
+    };
 
     pub struct System;
 
-    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    const SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const VALUE: &str = "Aere Agents";
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    fn reg() -> PathBuf {
-        let root = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        root.join("System32").join("reg.exe")
+    struct Key(HKEY);
+
+    impl Drop for Key {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` came from RegOpenKeyExW or RegCreateKeyExW and is closed once.
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
     }
 
-    fn run(args: &[&str]) -> io::Result<bool> {
-        let status = Command::new(reg())
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()?;
-        Ok(status.success())
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn win_error(code: WIN32_ERROR) -> io::Error {
+        io::Error::from_raw_os_error(code as i32)
+    }
+
+    fn open(access: u32) -> io::Result<Option<Key>> {
+        let subkey = wide(SUBKEY);
+        let mut key: HKEY = ptr::null_mut();
+        // SAFETY: `subkey` is a NUL-terminated UTF-16 string and `key` is a valid out pointer.
+        let code =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, access, &mut key) };
+        match code {
+            ERROR_SUCCESS => Ok(Some(Key(key))),
+            ERROR_FILE_NOT_FOUND => Ok(None),
+            other => Err(win_error(other)),
+        }
+    }
+
+    fn create(access: u32) -> io::Result<Key> {
+        let subkey = wide(SUBKEY);
+        let mut key: HKEY = ptr::null_mut();
+        let mut disposition: u32 = 0;
+        // SAFETY: all pointers are valid for the call; null class and security attributes are allowed.
+        let code = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                access,
+                ptr::null(),
+                &mut key,
+                &mut disposition,
+            )
+        };
+        if code == ERROR_SUCCESS {
+            Ok(Key(key))
+        } else {
+            Err(win_error(code))
+        }
+    }
+
+    fn query(key: &Key) -> io::Result<Option<(REG_VALUE_TYPE, Vec<u8>)>> {
+        let name = wide(VALUE);
+        let mut kind: REG_VALUE_TYPE = 0;
+        let mut size: u32 = 0;
+        // SAFETY: `key` is open; a null data pointer asks for the size only.
+        let mut code = unsafe {
+            RegQueryValueExW(
+                key.0,
+                name.as_ptr(),
+                ptr::null(),
+                &mut kind,
+                ptr::null_mut(),
+                &mut size,
+            )
+        };
+        if code == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if code != ERROR_SUCCESS {
+            return Err(win_error(code));
+        }
+        if size == 0 {
+            return Ok(Some((kind, Vec::new())));
+        }
+        let mut data = vec![0u8; size as usize];
+        // SAFETY: `data` has `size` bytes; Windows writes at most that many.
+        code = unsafe {
+            RegQueryValueExW(
+                key.0,
+                name.as_ptr(),
+                ptr::null(),
+                &mut kind,
+                data.as_mut_ptr(),
+                &mut size,
+            )
+        };
+        if code == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if code != ERROR_SUCCESS {
+            return Err(win_error(code));
+        }
+        data.truncate(size as usize);
+        Ok(Some((kind, data)))
+    }
+
+    fn command_line() -> io::Result<Vec<u8>> {
+        let exe = std::env::current_exe()?;
+        if !exe.is_absolute() {
+            return Err(io::Error::other("the executable path isn't absolute"));
+        }
+        let mut line: Vec<u16> = Vec::new();
+        line.push('"' as u16);
+        line.extend(exe.as_os_str().encode_wide());
+        line.push('"' as u16);
+        line.push(' ' as u16);
+        line.extend(BACKGROUND_ARG.encode_utf16());
+        let mut bytes = Vec::with_capacity(line.len() * 2 + 2);
+        for unit in line.iter().copied().chain(std::iter::once(0)) {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        Ok(bytes)
+    }
+
+    fn token(bytes: &[u8]) -> String {
+        hex_encode(bytes)
     }
 
     impl Service for System {
-        fn is_on(&self) -> bool {
-            run(&["query", RUN_KEY, "/v", VALUE]).unwrap_or(false)
+        fn presence(&self) -> io::Result<Presence> {
+            let Some(key) = open(KEY_READ)? else {
+                return Ok(Presence::Absent);
+            };
+            Ok(match query(&key)? {
+                Some(_) => Presence::Present,
+                None => Presence::Absent,
+            })
         }
 
-        fn turn_on(&self) -> io::Result<()> {
-            let exe = std::env::current_exe()?;
-            let command = format!("\"{}\" {BACKGROUND_ARG}", exe.display());
-            if run(&[
-                "add",
-                RUN_KEY,
-                "/v",
-                VALUE,
-                "/t",
-                "REG_SZ",
-                "/d",
-                command.as_str(),
-                "/f",
-            ])? {
-                Ok(())
-            } else {
-                Err(io::Error::other("the registry refused the startup entry"))
+        fn turn_on(&self) -> io::Result<Installed> {
+            let access = KEY_READ | KEY_SET_VALUE;
+            let key = match open(access)? {
+                Some(key) => key,
+                None => create(access)?,
+            };
+            if query(&key)?.is_some() {
+                return Ok(Installed::AlreadyThere);
             }
+            let bytes = command_line()?;
+            let name = wide(VALUE);
+            // SAFETY: `bytes` is a valid UTF-16LE REG_SZ buffer of the given length.
+            let code = unsafe {
+                RegSetValueExW(
+                    key.0,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    bytes.as_ptr(),
+                    bytes.len() as u32,
+                )
+            };
+            if code != ERROR_SUCCESS {
+                return Err(win_error(code));
+            }
+            Ok(Installed::Created(token(&bytes)))
         }
 
-        fn turn_off(&self) -> io::Result<()> {
-            if run(&["delete", RUN_KEY, "/v", VALUE, "/f"])? || !self.is_on() {
-                Ok(())
-            } else {
-                Err(io::Error::other(
-                    "the registry refused to remove the startup entry",
-                ))
+        fn turn_off(&self, expected: &str) -> io::Result<Removal> {
+            let Some(key) = open(KEY_READ | KEY_SET_VALUE)? else {
+                return Ok(Removal::AlreadyGone);
+            };
+            let Some((kind, bytes)) = query(&key)? else {
+                return Ok(Removal::AlreadyGone);
+            };
+            if kind != REG_SZ || token(&bytes) != expected {
+                return Ok(Removal::NotOurs);
+            }
+            let name = wide(VALUE);
+            // SAFETY: `key` is open for delete and `name` is NUL-terminated UTF-16.
+            let code = unsafe { RegDeleteValueW(key.0, name.as_ptr()) };
+            match code {
+                ERROR_SUCCESS => Ok(Removal::Removed),
+                ERROR_FILE_NOT_FOUND => Ok(Removal::AlreadyGone),
+                other => Err(win_error(other)),
             }
         }
     }
@@ -353,22 +704,22 @@ mod system {
     not(any(target_os = "macos", target_os = "linux", target_os = "windows"))
 ))]
 mod system {
-    use super::Service;
+    use super::{Installed, Presence, Removal, Service};
     use std::io;
 
     pub struct System;
 
     impl Service for System {
-        fn is_on(&self) -> bool {
-            false
+        fn presence(&self) -> io::Result<Presence> {
+            Ok(Presence::Absent)
         }
 
-        fn turn_on(&self) -> io::Result<()> {
-            Ok(())
+        fn turn_on(&self) -> io::Result<Installed> {
+            Ok(Installed::AlreadyThere)
         }
 
-        fn turn_off(&self) -> io::Result<()> {
-            Ok(())
+        fn turn_off(&self, _token: &str) -> io::Result<Removal> {
+            Ok(Removal::AlreadyGone)
         }
     }
 }
@@ -381,39 +732,76 @@ mod tests {
     use std::cell::RefCell;
 
     struct Fake {
-        is_on: RefCell<bool>,
-        refuses: RefCell<bool>,
-        calls: RefCell<Vec<&'static str>>,
+        entry: RefCell<Option<String>>,
+        next: RefCell<u32>,
+        calls: RefCell<Vec<String>>,
+        presence_fails: RefCell<bool>,
+        turn_on_fails: RefCell<bool>,
+        turn_off_fails: RefCell<bool>,
+        race_creates: RefCell<bool>,
     }
 
     impl Fake {
         fn new() -> Self {
             Self {
-                is_on: RefCell::new(false),
-                refuses: RefCell::new(false),
+                entry: RefCell::new(None),
+                next: RefCell::new(0),
                 calls: RefCell::new(Vec::new()),
+                presence_fails: RefCell::new(false),
+                turn_on_fails: RefCell::new(false),
+                turn_off_fails: RefCell::new(false),
+                race_creates: RefCell::new(false),
             }
         }
     }
 
     impl Service for Fake {
-        fn is_on(&self) -> bool {
-            *self.is_on.borrow()
+        fn presence(&self) -> io::Result<Presence> {
+            self.calls.borrow_mut().push("presence".into());
+            if *self.presence_fails.borrow() {
+                return Err(io::Error::other("query failed"));
+            }
+            Ok(if self.entry.borrow().is_some() {
+                Presence::Present
+            } else {
+                Presence::Absent
+            })
         }
 
-        fn turn_on(&self) -> io::Result<()> {
-            self.calls.borrow_mut().push("on");
-            if *self.refuses.borrow() {
+        fn turn_on(&self) -> io::Result<Installed> {
+            self.calls.borrow_mut().push("on".into());
+            if *self.turn_on_fails.borrow() {
                 return Err(io::Error::other("refused"));
             }
-            *self.is_on.borrow_mut() = true;
-            Ok(())
+            if *self.race_creates.borrow() {
+                *self.race_creates.borrow_mut() = false;
+                *self.entry.borrow_mut() = Some("someone-else".into());
+                return Ok(Installed::AlreadyThere);
+            }
+            if self.entry.borrow().is_some() {
+                return Ok(Installed::AlreadyThere);
+            }
+            let mut next = self.next.borrow_mut();
+            *next += 1;
+            let token = format!("token-{}", *next);
+            *self.entry.borrow_mut() = Some(token.clone());
+            Ok(Installed::Created(token))
         }
 
-        fn turn_off(&self) -> io::Result<()> {
-            self.calls.borrow_mut().push("off");
-            *self.is_on.borrow_mut() = false;
-            Ok(())
+        fn turn_off(&self, token: &str) -> io::Result<Removal> {
+            self.calls.borrow_mut().push("off".into());
+            if *self.turn_off_fails.borrow() {
+                return Err(io::Error::other("refused"));
+            }
+            let Some(current) = self.entry.borrow().clone() else {
+                return Ok(Removal::AlreadyGone);
+            };
+            if current == token {
+                *self.entry.borrow_mut() = None;
+                Ok(Removal::Removed)
+            } else {
+                Ok(Removal::NotOurs)
+            }
         }
     }
 
@@ -425,17 +813,101 @@ mod tests {
         assert!(follow(false, &file, &fake));
         assert!(fake.calls.borrow().is_empty());
         assert!(follow(true, &file, &fake));
+        assert_eq!(*fake.calls.borrow(), ["presence", "on"]);
+        assert!(matches!(marker_at(&file), Some(Marker::Aere { .. })));
+        assert_eq!(whose_at(&file), Some(Whose::Aere));
+        fake.calls.borrow_mut().clear();
         assert!(follow(true, &file, &fake));
-        assert_eq!(*fake.calls.borrow(), ["on"]);
+        assert!(fake.calls.borrow().is_empty(), "asked once only");
         // Turned off under System Settings: next launches leave it.
-        *fake.is_on.borrow_mut() = false;
+        *fake.entry.borrow_mut() = None;
         assert!(follow(true, &file, &fake));
-        assert_eq!(*fake.calls.borrow(), ["on"]);
+        assert!(fake.calls.borrow().is_empty());
         assert!(follow(false, &file, &fake));
-        assert_eq!(*fake.calls.borrow(), ["on"]);
+        assert_eq!(*fake.calls.borrow(), ["off"]);
+        assert!(marker_at(&file).is_none());
+        // On again, then off: only Aere's own entry is removed.
+        fake.calls.borrow_mut().clear();
         assert!(follow(true, &file, &fake));
         assert!(follow(false, &file, &fake));
-        assert_eq!(*fake.calls.borrow(), ["on", "on", "off"]);
+        assert_eq!(*fake.calls.borrow(), ["presence", "on", "off"]);
+        assert!(fake.entry.borrow().is_none());
+        assert!(marker_at(&file).is_none());
+    }
+
+    #[test]
+    fn a_replaced_entry_is_left_alone_and_only_the_marker_is_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = state_file(dir.path());
+        let fake = Fake::new();
+        assert!(follow(true, &file, &fake));
+        *fake.entry.borrow_mut() = Some("someone-else".into());
+        fake.calls.borrow_mut().clear();
+        assert!(follow(false, &file, &fake));
+        assert_eq!(*fake.calls.borrow(), ["off"]);
+        assert_eq!(fake.entry.borrow().as_deref(), Some("someone-else"));
+        assert!(marker_at(&file).is_none());
+        // On again: it is recorded as the person's, not replaced.
+        fake.calls.borrow_mut().clear();
+        assert!(follow(true, &file, &fake));
+        assert_eq!(*fake.calls.borrow(), ["presence"]);
+        assert!(matches!(marker_at(&file), Some(Marker::Person)));
+        assert_eq!(fake.entry.borrow().as_deref(), Some("someone-else"));
+        fake.calls.borrow_mut().clear();
+        assert!(follow(false, &file, &fake));
+        assert!(fake.calls.borrow().is_empty());
+        assert_eq!(fake.entry.borrow().as_deref(), Some("someone-else"));
+    }
+
+    #[test]
+    fn a_query_failure_is_not_absence_and_keeps_the_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = state_file(dir.path());
+        let fake = Fake::new();
+        *fake.presence_fails.borrow_mut() = true;
+        assert!(!follow(true, &file, &fake));
+        assert_eq!(*fake.calls.borrow(), ["presence"]);
+        assert!(marker_at(&file).is_none());
+
+        *fake.presence_fails.borrow_mut() = false;
+        fake.calls.borrow_mut().clear();
+        assert!(follow(true, &file, &fake));
+        *fake.turn_off_fails.borrow_mut() = true;
+        assert!(!follow(false, &file, &fake));
+        assert!(matches!(marker_at(&file), Some(Marker::Aere { .. })));
+        assert!(fake.entry.borrow().is_some());
+        *fake.turn_off_fails.borrow_mut() = false;
+        assert!(follow(false, &file, &fake));
+        assert!(marker_at(&file).is_none());
+        assert!(fake.entry.borrow().is_none());
+    }
+
+    #[test]
+    fn an_existing_entry_is_recorded_as_the_persons_without_replacing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = state_file(dir.path());
+        let fake = Fake::new();
+        *fake.entry.borrow_mut() = Some("theirs".into());
+        assert!(follow(true, &file, &fake));
+        assert_eq!(*fake.calls.borrow(), ["presence"]);
+        assert!(matches!(marker_at(&file), Some(Marker::Person)));
+        assert_eq!(fake.entry.borrow().as_deref(), Some("theirs"));
+        fake.calls.borrow_mut().clear();
+        assert!(follow(false, &file, &fake));
+        assert!(fake.calls.borrow().is_empty());
+        assert_eq!(fake.entry.borrow().as_deref(), Some("theirs"));
+        assert!(marker_at(&file).is_none());
+    }
+
+    #[test]
+    fn a_race_at_creation_records_the_existing_entry_as_the_persons() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = state_file(dir.path());
+        let fake = Fake::new();
+        *fake.race_creates.borrow_mut() = true;
+        assert!(follow(true, &file, &fake));
+        assert_eq!(fake.entry.borrow().as_deref(), Some("someone-else"));
+        assert!(matches!(marker_at(&file), Some(Marker::Person)));
     }
 
     #[test]
@@ -446,28 +918,22 @@ mod tests {
         let file = blocker.join("login-item");
         let fake = Fake::new();
         assert!(!follow(true, &file, &fake));
-        assert_eq!(*fake.calls.borrow(), ["on", "off"]);
-        assert!(!fake.is_on());
+        assert_eq!(*fake.calls.borrow(), ["presence", "on", "off"]);
+        assert!(fake.entry.borrow().is_none());
     }
 
     #[test]
-    fn a_persons_own_login_item_stays_and_a_refusal_is_retried() {
+    fn old_markers_still_read_and_empty_tokens_never_remove() {
         let dir = tempfile::tempdir().unwrap();
         let file = state_file(dir.path());
-        let theirs = Fake::new();
-        *theirs.is_on.borrow_mut() = true;
-        assert!(follow(true, &file, &theirs));
-        assert!(follow(false, &file, &theirs));
-        assert!(theirs.calls.borrow().is_empty());
-        assert!(theirs.is_on());
-
-        let other = state_file(&dir.path().join("refused"));
-        let refused = Fake::new();
-        *refused.refuses.borrow_mut() = true;
-        assert!(!follow(true, &other, &refused));
-        *refused.refuses.borrow_mut() = false;
-        assert!(follow(true, &other, &refused));
-        assert!(refused.is_on());
+        std::fs::write(&file, b"aere").unwrap();
+        assert_eq!(whose_at(&file), Some(Whose::Aere));
+        let fake = Fake::new();
+        *fake.entry.borrow_mut() = Some("old-entry".into());
+        assert!(follow(false, &file, &fake));
+        assert_eq!(*fake.calls.borrow(), ["off"]);
+        assert_eq!(fake.entry.borrow().as_deref(), Some("old-entry"));
+        assert!(marker_at(&file).is_none());
         assert!(wanted(true, true));
         assert!(!wanted(false, true));
     }

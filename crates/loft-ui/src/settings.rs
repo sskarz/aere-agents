@@ -755,8 +755,10 @@ impl Field {
 
 #[derive(Default)]
 struct UpdateState {
-    asked: bool,
+    status_asked: bool,
+    automatic_asked: bool,
     checking: bool,
+    generation: u64,
     result: Option<UpdateCheck>,
 }
 
@@ -771,6 +773,22 @@ impl UpdateState {
             UpdateCheck::Available { version } => Some(format!("Version {version} is available.")),
             UpdateCheck::Unavailable { message } => Some(message.clone()),
         }
+    }
+
+    /// A new manual or automatic check starts; earlier answers are ignored.
+    fn begins_check(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.checking = true;
+        self.result = None;
+        self.generation
+    }
+
+    fn accepts_status(&self, generation: u64) -> bool {
+        self.generation == generation && !self.checking
+    }
+
+    fn accepts_check(&self, generation: u64) -> bool {
+        self.generation == generation
     }
 }
 
@@ -1249,9 +1267,10 @@ impl SettingsView {
 
     /// Only one status request per page view; no network.
     fn asks_update_status(&mut self, cx: &mut Context<Self>) {
-        if std::mem::replace(&mut self.updates.asked, true) {
+        if std::mem::replace(&mut self.updates.status_asked, true) {
             return;
         }
+        let generation = self.updates.generation;
         let here = cx.weak_entity();
         self.store.update(cx, |store, cx| {
             store.request_result(Request::UpdateStatus, cx, move |_, result, cx| {
@@ -1261,7 +1280,20 @@ impl SettingsView {
                 cx.defer(move |cx| {
                     // (A Settings window that closed meanwhile has nothing to show.)
                     let _ = here.update(cx, |this, cx| {
-                        this.updates.result = Some(check);
+                        if !this.updates.accepts_status(generation) {
+                            return;
+                        }
+                        this.updates.result = Some(check.clone());
+                        if check == UpdateCheck::NotChecked
+                            && this.config.updates.check_automatically
+                            && !this.updates.automatic_asked
+                        {
+                            this.updates.automatic_asked = true;
+                            this.sends_update_request(
+                                Request::CheckForUpdates { automatic: true },
+                                cx,
+                            );
+                        }
                         cx.notify();
                     });
                 });
@@ -1273,33 +1305,36 @@ impl SettingsView {
         if self.updates.checking {
             return;
         }
-        self.updates.checking = true;
-        self.updates.result = None;
+        self.updates.automatic_asked = true;
+        self.sends_update_request(Request::CheckForUpdates { automatic: false }, cx);
+    }
+
+    fn sends_update_request(&mut self, body: Request, cx: &mut Context<Self>) {
+        let generation = self.updates.begins_check();
         let here = cx.weak_entity();
         self.store.update(cx, |store, cx| {
-            store.request_result(
-                Request::CheckForUpdates { automatic: false },
-                cx,
-                move |_, result, cx| {
-                    let check = match result {
-                        Ok(Response::UpdateCheck { check }) => check,
-                        Ok(_) => UpdateCheck::Unavailable {
-                            message: "Couldn't check for updates.".into(),
-                        },
-                        Err(_) => UpdateCheck::Unavailable {
-                            message: "Couldn't reach the update feed.".into(),
-                        },
-                    };
-                    cx.defer(move |cx| {
-                        // (A Settings window that closed meanwhile has nothing to show.)
-                        let _ = here.update(cx, |this, cx| {
-                            this.updates.checking = false;
-                            this.updates.result = Some(check);
-                            cx.notify();
-                        });
+            store.request_result(body, cx, move |_, result, cx| {
+                let check = match result {
+                    Ok(Response::UpdateCheck { check }) => check,
+                    Ok(_) => UpdateCheck::Unavailable {
+                        message: "Couldn't check for updates.".into(),
+                    },
+                    Err(_) => UpdateCheck::Unavailable {
+                        message: "Couldn't reach the update feed.".into(),
+                    },
+                };
+                cx.defer(move |cx| {
+                    // (A Settings window that closed meanwhile has nothing to show.)
+                    let _ = here.update(cx, |this, cx| {
+                        if !this.updates.accepts_check(generation) {
+                            return;
+                        }
+                        this.updates.checking = false;
+                        this.updates.result = Some(check);
+                        cx.notify();
                     });
-                },
-            );
+                });
+            });
         });
         cx.notify();
     }
@@ -1862,4 +1897,52 @@ fn segmented(
         );
     }
     row.into_any_element()
+}
+
+#[cfg(test)]
+mod update_state_tests {
+    use super::*;
+
+    #[test]
+    fn a_late_status_answer_is_ignored_once_a_check_begins() {
+        let mut state = UpdateState::default();
+        let status_generation = state.generation;
+        assert!(state.accepts_status(status_generation));
+        state.automatic_asked = true;
+        let check_generation = state.begins_check();
+        assert_ne!(check_generation, status_generation);
+        assert!(!state.accepts_status(status_generation));
+        assert!(state.accepts_check(check_generation));
+        state.checking = false;
+        state.result = Some(UpdateCheck::UpToDate {
+            version: "0.0.1".into(),
+        });
+        assert!(!state.accepts_status(status_generation));
+        assert!(state.accepts_check(check_generation));
+    }
+
+    #[test]
+    fn notes_show_the_current_state() {
+        let mut state = UpdateState::default();
+        assert_eq!(state.note(), None);
+        state.result = Some(UpdateCheck::NotChecked);
+        assert_eq!(state.note(), None);
+        state.result = Some(UpdateCheck::UpToDate {
+            version: "0.0.1".into(),
+        });
+        assert_eq!(state.note().as_deref(), Some("You\u{2019}re up to date."));
+        state.result = Some(UpdateCheck::Available {
+            version: "0.0.2".into(),
+        });
+        assert_eq!(state.note().as_deref(), Some("Version 0.0.2 is available."));
+        state.result = Some(UpdateCheck::Unavailable {
+            message: "Couldn't reach the update feed.".into(),
+        });
+        assert_eq!(
+            state.note().as_deref(),
+            Some("Couldn't reach the update feed.")
+        );
+        state.begins_check();
+        assert_eq!(state.note().as_deref(), Some("Checking\u{2026}"));
+    }
 }

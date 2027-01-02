@@ -506,6 +506,10 @@ pub struct Core {
     config: std::sync::RwLock<loft_config::Config>,
     /// What the last update check found (`app_updates.rs`).
     update_check: Mutex<Option<loft_protocol::UpdateCheck>>,
+    /// One update check at a time, so automatic and manual ones share a result.
+    update_gate: tokio::sync::Mutex<()>,
+    /// Last signed feed date and version kept, so an older feed is refused.
+    update_seen: Mutex<Option<app_updates::Seen>>,
     /// Live login environment (starts as `opts.env`; refreshed asynchronously
     /// after cold daemon boot).
     env: std::sync::RwLock<Arc<HashMap<String, String>>>,
@@ -787,6 +791,10 @@ impl Core {
             .flatten()
             .map(|p| p.private_dir().join("cli-probes.json"));
         let cli_probes = Arc::new(cli_probe::CliProbeCache::new(cli_probes_file));
+        let update_seen = opts
+            .paths
+            .as_ref()
+            .and_then(|paths| app_updates::read_seen(&paths.private_dir().join("update-seen")));
         let programs =
             pages::Programs::new(opts.browser.installed.clone(), setup.copies().cloned());
         let core = Arc::new(Self {
@@ -830,6 +838,8 @@ impl Core {
             media: Default::default(),
             config: std::sync::RwLock::new(opts.config.clone()),
             update_check: Mutex::new(None),
+            update_gate: tokio::sync::Mutex::new(()),
+            update_seen: Mutex::new(update_seen),
             env: std::sync::RwLock::new(setups.with_own()),
             setups,
             harness_status_cache: Mutex::new(HashMap::new()),

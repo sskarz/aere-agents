@@ -359,6 +359,8 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `get_settings` | no | yes | Elsewhere: agents' variables and arguments are left out |
 | `change_setting` | no | limits | How it looks and behaves, not what runs nor whether agents go on without the app |
 | `reload_config` | no | yes | |
+| `update_status` | no | no | Aere Agents' own update check result, memory only |
+| `check_for_updates` | no | no | Fetches and verifies the signed update feed; only the desktop app at this computer |
 | `save_theme` | no | yes | |
 | `delete_theme` | no | yes | |
 | `ui_files` | no | yes | Elsewhere: without secrets |

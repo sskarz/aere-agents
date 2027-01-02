@@ -5527,6 +5527,7 @@ dependencies = [
  "toml 0.9.12+spec-1.1.0",
  "toml_edit 0.25.19+spec-1.1.0",
  "tracing",
+ "windows-sys 0.61.2",
  "workspace-hack",
 ]
 

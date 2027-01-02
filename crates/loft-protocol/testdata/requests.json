@@ -22,6 +22,8 @@
     {"op": "get_settings"},
     {"op": "change_setting", "key": "ui.theme", "value": "dark"},
     {"op": "reload_config"},
+    {"op": "update_status"},
+    {"op": "check_for_updates", "automatic": false},
     {"op": "save_theme", "toml": "x"},
     {"op": "delete_theme", "id": "custom:none"},
     {"op": "ui_files"},

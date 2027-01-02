@@ -1041,6 +1041,50 @@ fn agents_keep_working_unless_the_person_turns_it_off(cx: &mut TestAppContext) {
     assert!(written(&app));
 }
 
+/// Start at login is on the Your Machines page, where Settings search finds it.
+#[gpui::test]
+fn start_at_login_is_searchable_on_your_machines(cx: &mut TestAppContext) {
+    let (mut app, _engine) = new_app(cx);
+    let view = app.machines(door());
+    let hit = crate::settings::findable()
+        .find(|it| it.label == "Start at login")
+        .expect("Start at login is findable");
+    view.update_in(app.cx, |view, window, cx| {
+        view.goes_to_findable(hit, window, cx);
+    });
+    app.draws();
+    assert!(
+        app.sees("machine-start-at-login"),
+        "Start at login is on the page search opens"
+    );
+}
+
+/// Automatic checks enabled: a cached NotChecked status asks the daemon for the startup check's result.
+#[gpui::test]
+fn automatic_update_check_runs_when_the_cached_status_is_not_checked(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    let paths = app
+        .store
+        .read_with(app.cx, |store, _| store.paths().clone());
+    loft_config::write_setting(
+        &paths,
+        &["updates", "check_automatically"],
+        loft_config::SettingValue::Bool(true),
+    )
+    .unwrap();
+    app.settings(Section::About);
+    app.draws();
+    app.draws();
+    assert!(
+        engine
+            .borrow()
+            .asked
+            .iter()
+            .any(|req| matches!(req, Request::CheckForUpdates { automatic: true })),
+        "the startup check is awaited instead of leaving NotChecked on screen"
+    );
+}
+
 /// Keeping the computer awake stays off until the person turns it on, and the engine hears of it in place.
 #[gpui::test]
 fn keep_awake_is_off_until_the_person_turns_it_on(cx: &mut TestAppContext) {

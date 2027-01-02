@@ -27,10 +27,13 @@ python3 packaging/update-feed/make_appcast.py \
 * Enclosure signatures are standard Ed25519 (`sparkle:edSignature`, base64 of
   the 64-byte signature) over the exact DMG bytes. `--public-key` checks the
   seed against the expected public key before writing.
-* Signed items also carry `<aere:signature>` (Ed25519 over the canonical
-  `aere-agents update v1` metadata: app name, version, build, enclosure URL and
-  length). Aere Agents checks that signature before it shows an available
-  version, so it never has to download the disk image to answer "up to date?".
+* Signed feeds also carry a channel `<aere:generated>` timestamp and
+  `<aere:signature>`: Ed25519 over the canonical `aere-agents feed v2`
+  inventory (app name, generated time, item count, and for every item in order
+  its version, build, enclosure URL and length). Aere Agents requires a
+  complete feed, checks that signature against its embedded public key, and
+  keeps the last signed date/version so an older feed can't roll back "up to
+  date?". It never downloads the disk image to answer.
 * `--unsigned` writes a feed without a signature, only for schema tests.
 * Feed, enclosure, link and release-notes URLs must be `https://`; plain
   `http://` is accepted only for `localhost`, `127.0.0.1` or `::1` local tests.

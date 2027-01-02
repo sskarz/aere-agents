@@ -184,10 +184,11 @@ fn every_setting_is_where_search_goes(cx: &mut TestAppContext) {
     for it in findable() {
         // (These are for a page as a whole, or come only with the engine's answer.)
         let is_page = it.label == it.section.label();
-        const LATER: [&str; 4] = [
+        const LATER: [&str; 5] = [
             "Words to spell right",
             "Unload the model",
             "Stay reachable",
+            "Start at login",
             crate::settings::machines::KEEP_AWAKE,
         ];
         if is_page || LATER.contains(&it.label) {
