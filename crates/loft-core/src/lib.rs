@@ -509,16 +509,8 @@ pub struct Core {
     /// `ProbeHarness` cache (short TTL validated against `ProbeKey`, cleared on
     /// config reload/update/env refresh) so multiple windows connecting at
     /// launch share one CLI probe.
-    harness_status_cache: Mutex<
-        HashMap<
-            String,
-            (
-                std::time::Instant,
-                Option<cli_probe::ProbeKey>,
-                loft_protocol::HarnessStatus,
-            ),
-        >,
-    >,
+    harness_status_cache:
+        Mutex<HashMap<String, (std::time::Instant, loft_protocol::HarnessStatus)>>,
     /// Disk-cached CLI probe/model metadata and concurrency=1 probe gate.
     cli_probes: Arc<cli_probe::CliProbeCache>,
     /// `ListModels` answers per harness (probing Codex starts its CLI).
@@ -788,7 +780,7 @@ impl Core {
         let file = file.map(|p| p.private_dir().join("sign-ins.json"));
         let sign_ins_afar = sign_ins_afar::SignInsAfar::new(file);
         let cli_probes_file = (opts.env_ready.is_some() && !cli_probe::has_custom_shell(&opts.env))
-            .then(|| opts.paths.as_ref())
+            .then_some(opts.paths.as_ref())
             .flatten()
             .map(|p| p.private_dir().join("cli-probes.json"));
         let cli_probes = Arc::new(cli_probe::CliProbeCache::new(cli_probes_file));
@@ -1426,8 +1418,8 @@ impl Core {
 
         let cached_fresh = |key: &Option<cli_probe::ProbeKey>| {
             let known = lock(&self.harness_status_cache);
-            let (at, cached_key, status) = known.get(harness.as_str())?;
-            if cached_key != key {
+            let (at, status) = known.get(harness.as_str())?;
+            if status.installed && !self.cli_probes.status_key_matches(harness, key) {
                 return None;
             }
             let signed_out = status.auth.as_ref().is_some_and(|a| !a.signed_in);
@@ -1603,10 +1595,8 @@ impl Core {
         let mut known = lock(&self.harness_status_cache);
         if self.forgotten.load(Ordering::Relaxed) == forgotten {
             let now = std::time::Instant::now();
-            known.insert(
-                harness.as_str().to_owned(),
-                (now, probe_key, status.clone()),
-            );
+            known.insert(harness.as_str().to_owned(), (now, status.clone()));
+            self.cli_probes.set_status_key(harness, probe_key);
         }
         let is_true = self.forgotten.load(Ordering::Relaxed) == forgotten;
         drop(known);
@@ -1754,6 +1744,7 @@ impl Core {
         let mut known = lock(&self.harness_status_cache);
         self.forgotten.fetch_add(1, Ordering::Relaxed);
         known.remove(harness.as_str());
+        self.cli_probes.clear_status_key(harness);
     }
 
     /// Models a live session reported (ACP agents list theirs at start).
@@ -2171,6 +2162,7 @@ impl Core {
         self.config_rev.send_modify(|rev| *rev += 1);
         lock(&self.commands).clear();
         lock(&self.harness_status_cache).clear();
+        self.cli_probes.clear_all_status_keys();
         // Another program, or another key.
         let config = self.config();
         let started_with = |config: &loft_config::Config, agent: &HarnessId| {

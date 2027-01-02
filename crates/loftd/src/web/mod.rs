@@ -82,7 +82,7 @@ impl Inner {
             shutdown: self.shutdown.clone(),
             web: self.me.upgrade(),
             // A browser elsewhere lets nobody else in.
-            door: Err("Do this in the app on this computer.".into()),
+            door: crate::door::Doorway::unavailable("Do this in the app on this computer."),
             apps: Default::default(),
         }
     }

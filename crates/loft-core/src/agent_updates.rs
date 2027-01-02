@@ -277,6 +277,7 @@ impl Latest {
     }
 
     /// The latest release `source` publishes (blocking: it may fetch).
+    #[cfg(test)]
     pub fn get(&self, source: &Source, fetch: &Fetcher) -> Option<String> {
         self.get_inner(source, fetch, None)
     }

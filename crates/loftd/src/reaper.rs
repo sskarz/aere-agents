@@ -26,12 +26,9 @@ pub(crate) fn reap_orphans(store: &Store) {
             // pid went to another program since, maybe the user's own
             // `claude` in a terminal.
             tracing::info!(pid, %kind, "recorded pid is another process now; leaving it");
-        } else if info
-            .as_ref()
-            .is_some_and(|p| p.ppid == std::process::id() || owned_by_live_daemon(p.ppid))
-        {
+        } else if info.as_ref().is_some_and(|p| owned_by_live_daemon(p.ppid)) {
             // Another daemon's (a second home on a copy of this database,
-            // say), or already a child of this daemon: not ours to end.
+            // say): its agents are alive and well, not ours to end.
             tracing::info!(pid, %kind, "recorded agent belongs to a live daemon; leaving it");
         } else if info
             .as_ref()

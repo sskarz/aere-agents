@@ -86,6 +86,14 @@ impl Drop for DoorwaySlot {
 }
 
 impl Doorway {
+    /// A doorway that is already resolved as unavailable (e.g. for remote web
+    /// sessions that cannot manage other machines).
+    pub(crate) fn unavailable(reason: impl Into<Arc<str>>) -> Self {
+        let (door, slot) = pending();
+        slot.resolve(Err(reason.into()));
+        door
+    }
+
     pub(crate) fn get(&self) -> Option<&Result<Arc<Door>, Arc<str>>> {
         self.inner.get()
     }

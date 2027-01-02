@@ -236,6 +236,8 @@ pub(crate) struct CliProbeCache {
     gate: Arc<Semaphore>,
     /// Coalesces concurrent `ProbeHarness` calls for the same harness.
     probing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Last `ProbeKey` stored alongside each in-memory `harness_status_cache` entry.
+    status_keys: Mutex<HashMap<String, Option<ProbeKey>>>,
     disk: Mutex<DiskState>,
 }
 
@@ -244,12 +246,34 @@ impl CliProbeCache {
         Self {
             gate: Arc::new(Semaphore::new(1)),
             probing: Mutex::default(),
+            status_keys: Mutex::default(),
             disk: Mutex::new(DiskState {
                 path,
                 loaded: false,
                 data: DiskFile::default(),
             }),
         }
+    }
+
+    /// Record the `ProbeKey` that produced an in-memory `harness_status_cache` entry.
+    pub(crate) fn set_status_key(&self, harness: &HarnessId, key: Option<ProbeKey>) {
+        lock(&self.status_keys).insert(harness.as_str().to_owned(), key);
+    }
+
+    /// Whether the recorded in-memory status key matches `key` (returns `true`
+    /// if no key was recorded, e.g. when a test seeds `harness_status_cache` directly).
+    pub(crate) fn status_key_matches(&self, harness: &HarnessId, key: &Option<ProbeKey>) -> bool {
+        lock(&self.status_keys)
+            .get(harness.as_str())
+            .is_none_or(|recorded| recorded == key)
+    }
+
+    pub(crate) fn clear_status_key(&self, harness: &HarnessId) {
+        lock(&self.status_keys).remove(harness.as_str());
+    }
+
+    pub(crate) fn clear_all_status_keys(&self) {
+        lock(&self.status_keys).clear();
     }
 
     /// Acquire the single global CLI probe permit so heavy CLIs never spike
