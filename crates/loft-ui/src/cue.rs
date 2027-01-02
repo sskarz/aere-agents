@@ -9,13 +9,15 @@
 mod cache;
 
 use crate::theme::Palette;
-use aere_cue::{Doing, Ended, Inks, Job, News, Perch, Picture, Point, Seat, State, at};
-use cache::{FrameKey, LoopCache, LoopScope, SeenKey, picture_of};
+use aere_cue::{Doing, Ended, Face, Inks, Job, News, Perch, Picture, Point, Seat, State, at};
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) use cache::FrameCache;
+pub(crate) use cache::{DetachGuard, PeekCache, picture_of};
+use cache::{FrameKey, LoopCache, LoopScope, SeenKey};
 use gpui_kit::{
-    App, AsyncApp, Bounds, Context, CursorStyle, DispatchPhase, ElementId, Hitbox, HitboxBehavior,
-    Hsla, IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Render, RenderImage, Rgba, Styled as _, Task, WeakEntity, Window, canvas, point, px,
-    size,
+    App, Bounds, Context, CursorStyle, DispatchPhase, ElementId, Hitbox, HitboxBehavior, Hsla,
+    IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Render, RenderImage, Rgba, Styled as _, Subscription, Task, Window, canvas, point, px, size,
 };
 use loft_client::model::ThreadModel;
 use loft_protocol::{
@@ -39,9 +41,11 @@ const NEW_LEAST: f32 = 65.;
 const BELOW: f32 = 5.;
 /// The room a chat keeps free for him under its last line.
 pub(crate) const ROOM: f32 = 52.;
-/// Between two pictures: while he moves automatically (30 Hz), while grabbed/thrown (60 Hz), and while an agent works.
-pub(crate) const FRAME: f64 = 1. / 30.;
+/// Between two pictures: while grabbed/thrown (60 Hz), during pointer hover/touch (30 Hz),
+/// during autonomous motion (12 Hz), and while an agent works (~10.5 Hz).
 const INTERACTIVE_FRAME: f64 = 0.016;
+pub(crate) const FRAME: f64 = 1. / 30.;
+pub(crate) const AMBIENT_FRAME: f64 = 1. / 12.;
 pub(crate) const LOOP: f64 = 0.095;
 /// With less motion a pose stands for a moment; so often he is asked whether it is over.
 pub(crate) const STILL: f64 = 0.2;
@@ -75,12 +79,15 @@ pub(crate) struct CueView {
     /// The next time he is to be drawn, if nothing else draws him.
     wake: Option<(f64, Task<()>)>,
     was_near: bool,
+    _activation: Subscription,
 }
 
 struct Drawn {
     at: f64,
     inks: Inks,
     seat: Seat,
+    status: (Job, Face, bool),
+    reduced: bool,
     origin: (i32, i32),
     /// `Some(key)` when `image` is owned by `LoopCache` (dropped on cache eviction/clear).
     cached: Option<FrameKey>,
@@ -97,26 +104,6 @@ impl Drawn {
                 .as_deref()
                 .and_then(|img| picture_of(self.origin, img))
         })
-    }
-}
-
-/// Evicts cached Metal atlas textures on the first frame `CueView` leaves the tree.
-struct DetachGuard {
-    cue: WeakEntity<CueView>,
-    mount_gen: u64,
-    cx: AsyncApp,
-}
-
-impl Drop for DetachGuard {
-    fn drop(&mut self) {
-        let (cue, mount_gen) = (self.cue.clone(), self.mount_gen);
-        // Runs inside `Window::end_frame` while the window is borrowed; deferring onto
-        // the foreground executor runs right after so `drop_image(..., None)` visits every window.
-        self.cx
-            .spawn(async move |cx| {
-                let _ = cue.update(cx, |cue, cx| cue.on_detach(mount_gen, cx));
-            })
-            .detach();
     }
 }
 
@@ -157,7 +144,17 @@ pub(crate) fn image_of(picture: &Picture) -> Option<Arc<RenderImage>> {
 }
 
 impl CueView {
-    pub(crate) fn new(p: &Palette, cx: &App) -> Self {
+    pub(crate) fn new(p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.on_release(|this, cx| this.clear_cache(None, cx))
+            .detach();
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                cx.notify();
+            } else {
+                this.wake = None;
+                this.ran = false;
+            }
+        });
         CueView {
             perch: Perch::new(SAID_HELLO.load(Ordering::Relaxed)),
             edge: Edge::default(),
@@ -175,6 +172,7 @@ impl CueView {
             mount_gen: 0,
             wake: None,
             was_near: false,
+            _activation: activation,
         }
     }
 
@@ -295,22 +293,23 @@ impl CueView {
             })
             // (All of him has to fit over it.)
             .filter(|seat| seat.edge > 110. && seat.right - seat.left > 200.);
+        let active = window.is_window_active();
         let less = cx.reduce_motion();
         self.perch.play.reduce(less);
         self.perch.sit_at(seat, self.aside, now);
         if self.perch.said_hello() {
             SAID_HELLO.store(true, Ordering::Relaxed);
         }
-        let due = self.perch.next().is_some_and(|due| now >= due);
+        let due = active && self.perch.next().is_some_and(|due| now >= due);
         let (moves, loops) = (self.perch.moves(), self.perch.loops());
-        if moves || loops || due {
+        if active && (moves || loops || due) {
             let ran = std::mem::replace(&mut self.ran, true);
             // (After a rest, or a hitch, he goes on from where he was.)
             let seconds = if ran { now - self.stepped } else { 1. / 60. };
             // (Nothing jumps with less motion: there he is asked rarely.)
             let most = match less {
                 true => STILL,
-                false if moves => 0.05,
+                false if moves => 0.1,
                 false => 1.2 * LOOP,
             };
             self.perch.step(seconds.clamp(0.001, most) as f32, now);
@@ -325,26 +324,37 @@ impl CueView {
             red: rgb(self.colors[2]),
             pixels: window.scale_factor(),
         };
-        // (With less motion he is in his next pose at once, and nothing says that he moves.)
-        let stale = less
-            || self.drawn.as_ref().is_none_or(|drawn| {
-                Some(drawn.seat) != seat
-                    || drawn.inks != inks
-                    || moves
-                    || due
-                    || self.perch.moves()
-                    || (loops && now - drawn.at >= LOOP)
-            });
-        if stale || self.old.is_some() {
+        if !active && self.perch.has_pending_job() {
+            self.perch.snap_static(now);
+        }
+        let status = (self.perch.job(), *self.perch.play.face(), self.aside);
+        // Static status/geometry/palette/motion-mode changes still update while inactive;
+        // ambient animation stepping and loop ticks only advance while active.
+        let static_stale = self.drawn.as_ref().is_none_or(|drawn| {
+            Some(drawn.seat) != seat
+                || drawn.inks != inks
+                || drawn.status != status
+                || drawn.reduced != less
+        });
+        let anim_stale = active
+            && (less
+                || self.old.is_some()
+                || self.drawn.as_ref().is_none_or(|drawn| {
+                    moves || due || self.perch.moves() || (loops && now - drawn.at >= LOOP)
+                }));
+        if static_stale || anim_stale {
+            if !active && static_stale {
+                self.perch.snap_static(now);
+            }
             self.draw(seat, inks, now, window, cx);
-        } else if (!loops || less) && !self.cache.is_empty() {
+        } else if active && (!loops || less) && !self.cache.is_empty() {
             if self.drawn.as_ref().is_some_and(|d| d.cached.is_some()) {
                 self.draw(seat, inks, now, window, cx);
             } else {
                 self.cache.clear(Some(window), cx);
             }
         }
-        self.plan(now, cx);
+        self.plan(now, window, cx);
         let [left, top, right, bottom] = self.perch.play.reach().filter(|_| !self.aside)?;
         Some(Bounds::from_corners(
             field.origin + point(px(left), px(top)),
@@ -382,7 +392,7 @@ impl CueView {
     }
 
     /// Drops cached loop textures and the active frame when Cue leaves the tree.
-    pub(crate) fn clear_cache(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
+    pub(crate) fn clear_cache(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
         drop_uncached(self.drawn.take(), window.as_deref_mut(), cx);
         self.cache.clear(window, cx);
         self.wake = None;
@@ -397,6 +407,7 @@ impl CueView {
         cx: &mut Context<Self>,
     ) {
         let less = cx.reduce_motion();
+        let status = (self.perch.job(), *self.perch.play.face(), self.aside);
         if let Some(seat) = seat
             .filter(|_| !less && self.old.is_none() && self.perch.loops() && !self.perch.moves())
         {
@@ -404,6 +415,8 @@ impl CueView {
             if let Some(was) = &mut self.drawn
                 && was.seat == seat
                 && was.inks == inks
+                && was.status == status
+                && was.reduced == less
                 && was.cached == Some(key)
                 && self.cache.scope == Some(scope)
             {
@@ -419,6 +432,8 @@ impl CueView {
                 at: now,
                 inks,
                 seat,
+                status,
+                reduced: less,
                 origin,
                 cached: Some(key),
                 picture: None,
@@ -434,7 +449,7 @@ impl CueView {
             && self.old.is_none()
         {
             // He is on the screen already.
-            (was.at, was.inks) = (now, inks);
+            (was.at, was.inks, was.status, was.reduced) = (now, inks, status, less);
             if !self.perch.loops() || less {
                 self.cache.clear(Some(window), cx);
             }
@@ -442,7 +457,7 @@ impl CueView {
         }
         let was = self.drawn.take();
         let mut shown = None;
-        if less {
+        if less && window.is_window_active() {
             let prev = was
                 .as_ref()
                 .filter(|old| Some(old.seat) == seat)
@@ -469,6 +484,8 @@ impl CueView {
             at: now,
             inks,
             seat,
+            status,
+            reduced: less,
             origin,
             cached: None,
             picture,
@@ -476,26 +493,38 @@ impl CueView {
         });
     }
 
-    /// Has him drawn again when he moves on or does something by himself.
-    fn plan(&mut self, now: f64, cx: &mut Context<Self>) {
-        let wait = if self.perch.moves() || self.old.is_some() {
-            let poses = cx.reduce_motion() && self.old.is_none();
-            let interactive = matches!(
+    /// Next wake interval (seconds) while the window is active, or `None` when still.
+    fn wake_interval(&self, now: f64, reduce_motion: bool) -> Option<f64> {
+        if self.perch.moves() || self.old.is_some() {
+            let poses = reduce_motion && self.old.is_none();
+            let grabbed = matches!(
                 self.perch.play.state(),
                 State::Pressed | State::Held | State::Flies | State::Sails
             );
+            let touched =
+                self.was_near || self.perch.play.act().is_some_and(aere_cue::Act::is_touch);
             Some(if poses {
                 STILL
-            } else if interactive {
+            } else if grabbed {
                 INTERACTIVE_FRAME
-            } else {
+            } else if touched || self.old.is_some() {
                 FRAME
+            } else {
+                AMBIENT_FRAME
             })
         } else {
             // (What loops has its own clock: see `render`.)
             self.perch.next().map(|due| (due - now).max(0.001))
-        };
-        let Some(wait) = wait else {
+        }
+    }
+
+    /// Has him drawn again when he moves on or does something by himself.
+    fn plan(&mut self, now: f64, window: &Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() {
+            self.wake = None;
+            return;
+        }
+        let Some(wait) = self.wake_interval(now, cx.reduce_motion()) else {
             self.wake = None;
             return;
         };
@@ -642,7 +671,7 @@ impl CueView {
 
 impl Render for CueView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.perch.loops() {
+        if self.perch.loops() && window.is_window_active() {
             crate::spinner::keep_drawing(false, window, cx);
         }
         let (weak, async_cx) = (cx.weak_entity(), cx.to_async());
@@ -650,11 +679,10 @@ impl Render for CueView {
             window.with_element_state(id, |state: Option<DetachGuard>, _| {
                 let guard = state.unwrap_or_else(|| {
                     self.mount_gen = self.mount_gen.wrapping_add(1);
-                    DetachGuard {
-                        cue: weak,
-                        mount_gen: self.mount_gen,
-                        cx: async_cx,
-                    }
+                    let mount_gen = self.mount_gen;
+                    DetachGuard::new(async_cx, move |cx| {
+                        let _ = weak.update(cx, |cue, cx| cue.on_detach(mount_gen, cx));
+                    })
                 });
                 ((), guard)
             });

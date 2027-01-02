@@ -104,7 +104,7 @@ impl Act {
     }
 
     /// Somebody is busy with him.
-    fn is_touch(self) -> bool {
+    pub fn is_touch(self) -> bool {
         matches!(
             self,
             Act::Tapped(_)
@@ -570,6 +570,12 @@ impl Play {
         self.body.arrive();
     }
 
+    /// Snaps to the current static pose without running acts or advancing time.
+    pub fn snap_static(&mut self) {
+        self.recall();
+        self.up.set(self.up.target);
+    }
+
     // The clock.
 
     pub fn step(&mut self, seconds: f32) {
@@ -587,7 +593,7 @@ impl Play {
         }
         self.body.step(seconds);
         self.step_flip();
-        let time = seconds.min(0.064);
+        let time = seconds.min(0.1);
         match self.state {
             State::Sits => self.step_hop(time),
             State::Pressed => self.step_press(&seat),
@@ -615,14 +621,16 @@ impl Play {
     }
 
     fn step_hop(&mut self, time: f32) {
-        if self.hop == (0., 0.) {
-            return;
-        }
-        self.hop.1 += GRAVITY * time;
-        self.hop.0 += self.hop.1 * time;
-        if self.hop.0 >= 0. {
-            self.body.kick(Part::Squash, -(self.hop.1 / 90.).min(9.));
-            self.hop = (0., 0.);
+        let mut left = time;
+        while left > 1e-6 && self.hop != (0., 0.) {
+            let dt = left.min(0.016);
+            self.hop.1 += GRAVITY * dt;
+            self.hop.0 += self.hop.1 * dt;
+            if self.hop.0 >= 0. {
+                self.body.kick(Part::Squash, -(self.hop.1 / 90.).min(9.));
+                self.hop = (0., 0.);
+            }
+            left -= dt;
         }
     }
 
@@ -1061,6 +1069,10 @@ impl Play {
                 let mut s = new(0.64, Eyes::Open);
                 s.at(0., &[Jump(10.), TurnOver(0.64)]);
                 s.at(0.32, &[Set(Part::Words, 0.)]);
+                s.at(0.45, &[GoAs(Part::Squash, 1., Feel::Quiet)]);
+                if self.face.words {
+                    s.at(0.64, &[Set(Part::Words, 1.)]);
+                }
                 s
             }
             Act::Sees => {

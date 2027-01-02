@@ -783,6 +783,7 @@ fn nothing_is_drawn_when_nothing_happens(cx: &mut TestAppContext) {
 #[gpui::test]
 fn cue_is_taken_where_he_is_and_let_go(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
+    app.cx.update(|window, _| window.activate_window());
     app.gets("chat", 30);
     app.opens("chat");
     app.plays(3_000);

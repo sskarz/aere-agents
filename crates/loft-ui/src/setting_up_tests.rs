@@ -541,7 +541,10 @@ fn cue_onboarding_full_motion_plays_launch_beat(cx: &mut TestAppContext) {
     found[0].1 = READY;
     app.finds(&engine, found);
 
-    app.cx.update(|_, cx| cx.set_reduce_motion(false));
+    app.cx.update(|window, cx| {
+        window.activate_window();
+        cx.set_reduce_motion(false);
+    });
     app.waits(500);
     app.clicks("first-start-begin");
     app.waits(500);
@@ -601,7 +604,10 @@ fn cue_onboarding_failed_launch_returns_to_folder_for_retry(cx: &mut TestAppCont
     found[0].1 = READY;
     app.finds(&engine, found);
 
-    app.cx.update(|_, cx| cx.set_reduce_motion(false));
+    app.cx.update(|window, cx| {
+        window.activate_window();
+        cx.set_reduce_motion(false);
+    });
     app.waits(500);
     app.clicks("first-start-begin");
     app.waits(500);
@@ -754,7 +760,10 @@ fn cue_onboarding_clears_cue_wake_on_handoff(cx: &mut TestAppContext) {
     found[0].1 = READY;
     app.finds(&engine, found);
 
-    app.cx.update(|_, cx| cx.set_reduce_motion(false));
+    app.cx.update(|window, cx| {
+        window.activate_window();
+        cx.set_reduce_motion(false);
+    });
     app.waits(500);
     app.clicks("first-start-begin");
     app.waits(500);

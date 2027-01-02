@@ -191,9 +191,12 @@ fn loop_frame_key_quantizes_and_distinguishes_poses() {
 #[test]
 fn transition_cadence_caps_automatic_frames_at_30hz() {
     assert!((FRAME - 1. / 30.).abs() < 1e-9);
+    assert!((AMBIENT_FRAME - 1. / 12.).abs() < 1e-9);
     const {
         assert!(INTERACTIVE_FRAME < FRAME);
-        assert!(FRAME < LOOP);
+        assert!(FRAME < AMBIENT_FRAME);
+        assert!(AMBIENT_FRAME < LOOP);
+        assert!(LOOP < STILL);
     }
 }
 
@@ -238,6 +241,8 @@ fn cached_production_frame_preserves_reduce_motion_crossfade_source() {
             pixels: 2.,
         },
         seat,
+        status: (Job::Rest, Face::default(), false),
+        reduced: false,
         origin: (old_pic.x, old_pic.y),
         cached: Some(key),
         picture: None,
@@ -267,9 +272,9 @@ mod window_cache_tests {
     }
 
     impl Host {
-        fn new(cx: &mut Context<Self>) -> Self {
+        fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
             let p = Palette::of(cx);
-            let cue = cx.new(|cx| CueView::new(&p, cx));
+            let cue = cx.new(|cx| CueView::new(&p, window, cx));
             Self {
                 cue,
                 visible: true,
@@ -324,8 +329,9 @@ mod window_cache_tests {
     #[gpui::test]
     fn hiding_and_reopening_cue_evicts_and_rebuilds_loop_cache(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_kit::init);
-        let (host, vcx) = cx.add_window_view(|_, cx| Host::new(cx));
+        let (host, vcx) = cx.add_window_view(Host::new);
         let cue = host.read_with(vcx, |h, _| h.cue.clone());
+        vcx.update(|window, _| window.activate_window());
         draws(vcx);
         plays(vcx, 2_500);
 
@@ -370,8 +376,9 @@ mod window_cache_tests {
     #[gpui::test]
     fn enabling_reduce_motion_mid_loop_crossfades_from_cached_frame(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_kit::init);
-        let (host, vcx) = cx.add_window_view(|_, cx| Host::new(cx));
+        let (host, vcx) = cx.add_window_view(Host::new);
         let cue = host.read_with(vcx, |h, _| h.cue.clone());
+        vcx.update(|window, _| window.activate_window());
         draws(vcx);
         plays(vcx, 2_500);
 
@@ -396,6 +403,254 @@ mod window_cache_tests {
             assert!(
                 cue.cache.is_empty(),
                 "loop cache must clear when Reduce Motion turns on"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn inactive_window_pauses_cue_wake_and_activation_resumes(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (host, vcx) = cx.add_window_view(|window, cx| {
+            let mut host = Host::new(window, cx);
+            host.news.job = Job::Rest;
+            host
+        });
+        let cue = host.read_with(vcx, |h, _| h.cue.clone());
+        draws(vcx);
+
+        // Window starts inactive: Cue must not arm any autonomous wake timer
+        // for Fidgets/Dozes, and even a forced redraw after 15s must not step
+        // or re-rasterize Cue while status is unchanged.
+        let (rest_state, rest_pic) = cue.read_with(vcx, |cue, _| {
+            assert!(
+                !cue.has_wake(),
+                "inactive window must not arm Cue wake timer"
+            );
+            (
+                (cue.stepped, cue.drawn.as_ref().map(|d| d.at)),
+                cue.drawn.as_ref().and_then(Drawn::snapshot),
+            )
+        });
+        vcx.executor().advance_clock(Duration::from_secs(15));
+        draws(vcx);
+        cue.read_with(vcx, |cue, _| {
+            assert!(!cue.has_wake());
+            assert_eq!(cue.perch.play.act(), None);
+            assert_eq!(
+                (cue.stepped, cue.drawn.as_ref().map(|d| d.at)),
+                rest_state,
+                "forced inactive redraw with unchanged status must not step or redraw Cue"
+            );
+        });
+
+        // A static status update while inactive must still paint the new pose
+        // without stepping animations or arming a wake timer.
+        host.update(vcx, |h, cx| {
+            h.news.job = Job::Ask;
+            cx.notify();
+        });
+        draws(vcx);
+        let ask_state = cue.read_with(vcx, |cue, _| {
+            assert!(!cue.has_wake(), "inactive status update must not arm wake");
+            assert_eq!(cue.stepped, rest_state.0, "inactive update must not step");
+            let drawn = cue.drawn.as_ref().expect("drawn after status update");
+            assert_eq!(drawn.status.0, Job::Ask);
+            assert_eq!(drawn.status.1.mark, Some(aere_cue::Mark::Bang));
+            assert_ne!(
+                drawn.snapshot(),
+                rest_pic,
+                "static status change must paint"
+            );
+            (cue.stepped, Some(drawn.at))
+        });
+
+        // Another forced redraw while still inactive must stay frozen.
+        vcx.executor().advance_clock(Duration::from_secs(15));
+        draws(vcx);
+        cue.read_with(vcx, |cue, _| {
+            assert!(!cue.has_wake());
+            assert_eq!(
+                (cue.stepped, cue.drawn.as_ref().map(|d| d.at)),
+                ask_state,
+                "subsequent forced inactive redraw must not step or redraw Cue"
+            );
+        });
+
+        // Activating the window resumes Cue automatically without a manual notify.
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+        cue.read_with(vcx, |cue, _| {
+            assert!(cue.has_wake(), "activating window must arm Cue wake timer");
+        });
+
+        // Deactivating immediately cancels the armed wake timer, and a forced
+        // redraw while unfocused does not advance animation.
+        vcx.deactivate_window();
+        vcx.run_until_parked();
+        let after_deactivate = cue.read_with(vcx, |cue, _| {
+            assert!(
+                !cue.has_wake(),
+                "deactivating window must cancel Cue wake timer"
+            );
+            (cue.stepped, cue.drawn.as_ref().map(|d| d.at))
+        });
+        vcx.executor().advance_clock(Duration::from_secs(15));
+        draws(vcx);
+        cue.read_with(vcx, |cue, _| {
+            assert!(!cue.has_wake());
+            assert_eq!(
+                (cue.stepped, cue.drawn.as_ref().map(|d| d.at)),
+                after_deactivate,
+                "deactivated window must not step or redraw Cue on forced refresh"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn turns_page_uses_ambient_cadence_while_pointer_stays_interactive(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (host, vcx) = cx.add_window_view(|window, cx| {
+            let mut host = Host::new(window, cx);
+            host.news.job = Job::Work {
+                doing: Doing::Write,
+                many: false,
+            };
+            host
+        });
+        let cue = host.read_with(vcx, |h, _| h.cue.clone());
+        vcx.update(|window, _| window.activate_window());
+        draws(vcx);
+
+        // Settle the initial rise, then step until TurnsPage triggers (~5.2s).
+        plays(vcx, 2_000);
+        let mut saw_turns_page = false;
+        for _ in 0..100 {
+            vcx.executor().advance_clock(Duration::from_millis(80));
+            draws(vcx);
+            let is_turning = cue.read_with(vcx, |cue, cx| {
+                if cue.perch.play.act() == Some(aere_cue::Act::TurnsPage) {
+                    let now = cue.now(cx);
+                    assert_eq!(
+                        cue.wake_interval(now, false),
+                        Some(AMBIENT_FRAME),
+                        "TurnsPage must step at 12 Hz ambient cadence"
+                    );
+                    assert_eq!(
+                        cue.wake_interval(now, true),
+                        Some(STILL),
+                        "Reduce Motion cadence must remain intact during TurnsPage"
+                    );
+                    true
+                } else {
+                    false
+                }
+            });
+            if is_turning {
+                saw_turns_page = true;
+                break;
+            }
+        }
+        assert!(saw_turns_page, "expected TurnsPage while writing");
+
+        // Direct pointer interaction keeps full interactive cadence (30 Hz hover/touch,
+        // 60 Hz grab/hold).
+        let on = cue.read_with(vcx, |cue, _| cue.seen().0);
+        cue.update(vcx, |cue, cx| {
+            let near = at(f32::from(on.x), f32::from(on.y));
+            cue.moved(near, false, true, cx);
+            assert!(cue.was_near);
+            assert_eq!(
+                cue.wake_interval(cue.now(cx), false),
+                Some(FRAME),
+                "hover chase must stay at 30 Hz"
+            );
+            assert!(cue.down(near, cx));
+            assert_eq!(
+                cue.wake_interval(cue.now(cx), false),
+                Some(INTERACTIVE_FRAME),
+                "grabbed Cue must stay at 60 Hz"
+            );
+            cue.up(cx);
+        });
+    }
+
+    #[gpui::test]
+    fn inactive_work_to_work_update_during_debounce_applies_static_pose(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (host, vcx) = cx.add_window_view(|window, cx| {
+            let mut host = Host::new(window, cx);
+            host.news.job = Job::Work {
+                doing: Doing::Think,
+                many: false,
+            };
+            host
+        });
+        let cue = host.read_with(vcx, |h, _| h.cue.clone());
+        draws(vcx);
+
+        let (think_stepped, think_pic) = cue.read_with(vcx, |cue, _| {
+            assert!(!cue.has_wake());
+            let drawn = cue.drawn.as_ref().expect("drawn while thinking");
+            assert_eq!(
+                drawn.status.0,
+                Job::Work {
+                    doing: Doing::Think,
+                    many: false,
+                }
+            );
+            assert!(drawn.status.1.thinks);
+            (cue.stepped, drawn.snapshot())
+        });
+
+        // Within the 1.2 s DOES debounce window, switch directly from Think to Write
+        // while the window remains inactive.
+        vcx.executor().advance_clock(Duration::from_millis(200));
+        host.update(vcx, |h, cx| {
+            h.news.job = Job::Work {
+                doing: Doing::Write,
+                many: false,
+            };
+            cx.notify();
+        });
+        draws(vcx);
+
+        let write_state = cue.read_with(vcx, |cue, _| {
+            assert!(!cue.has_wake(), "inactive work switch must not arm wake");
+            assert_eq!(cue.stepped, think_stepped, "inactive switch must not step");
+            assert!(
+                !cue.perch.has_pending_job(),
+                "inactive snap must apply pending work job immediately"
+            );
+            let drawn = cue.drawn.as_ref().expect("drawn after write switch");
+            assert_eq!(
+                drawn.status.0,
+                Job::Work {
+                    doing: Doing::Write,
+                    many: false,
+                }
+            );
+            assert!(drawn.status.1.words);
+            assert_ne!(
+                drawn.snapshot(),
+                think_pic,
+                "inactive work-to-work switch must render the new static pose"
+            );
+            (cue.stepped, Some(drawn.at))
+        });
+
+        // Subsequent forced inactive redraw stays frozen with no ambient stepping.
+        vcx.executor().advance_clock(Duration::from_secs(5));
+        draws(vcx);
+        cue.read_with(vcx, |cue, _| {
+            assert!(!cue.has_wake());
+            assert_eq!(
+                (cue.stepped, cue.drawn.as_ref().map(|d| d.at)),
+                write_state,
+                "subsequent forced inactive redraw must stay frozen"
             );
         });
     }

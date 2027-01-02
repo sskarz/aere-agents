@@ -298,6 +298,36 @@ fn he_writes_his_card_full_and_turns_it_over() {
     assert_eq!(acts, [Act::TurnsPage, Act::TurnsPage]);
 }
 
+#[test]
+fn turns_page_settles_briskly_at_ambient_cadence() {
+    for step in [1. / 60., 1. / 12.] {
+        let mut chat = Chat::new(WRITES);
+        chat.run(2.);
+        assert!(!chat.perch.moves(), "settled before page turn");
+
+        // Advance right onto the PAGE trigger (5.2s after becoming WRITES).
+        chat.now = 100. + PAGE;
+        chat.perch.step(step as f32, chat.now);
+        assert_eq!(chat.perch.play.act(), Some(Act::TurnsPage));
+        assert!(chat.perch.moves());
+
+        let mut elapsed = step;
+        while chat.perch.moves() && elapsed < 2. {
+            chat.now += step;
+            elapsed += step;
+            chat.perch.step(step as f32, chat.now);
+        }
+        assert!(
+            !chat.perch.moves(),
+            "TurnsPage must settle cleanly (step={step})"
+        );
+        assert!(
+            elapsed <= 0.70,
+            "TurnsPage took {elapsed:.3}s at step={step:.4}s, expected <= 0.70s"
+        );
+    }
+}
+
 /// At most twenty pictures a second while an agent works, and none of them for less motion.
 #[test]
 fn work_runs_on_the_slow_clock() {

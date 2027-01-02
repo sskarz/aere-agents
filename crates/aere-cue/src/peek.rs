@@ -17,8 +17,6 @@ pub enum Agents {
     Ask,
 }
 
-/// Along the line and back (seconds).
-const PEN: f64 = 3.9;
 /// He is happy for so long (seconds).
 const HAPPY: f64 = 2.4;
 /// How much of him shows over the line (points).
@@ -70,6 +68,8 @@ impl Peek {
     /// What he is drawn in.
     pub const WIDTH: f32 = 34.;
     pub const HEIGHT: f32 = 28.;
+    /// Along the line and back (seconds).
+    pub const PEN: f64 = 3.9;
 
     /// True: that is something else than before.
     pub fn tell(&mut self, agents: Agents) -> bool {
@@ -179,6 +179,29 @@ impl Peek {
         !self.play.is_still() || !self.pen.is_still()
     }
 
+    /// True while the pointer is hovering or pressing the button.
+    pub fn is_interactive(&self) -> bool {
+        self.hovered || self.pressed
+    }
+
+    /// True when the button is in its plain, stationary working loop (not moving,
+    /// not interactive, and not showing a temporary completion pose), so `draw_peek`
+    /// depends only on `Inks` and the `PEN` cycle phase.
+    pub fn is_steady_loop(&self) -> bool {
+        self.loops()
+            && !self.moves()
+            && !self.hovered
+            && !self.pressed
+            && self.happy_until.is_none()
+    }
+
+    /// Snaps to the current static status pose without advancing acts or clocks.
+    pub fn snap_static(&mut self) {
+        self.pose();
+        self.play.snap_static();
+        self.pen.set(self.pen.target);
+    }
+
     /// The pen runs for as long as an agent works: a slow clock will do.
     pub fn loops(&self) -> bool {
         self.agents == Agents::Work && !self.play.is_reduced()
@@ -187,7 +210,7 @@ impl Peek {
     /// What goes on by itself.
     pub(crate) fn seen(&self, now: f64) -> Seen {
         let wave = match self.loops() && self.follows() && self.play.act().is_none() {
-            true => 0.95 * (now / PEN * TAU).sin() as f32,
+            true => 0.95 * (now / Self::PEN * TAU).sin() as f32,
             false => 0.,
         };
         Seen {
@@ -203,7 +226,7 @@ impl Peek {
             return None;
         }
         // Its tail is where it was a moment ago.
-        let time = now / PEN * TAU;
+        let time = now / Self::PEN * TAU;
         let (tip, tail) = match self.play.is_reduced() {
             true => (0.55, -0.2),
             false => (time.sin() as f32, (time - 0.75).sin() as f32),

@@ -186,6 +186,24 @@ impl Perch {
         self.asleep
     }
 
+    /// True when a rapid work-to-work status change is waiting on the `DOES` debounce.
+    pub fn has_pending_job(&self) -> bool {
+        self.job != self.news.job
+    }
+
+    /// Snaps to the current static status pose (including any debounced work
+    /// status) without advancing acts or clocks.
+    pub fn snap_static(&mut self, now: f64) {
+        if self.job != self.news.job {
+            self.apply_job(self.news.job, now);
+        }
+        self.pose();
+        self.play.snap_static();
+        for mate in &mut self.mates {
+            mate.up.set(mate.up.target);
+        }
+    }
+
     // What the app says.
 
     /// Where he stands. `aside`: words of the chat are where he would be, and he stays down.
@@ -284,6 +302,10 @@ impl Perch {
         if works(job) && works(self.job) && now - self.job_since < DOES {
             return;
         }
+        self.apply_job(job, now);
+    }
+
+    fn apply_job(&mut self, job: Job, now: f64) {
         (self.job, self.job_since, self.page) = (job, now, now + PAGE);
         self.knocks = (job == Job::Ask).then_some((now + KNOCKS[0], 0));
         if job != Job::Rest {
