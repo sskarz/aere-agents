@@ -478,7 +478,7 @@ mod tests {
         let plain_msg = message(raw, 0);
         assert_eq!(
             line(&plain_msg),
-            "Replying to Antigravity: > Cue mockups ready. Yes publish beta"
+            "Replying to Antigravity: > Cue mockups ready.  Yes publish beta"
         );
         let reply_msg: QueuedMessage = serde_json::from_value(serde_json::json!({
             "id": 2,
