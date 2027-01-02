@@ -1536,6 +1536,26 @@ mod tests {
     }
 
     #[test]
+    fn canvas_legacy_toolbar_is_gone_and_live_designs_default_to_interact() {
+        let parts = include_str!("../assets/canvas/canvas-parts.js");
+        let css = include_str!("../assets/canvas/canvas.css");
+        let canvas = include_str!("../assets/canvas/canvas.js");
+        // The old canvas toolbar must not render under the a26 floating dock in any mode.
+        assert!(!parts.contains("'tools ui'"));
+        assert!(!parts.contains("toolbar.hidden"));
+        assert!(!parts.contains("toolbar.style.left"));
+        assert!(!css.contains(".tools {"));
+        assert!(!css.contains(".zz {"));
+        // Leaving the still preview opens a live design in Interact, never the still preview's Edit.
+        assert!(canvas.contains("const wasStill = it.isStill;"));
+        assert!(
+            canvas.contains(
+                "else if (wasStill || !['interact', 'edit', 'comment'].includes(it.mode))"
+            )
+        );
+    }
+
+    #[test]
     fn pages_alone_stand_side_by_side() {
         let phone = "<META name=viewport content='initial-scale=1, width = 390'>";
         let files = files(&[
