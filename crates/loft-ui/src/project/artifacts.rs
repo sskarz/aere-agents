@@ -41,6 +41,8 @@ const GAP: f32 = 12.;
 /// Ink Ledger Grid: three cards across on a desktop, two on a narrow screen.
 const WIDE_COLUMNS: f32 = 560.;
 const TWO_COLUMNS: f32 = 260.;
+/// Below this the filter bar stacks its rows instead of sharing one.
+const WIDE_FILTERS: f32 = 640.;
 /// Left and right of them.
 pub(super) const MARGIN: f32 = 20.;
 /// Room around the cards in the list for what is drawn round the one the arrows are on.
@@ -62,6 +64,83 @@ pub(super) const PAUSE: Duration = Duration::from_secs(10);
 
 /// Where a name is typed over.
 const GRID: &str = "grid";
+/// The machine this engine's artifacts are on.
+const HERE: &str = "here";
+/// This machine's own name, or the SSH host a window is on.
+fn here_label(store: &AppStore) -> SharedString {
+    let name = match store.remote().filter(|host| !host.is_empty()) {
+        Some(host) => crate::command_text::words_on_a_line(host, 40),
+        None => format!("This {}", crate::workspace::machines::THIS),
+    };
+    SharedString::from(name)
+}
+/// What the machine scope selector calls every machine.
+fn all_machines_label() -> SharedString {
+    match crate::workspace::machines::THIS {
+        "Mac" => "All Macs".into(),
+        _ => "All computers".into(),
+    }
+}
+/// One machine the page can be scoped to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MachineScope {
+    pub id: String,
+    pub name: SharedString,
+    pub is_on: bool,
+}
+/// Which machine an artifact's files are on: this engine's own.
+fn machine_of(_artifact: &ArtifactInfo) -> &'static str {
+    HERE
+}
+/// The shared-button ink frame used by the kind and machine filters.
+fn ink_box(
+    button: gpui_kit::component::button::Button,
+    is_on: bool,
+    p: &Palette,
+) -> gpui_kit::component::button::Button {
+    button
+        .low()
+        .h(px(26.))
+        .px(px(10.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(match is_on {
+            true => p.foreground,
+            false => p.foreground.opacity(0.32),
+        })
+        .bg(match is_on {
+            true => p.foreground,
+            false => p.background,
+        })
+        .text_color(match is_on {
+            true => p.background,
+            false => p.muted_foreground,
+        })
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(px(12.))
+}
+/// One segment of the framed machine scope control.
+fn machine_segment(
+    button: gpui_kit::component::button::Button,
+    is_on: bool,
+    p: &Palette,
+) -> gpui_kit::component::button::Button {
+    button
+        .h(px(28.))
+        .px(px(10.))
+        .rounded(px(0.))
+        .border_0()
+        .bg(match is_on {
+            true => p.foreground,
+            false => p.background,
+        })
+        .text_color(match is_on {
+            true => p.background,
+            false => p.muted_foreground,
+        })
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(px(12.))
+}
 
 /// How many cards stand beside each other, and how wide each is.
 fn columns(width: f32) -> (usize, f32) {
@@ -283,6 +362,10 @@ pub(crate) struct ArtifactsView {
     rows: Vec<Row>,
     query: Query,
     pub(super) filters: Filters,
+    /// The machine this engine's artifacts are on.
+    here: SharedString,
+    /// `None`: every machine's; otherwise one machine's id.
+    machine: Option<String>,
     is_here: bool,
     asking: Asking,
     was_connected: bool,
@@ -335,6 +418,10 @@ impl ArtifactsView {
                 this.hears_of_projects(cx);
             }),
         ];
+        let here = {
+            let store = store.read(cx);
+            here_label(&store)
+        };
         let mut this = Self {
             was_connected: store.read(cx).client().is_some(),
             store,
@@ -345,6 +432,8 @@ impl ArtifactsView {
             rows: Vec::new(),
             query: Query::default(),
             filters: Filters::default(),
+            here,
+            machine: None,
             is_here: false,
             asking: Asking::default(),
             is_seen: false,
@@ -378,6 +467,15 @@ impl ArtifactsView {
 
     /// Another project, or another name of one.
     fn hears_of_projects(&mut self, cx: &mut Context<Self>) {
+        let here = {
+            let store = self.store.read(cx);
+            here_label(&store)
+        };
+        if self.here != here {
+            self.here = here;
+            self.find_again();
+            cx.notify();
+        }
         if self.project.is_some() {
             return;
         }
@@ -486,6 +584,24 @@ impl ArtifactsView {
         }
     }
 
+    /// The machine scope the page is narrowed to, or every machine's.
+    pub(crate) fn filter_machine(&mut self, machine: Option<String>, cx: &mut Context<Self>) {
+        if self.machine != machine {
+            self.machine = machine;
+            self.find_again();
+            cx.notify();
+        }
+    }
+
+    /// The machines the artifacts on this page can come from.
+    pub(crate) fn machines(&self) -> Vec<MachineScope> {
+        vec![MachineScope {
+            id: HERE.to_owned(),
+            name: self.here.clone(),
+            is_on: true,
+        }]
+    }
+
     /// Who made any of them, the coordinator first and the person last.
     pub(crate) fn makers(&self) -> Vec<String> {
         let mut makers: Vec<String> = self.artifacts.iter().map(|a| a.by.clone()).collect();
@@ -511,17 +627,25 @@ impl ArtifactsView {
         filters
             .by
             .take_if(|by| !self.artifacts.iter().any(|a| a.by == *by));
+        let machines = self.machines();
+        self.machine
+            .take_if(|id| !machines.iter().any(|machine| machine.id == *id));
+        let here = self.here.clone();
+        let machine = self.machine.clone();
         let names = self.project.is_none().then_some(&self.named);
         let name = |a: &ArtifactInfo| names.and_then(|names| names.get(&a.project_id));
         let is_found = |a: &ArtifactInfo| {
             super::shelf::is_found(a, &self.query)
                 || name(a).is_some_and(|(name, _)| self.query.finds(&fold(name)))
+                || self.query.finds(&fold(&here))
         };
+        let is_scoped = |a: &ArtifactInfo| machine.as_deref().is_none_or(|id| machine_of(a) == id);
         let found = self.artifacts.iter().enumerate();
         // (The engine may still know some of a project that is gone.)
         let is_there = |a: &ArtifactInfo| names.is_none() || name(a).is_some();
-        let found =
-            found.filter(|(_, a)| is_there(a) && self.filters.lets_through(a) && is_found(a));
+        let found = found.filter(|(_, a)| {
+            is_there(a) && self.filters.lets_through(a) && is_scoped(a) && is_found(a)
+        });
         self.listed = found.map(|(ix, _)| ix).collect();
         self.groups.clear();
         let Some(names) = names else {
@@ -591,11 +715,14 @@ impl ArtifactsView {
         format!("{count} {noun} · {size}")
     }
 
-    /// What it leaves out, as rectangular ink filter boxes and a framed maker select.
+    /// What it leaves out: a framed machine scope, maker select and rectangular ink kind boxes.
     pub(super) fn filter_bar(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
         let filters = &self.filters;
-        let by = filters.by.as_deref().unwrap_or("anyone");
-        let by = crate::command_text::words_on_a_line(by, 40);
+        let is_narrow = self.width.get() < WIDE_FILTERS;
+        let by_full = filters.by.as_deref().unwrap_or("anyone");
+        let by_full = crate::command_text::words_on_a_line(by_full, 40);
+        let by_label =
+            crate::command_text::words_on_a_line(&by_full, if is_narrow { 14 } else { 22 });
         let view = cx.weak_entity();
         let item = move |words: String, is_on: bool, filters: Filters| {
             let view = view.clone();
@@ -624,9 +751,74 @@ impl ArtifactsView {
         let maker = maker.debug_selector(|| "maker of artifact".into());
         let maker = maker
             .low()
-            .label(format!("Made by: {by}"))
+            .label(format!("Made by: {by_label}"))
+            .accessibility_label(format!("Made by: {by_full}"))
             .selected(filters.by.is_some())
             .dropdown_menu(by_maker);
+        let machines = self.machines();
+        let mut machine_choices: Vec<(Option<String>, SharedString, bool, bool)> =
+            vec![(None, all_machines_label(), self.machine.is_none(), true)];
+        for machine in machines {
+            let is_on = self.machine.as_deref() == Some(machine.id.as_str());
+            let name = crate::command_text::words_on_a_line(
+                &machine.name,
+                if is_narrow { 14 } else { 24 },
+            );
+            machine_choices.push((
+                Some(machine.id),
+                SharedString::from(name),
+                is_on,
+                machine.is_on,
+            ));
+        }
+        let machine_total = machine_choices.len();
+        let mut segments: Vec<AnyElement> = Vec::new();
+        for (ix, (id, label, is_on, online)) in machine_choices.into_iter().enumerate() {
+            let seg_view = view.clone();
+            let accessible = match &id {
+                Some(_) => format!(
+                    "Machine: {label}, {}",
+                    match online {
+                        true => "online",
+                        false => "away",
+                    }
+                ),
+                None => format!("All machines: {label}"),
+            };
+            let segment =
+                buttons::pick(SharedString::from(format!("artifact-machine-{ix}")), is_on);
+            #[cfg(all(test, feature = "test-support"))]
+            let segment = {
+                let words = format!("machine {label}");
+                segment.debug_selector(move || words.clone())
+            };
+            let segment = machine_segment(segment, is_on, p);
+            let segment = match ix + 1 < machine_total {
+                true => segment.border_r_1().border_color(p.border),
+                false => segment,
+            };
+            segments.push(
+                segment
+                    .label(label)
+                    .accessibility_label(accessible)
+                    .selected(is_on)
+                    .on_click(move |_, _, cx| {
+                        let id = id.clone();
+                        _ = seg_view.update(cx, |view, cx| view.filter_machine(id, cx));
+                    })
+                    .into_any_element(),
+            );
+        }
+        let machine_bar = h_flex()
+            .flex_none()
+            .items_center()
+            .rounded(px(8.))
+            .border(px(1.4))
+            .border_color(p.foreground)
+            .bg(p.background)
+            .overflow_hidden()
+            .shadow(ink_shadow(2., p))
+            .children(segments);
         let mut choices: Vec<Option<ArtifactKind>> = vec![None];
         choices.extend(
             KINDS
@@ -643,46 +835,18 @@ impl ArtifactsView {
                 ..filters.clone()
             };
             let box_view = view.clone();
-            let box_el = div()
-                .id(("artifact-kind", ix))
-                .flex_none()
-                .h(px(26.))
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(match is_on {
-                    true => p.foreground,
-                    false => p.foreground.opacity(0.32),
-                })
-                .bg(match is_on {
-                    true => p.foreground,
-                    false => p.background,
-                })
-                .text_color(match is_on {
-                    true => p.background,
-                    false => p.muted_foreground,
-                })
-                .text_size(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .cursor_pointer();
-            let box_el = match is_on {
-                true => box_el,
-                false => {
-                    box_el.hover(move |d| d.border_color(p.foreground).text_color(p.foreground))
-                }
-            };
+            let kind_button =
+                buttons::pick(SharedString::from(format!("artifact-kind-{ix}")), is_on);
             #[cfg(all(test, feature = "test-support"))]
-            let box_el = {
+            let kind_button = {
                 let words = format!("kind {label}");
-                box_el.debug_selector(move || words.clone())
+                kind_button.debug_selector(move || words.clone())
             };
             boxes.push(
-                box_el
-                    .says(format!("Kind: {label}"))
-                    .picked(is_on)
-                    .child(label)
+                ink_box(kind_button, is_on, p)
+                    .label(label)
+                    .accessibility_label(format!("Kind: {label}"))
+                    .selected(is_on)
                     .on_click(move |_, _, cx| {
                         let next = next.clone();
                         _ = box_view.update(cx, |view, cx| view.filter(next, cx));
@@ -690,29 +854,55 @@ impl ArtifactsView {
                     .into_any_element(),
             );
         }
-        h_flex()
-            .w_full()
-            .items_center()
-            .gap(px(8.))
-            .child(maker)
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.))
-                    .children(boxes),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(p.muted_foreground)
-                    .child("Newest first"),
-            )
-            .into_any_element()
+        let newest = || {
+            div()
+                .flex_none()
+                .truncate()
+                .text_size(px(12.))
+                .text_color(p.muted_foreground)
+                .child("Newest first")
+        };
+        if is_narrow {
+            v_flex()
+                .w_full()
+                .gap(px(8.))
+                .child(h_flex().w_full().child(machine_bar))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().min_w_0().flex_1().child(maker))
+                        .child(newest()),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .children(boxes),
+                )
+                .into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(8.))
+                .child(machine_bar)
+                .child(maker)
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .children(boxes),
+                )
+                .child(newest())
+                .into_any_element()
+        }
     }
 
     /// It shows none of those there are: what it says then, and a way back to all if only the filters leave them out.
@@ -723,7 +913,7 @@ impl ArtifactsView {
         let place = h_flex().gap(px(10.)).items_center();
         #[cfg(all(test, feature = "test-support"))]
         let place = place.debug_selector(|| "no artifact matches".into());
-        let is_filtered = self.filters != Filters::default();
+        let is_filtered = self.filters != Filters::default() || self.machine.is_some();
         let words = match self.query.is_empty() {
             true => "Nothing matches this filter.".to_owned(),
             false => super::thread_row::nothing_matches(&self.query.typed),
@@ -735,7 +925,10 @@ impl ArtifactsView {
             clear
                 .low()
                 .label("Clear Filters")
-                .on_click(cx.listener(|this, _, _, cx| this.filter(Filters::default(), cx)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.filter(Filters::default(), cx);
+                    this.filter_machine(None, cx);
+                }))
         });
         let place = place
             .text_size(px(13.))
@@ -952,11 +1145,20 @@ impl ArtifactsView {
             card.debug_selector(move || format!("artifact {title}"))
         };
         let ago = crate::settings::web::ago(artifact.updated_at_ms);
+        let machine = self.here.clone();
+        let by = crate::command_text::words_on_a_line(&artifact.by, 40);
+        let stamp_says = match updated {
+            Some(version) => format!(", updated to version {version}"),
+            None if is_new => ", new".to_owned(),
+            None => String::new(),
+        };
         let says = format!(
-            "{}, {}, {}, {ago}",
+            "{}, {}, version {}, {}, {}, by {by}, {ago}{stamp_says}",
             artifact.handle,
             title(artifact),
-            kind_name(artifact.kind)
+            artifact.version,
+            kind_name(artifact.kind),
+            machine,
         );
         let pointed = self.pointed.as_ref();
         let is_pointed =
@@ -984,7 +1186,6 @@ impl ArtifactsView {
             )),
             None => is_new.then(|| corner_mark("New", p.foreground, p.background, true)),
         };
-        let by = crate::command_text::words_on_a_line(&artifact.by, 40);
         card.group("artifact")
             .relative()
             .children(mark)
@@ -1095,15 +1296,21 @@ impl ArtifactsView {
                             .gap(px(6.))
                             .text_size(px(11.))
                             .text_color(p.muted_foreground)
-                            .child(div().min_w_0().truncate().child(format!("by {by}")))
                             .child(
-                                div()
-                                    .flex_none()
-                                    .font_family(p.mono.clone())
-                                    .text_size(px(10.5))
-                                    .text_color(p.muted_foreground)
-                                    .child(artifact.handle.clone()),
-                            ),
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .size(px(6.))
+                                            .rounded(px(3.))
+                                            .bg(p.success),
+                                    )
+                                    .child(div().min_w_0().truncate().child(machine.clone())),
+                            )
+                            .child(div().flex_none().truncate().child(by.clone())),
                     ),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1124,12 +1331,16 @@ fn group_name(name: SharedString, count: usize, at: usize, p: &Palette) -> AnyEl
         let name = name.clone();
         line.debug_selector(move || format!("group {name}"))
     };
+    let says = match count {
+        1 => format!("{name}, 1 artifact"),
+        count => format!("{name}, {count} artifacts"),
+    };
     line.w_full()
         .h(px(NAME_HEIGHT - 8.))
         .flex()
         .items_center()
         .gap(px(10.))
-        .heads(name.clone(), 2)
+        .heads(says, 2)
         .child(
             div()
                 .flex_none()

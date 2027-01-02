@@ -21,7 +21,8 @@ use loft_protocol::ArtifactId;
 /// As wide as the list gets.
 const COLUMN: f32 = 1080.;
 const PADDING: f32 = 30.;
-const NARROW_PADDING: f32 = 16.;
+/// Below this the search field and filters stack instead of sharing one row.
+const STACKED_WIDTH: f32 = 900.;
 
 /// The person goes back to where they came from.
 pub(crate) struct Leaves;
@@ -319,7 +320,12 @@ impl Render for Library {
             return page.child(self.whole(whole, &p, cx));
         }
         let is_narrow = crate::theme::is_narrow(window);
-        let pad = if is_narrow { NARROW_PADDING } else { PADDING };
+        let is_stacked = is_narrow || f32::from(window.viewport_size().width) < STACKED_WIDTH;
+        let pad = if is_narrow {
+            super::artifacts::MARGIN
+        } else {
+            PADDING
+        };
         let list = self.list.read(cx);
         let has_any = !list.all().is_empty();
         let is_empty = !has_any && list.is_here();
@@ -336,7 +342,7 @@ impl Render for Library {
         let controls = has_any.then(|| {
             let search = self.search_box(&p, cx);
             let filters = self.list.update(cx, |list, cx| list.filter_bar(&p, cx));
-            match is_narrow {
+            match is_stacked {
                 true => v_flex()
                     .w_full()
                     .gap(px(8.))
@@ -390,10 +396,9 @@ impl Render for Library {
             let place = div().px(px(pad)).pt(px(12.));
             place.child(none).into_any_element()
         } else {
-            let list = div()
-                .flex_1()
-                .min_h_0()
-                .px(px(pad - super::artifacts::MARGIN));
+            // (The grid has its own inner margin; this keeps its edge on the header's and controls'.)
+            let inset = (pad - super::artifacts::MARGIN).max(0.);
+            let list = div().flex_1().min_h_0().px(px(inset));
             list.child(self.list.clone()).into_any_element()
         };
         page.items_center().child(
