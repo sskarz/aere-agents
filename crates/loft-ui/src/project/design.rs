@@ -51,6 +51,10 @@ pub(super) struct Hand {
     pub canvas_zoom_pct: Option<u32>,
     /// How many dials the design defines (from the canvas).
     pub dials: usize,
+    /// Whether the canvas has a change to undo.
+    pub can_undo: bool,
+    /// Whether the canvas has an undone change to redo.
+    pub can_redo: bool,
     /// Whether the live design has any frames (`false`: empty, so no dock or zoom pill).
     pub has_frames: bool,
     /// The window that it was drawn in last.
@@ -69,6 +73,8 @@ impl Default for Hand {
             zoom_pct: 100,
             canvas_zoom_pct: None,
             dials: 0,
+            can_undo: false,
+            can_redo: false,
             has_frames: true,
             window: None,
         }
@@ -130,6 +136,8 @@ impl ArtifactView {
         self.hand.part = None;
         self.hand.canvas_zoom_pct = None;
         self.hand.dials = 0;
+        self.hand.can_undo = false;
+        self.hand.can_redo = false;
     }
 
     /// Opens the dials panel on a live canvas.
@@ -336,6 +344,10 @@ impl ArtifactView {
             }
             CanvasSaid::Dials { count } => {
                 self.hand.dials = count;
+            }
+            CanvasSaid::History { can_undo, can_redo } => {
+                self.hand.can_undo = can_undo;
+                self.hand.can_redo = can_redo;
             }
             CanvasSaid::Escape => cx.emit(DesignEvent::Escaped),
             CanvasSaid::Play { file, .. } if self.is_slides() => self.presents(Some(file), cx),
