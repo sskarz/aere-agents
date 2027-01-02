@@ -768,7 +768,7 @@ impl AutomationsPage {
                     .text_xs()
                     .text_color(p.muted_foreground)
                     .line_clamp(2)
-                    .child(crate::text::plain_summary(&a.spec.prompt, 240)),
+                    .child(a.spec.prompt.clone()),
             );
         if !runs.is_empty() {
             let mut list = v_flex()

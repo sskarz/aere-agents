@@ -258,25 +258,14 @@ impl Render for AgentView {
                         })),
                 )
                 .when(open, |d| {
-                    let said = crate::reader::words(
-                        "agent-prompt-said",
-                        None,
-                        &prompt,
-                        std::sync::Arc::new(|url, _, cx| crate::file_links::open_outside(url, cx)),
-                    );
                     d.child(
                         div()
-                            .relative()
                             .px_3()
                             .py_2()
                             .rounded(px(8.))
                             .bg(p.muted)
                             .text_sm()
-                            .children(said)
-                            .child(
-                                crate::text::rendered("agent-prompt-md", prompt.clone(), &p)
-                                    .selectable(true),
-                            ),
+                            .child(prompt.clone()),
                     )
                 })
         });

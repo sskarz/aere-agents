@@ -553,13 +553,16 @@ fn a_memory_note_renders_markdown_in_view_mode_and_strips_marks_in_list_rows(
     let mut app = Shown::new(cx);
     let mut kept = notes(&["**Open** `work`"]);
     kept.notes[0].1 =
-        "- **Mac Beta 62 (`v1.0.0-beta.62`)** on **TestFlight**\n- Check `rust-app.md`".into();
+        "1. **Mac Beta 62 (`v1.0.0-beta.62`)** — [docs](https://example.com/a(b))\n```sh\nls *foo*\n```"
+            .into();
     app.has_made(kept);
     app.sets_up(Page::Memory);
     assert!(app.sees("memory Open work"));
+    assert!(app.sees("memory summary Mac Beta 62 (v1.0.0-beta.62) — docs ls *foo*"));
     app.clicks("memory Open work");
     app.settles();
     assert!(app.sees("note markdown") && app.sees("edit note") && !app.sees("save note"));
+    assert!(app.sees("note body Mac Beta 62 (v1.0.0-beta.62) — docs ls *foo*"));
     app.clicks("edit note");
     app.settles();
     assert!(!app.sees("note markdown") && app.sees("save note") && app.sees("cancel note"));
@@ -567,6 +570,30 @@ fn a_memory_note_renders_markdown_in_view_mode_and_strips_marks_in_list_rows(
     app.clicks("cancel note");
     app.settles();
     assert!(app.sees("note markdown") && !app.sees("save note"));
+}
+
+#[gpui::test]
+fn cancelling_a_note_after_a_concurrent_update_reloads_the_newer_version(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["Soil"]));
+    app.sets_up(Page::Memory);
+    app.clicks("memory Soil");
+    app.settles();
+    assert!(app.sees("note body About Soil"));
+    app.clicks("edit note");
+    app.settles();
+    app.types("Draft ");
+    // Another agent updates the note while the user is editing.
+    engine.borrow_mut().notes[0].1 = "**Updated** by agent".into();
+    engine.borrow_mut().saves += 1;
+    app.has_noted();
+    app.settles();
+    assert!(app.sees("take theirs"));
+    // Cancelling discards the draft and reloads the newer saved version.
+    app.clicks("cancel note");
+    app.settles();
+    assert!(app.sees("note markdown") && !app.sees("take theirs") && !app.sees("save note"));
+    assert!(app.sees("note body Updated by agent"));
 }
 
 /// What the chats outside projects remember is on the AI Agents page.

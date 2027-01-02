@@ -601,7 +601,14 @@ impl Render for PromptLibraryView {
                 let subtitle = if !prompt.description.is_empty() {
                     crate::text::plain_summary(&prompt.description, 90)
                 } else {
-                    crate::text::plain_summary(&prompt.body, 90)
+                    prompt
+                        .body
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(90)
+                        .collect()
                 };
                 list = list.child(
                     h_flex()

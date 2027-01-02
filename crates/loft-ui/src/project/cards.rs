@@ -605,40 +605,21 @@ fn words(
         .map(|name| format!(" \u{b7} {}", one_line(name, TITLE_CHARACTERS)));
     let machine = machine.unwrap_or_default();
     let who = format!("{first} \u{b7} {}{machine}", asks.who(there));
-    let text_el = if is_question && expanded {
-        let said = crate::reader::words(
-            format!("card-q-said-{}", asks.request),
-            None,
-            &asked,
-            std::sync::Arc::new(|url, _, cx| crate::file_links::open_outside(url, cx)),
-        );
-        div()
-            .relative()
-            .min_w_0()
-            .text_size(points(14.))
-            .children(said)
-            .child(
-                crate::text::rendered(
-                    SharedString::from(format!("card-q-md-{}", asks.request)),
-                    asked,
-                    p,
-                )
-                .selectable(true),
-            )
-            .into_any_element()
-    } else if is_question {
-        let plain = crate::text::strip_inline_markdown(&asked);
-        (crate::reader::line("what", plain))
-            .min_w_0()
-            .text_size(points(14.))
-            .line_clamp(COMPACT_LINES)
-            .into_any_element()
+    let shown = if is_question {
+        crate::text::strip_markdown_multiline(&asked)
     } else {
-        (crate::reader::line("what", asked))
-            .min_w_0()
-            .text_size(points(14.))
-            .into_any_element()
+        asked
     };
+    let text_el = (crate::reader::line("what", shown))
+        .min_w_0()
+        .text_size(points(14.))
+        .map(|d| {
+            if is_question && !expanded {
+                d.line_clamp(COMPACT_LINES)
+            } else {
+                d
+            }
+        });
     v_flex()
         .min_w_0()
         .gap(px(4.))

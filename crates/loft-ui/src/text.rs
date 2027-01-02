@@ -40,20 +40,15 @@ fn careful(view: TextView) -> TextView {
         .on_link_click(|url, _, _, cx| crate::file_links::open_outside(url, cx))
 }
 
-/// Strips inline Markdown syntax (`**bold**`, `__bold__`, `*italic*`, `_italic_`,
-/// `~~strike~~`, `` `code` ``, `[label](url)`, `![alt](url)`) while preserving
-/// math (`2 ** 3`, `2 * 3`), globs (`a/**/x`), snake_case (`foo_bar_baz`),
-/// literal marks inside code spans, and lone unmatched backticks.
+/// Strips inline Markdown syntax (`**bold**`, `__bold__`, `~~strike~~`,
+/// `` `code` ``, `[label](url)`, `![alt](url)`) while preserving shell globs
+/// (`ls *foo*`), math (`2 ** 3`, `2 * 3`), paths (`a/**/x`), snake_case
+/// (`foo_bar_baz`), shell assignments (``ver=`cmd` ``), literal marks inside
+/// code spans, and lone unmatched backticks.
 pub(crate) fn strip_inline_markdown(text: &str) -> String {
     let linked = strip_links_outside_code(text);
     let mut pieces = split_code_spans(&linked);
-    for (delim, check_after) in [
-        ("**", false),
-        ("__", true),
-        ("~~", false),
-        ("*", true),
-        ("_", true),
-    ] {
+    for (delim, check_after) in [("**", false), ("__", true), ("~~", false)] {
         strip_paired_delim(&mut pieces, delim, check_after);
     }
     let mut out = String::with_capacity(linked.len());
@@ -63,15 +58,59 @@ pub(crate) fn strip_inline_markdown(text: &str) -> String {
     out
 }
 
-/// Formats untrusted Markdown prose into a clean single-line plain summary,
-/// stripping block prefixes (`# `, `> `, `- `, `- [x] `) and inline Markdown
-/// marks, escaping hidden/bidi characters, and bounding length to `max_chars`.
-pub(crate) fn plain_summary(text: &str, max_chars: usize) -> String {
-    let limit = max_chars.saturating_mul(4).max(64);
-    let mut collected = String::new();
-    let mut chars_left = limit;
+/// Strips inline Markdown on prose lines while preserving original line breaks
+/// and leaving fenced code block interiors verbatim.
+pub(crate) fn strip_markdown_multiline(text: &str) -> String {
+    let mut fence: Option<(char, usize)> = None;
+    let mut lines = Vec::new();
     for raw_line in text.lines() {
         let trimmed = raw_line.trim();
+        if let Some((ch, len)) = fence {
+            if fence_close(trimmed, ch, len) {
+                fence = None;
+            } else {
+                lines.push(raw_line.to_owned());
+            }
+            continue;
+        }
+        if let Some(opened) = fence_open(trimmed) {
+            fence = Some(opened);
+            continue;
+        }
+        lines.push(strip_inline_markdown(raw_line));
+    }
+    lines.join("\n")
+}
+
+/// Formats untrusted Markdown prose into a clean single-line plain summary,
+/// stripping prose block prefixes (`# `, `> `, `- `, `* `, `1. `, `- [x] `)
+/// and inline Markdown marks while keeping fenced code interiors, shell globs,
+/// and diff lines (`+    run()`, `-    old()`) verbatim.
+pub(crate) fn plain_summary(text: &str, max_chars: usize) -> String {
+    let limit = max_chars.saturating_mul(4).max(64);
+    let mut out = String::new();
+    let mut chars_left = limit;
+    let mut fence: Option<(char, usize)> = None;
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if let Some((ch, len)) = fence {
+            if fence_close(trimmed, ch, len) {
+                fence = None;
+                continue;
+            }
+            if trimmed.is_empty() {
+                continue;
+            }
+            let literal = raw_line.trim_end();
+            if !push_bounded(&mut out, literal, &mut chars_left) {
+                break;
+            }
+            continue;
+        }
+        if let Some(opened) = fence_open(trimmed) {
+            fence = Some(opened);
+            continue;
+        }
         if trimmed.is_empty() || is_rule_or_empty_marks(trimmed) {
             continue;
         }
@@ -80,43 +119,78 @@ pub(crate) fn plain_summary(text: &str, max_chars: usize) -> String {
             continue;
         }
         let slice: String = body.chars().take(chars_left).collect();
-        let taken = slice.chars().count();
-        if !collected.is_empty() {
-            collected.push(' ');
+        let cleaned = strip_inline_markdown(&slice);
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() {
+            continue;
         }
-        collected.push_str(&slice);
-        chars_left = chars_left.saturating_sub(taken + 1);
-        if chars_left == 0 {
+        if !push_bounded(&mut out, cleaned, &mut chars_left) {
             break;
         }
     }
-    let stripped = strip_inline_markdown(&collected);
-    let trimmed = stripped.trim();
-    if trimmed.is_empty() {
+    if out.is_empty() {
         return String::new();
     }
-    crate::command_text::words_on_a_line(trimmed, max_chars)
+    crate::command_text::words_on_a_line(&out, max_chars)
 }
 
-/// Leading heading, quote, task, or bullet marker on a trimmed Markdown line.
+fn push_bounded(out: &mut String, piece: &str, chars_left: &mut usize) -> bool {
+    if *chars_left == 0 {
+        return false;
+    }
+    let slice: String = piece.chars().take(*chars_left).collect();
+    let taken = slice.chars().count();
+    if taken == 0 {
+        return true;
+    }
+    if !out.is_empty() {
+        out.push(' ');
+    }
+    out.push_str(&slice);
+    *chars_left = chars_left.saturating_sub(taken + 1);
+    *chars_left > 0
+}
+
+/// Opening Markdown code fence (` ``` ` or `~~~`, 3+ chars at start of trimmed line).
+fn fence_open(trimmed: &str) -> Option<(char, usize)> {
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == ch).count();
+    if count < 3 {
+        return None;
+    }
+    if ch == '`' && trimmed[count..].contains('`') {
+        return None;
+    }
+    Some((ch, count))
+}
+
+/// Closing Markdown code fence matching `(fence_ch, fence_len)`.
+fn fence_close(trimmed: &str, fence_ch: char, fence_len: usize) -> bool {
+    let count = trimmed.chars().take_while(|&c| c == fence_ch).count();
+    count >= fence_len && trimmed[count..].trim().is_empty()
+}
+
+/// Leading heading, quote, task, bullet, or ordered-list marker on a trimmed
+/// Markdown prose line. Preserves `+` diff lines and indented `-    ...` lines.
 fn strip_block_prefix(line: &str) -> &str {
     let mut s = line;
     loop {
         let next = if let Some(rest) = strip_heading_prefix(s) {
             rest
-        } else if let Some(quoted) = s.strip_prefix('>') {
+        } else if let Some(quoted) = s.strip_prefix("> ") {
             quoted.trim_start()
-        } else if let Some(entry) = s
-            .strip_prefix(['-', '*', '+'])
-            .filter(|rest| rest.starts_with(char::is_whitespace))
-        {
-            let entry = entry.trim_start();
+        } else if let Some(entry) = strip_bullet_prefix(s) {
             entry
                 .strip_prefix("[ ]")
                 .or_else(|| entry.strip_prefix("[x]"))
                 .or_else(|| entry.strip_prefix("[X]"))
                 .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
                 .map_or(entry, str::trim_start)
+        } else if let Some(entry) = strip_ordered_list_prefix(s) {
+            entry
         } else {
             break;
         };
@@ -126,6 +200,25 @@ fn strip_block_prefix(line: &str) -> &str {
         s = next;
     }
     s
+}
+
+/// Strips `- ` or `* ` only when followed by a single space and non-whitespace,
+/// leaving indented diff deletions (`-    old()`) and `+` diff additions untouched.
+fn strip_bullet_prefix(line: &str) -> Option<&str> {
+    let after = line.strip_prefix(['-', '*'])?;
+    let rest = after.strip_prefix(' ')?;
+    (!rest.is_empty() && !rest.starts_with(char::is_whitespace)).then_some(rest)
+}
+
+/// Strips CommonMark ordered list markers (`1. `, `12) `) followed by a single space.
+fn strip_ordered_list_prefix(line: &str) -> Option<&str> {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=9).contains(&digits) {
+        return None;
+    }
+    let after = line[digits..].strip_prefix(['.', ')'])?;
+    let rest = after.strip_prefix(' ')?;
+    (!rest.is_empty() && !rest.starts_with(char::is_whitespace)).then_some(rest)
 }
 
 fn strip_heading_prefix(line: &str) -> Option<&str> {
@@ -151,7 +244,8 @@ fn is_rule_or_empty_marks(line: &str) -> bool {
     saw_mark
 }
 
-/// Replaces `[label](url)` and `![alt](url)` with `label`/`alt` outside backtick spans.
+/// Replaces `[label](url)` and `![alt](url)` with `label`/`alt` outside backtick spans,
+/// handling balanced parentheses in link destinations such as `https://example.com/a(b)`.
 fn strip_links_outside_code(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -189,7 +283,7 @@ fn strip_links_outside_code(text: &str) -> String {
                 let link = from[1..].find(['[', ']']).and_then(|close| {
                     let close = close + 1;
                     let after = from[close..].strip_prefix("](")?;
-                    let end = after.find(')')?;
+                    let end = find_link_end(after)?;
                     Some((&from[1..close], &after[end + 1..]))
                 });
                 match link {
@@ -214,16 +308,67 @@ fn strip_links_outside_code(text: &str) -> String {
     out
 }
 
-/// Splits text into `(is_code, slice)` pairs; a lone unmatched backtick stays in plain text.
-fn split_code_spans(text: &str) -> Vec<(bool, String)> {
-    let mut parts: Vec<&str> = text.split('`').collect();
-    let alone = parts.len().is_multiple_of(2).then(|| parts.pop()).flatten();
-    let mut out = Vec::with_capacity(parts.len() + 1);
-    for (at, part) in parts.into_iter().enumerate() {
-        out.push((at % 2 == 1, part.to_owned()));
+/// Finds the matching `)` closing a Markdown link destination, respecting balanced `(...)` and `\)`.
+fn find_link_end(after: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut escaped = false;
+    for (idx, ch) in after.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            '\n' => return None,
+            _ => {}
+        }
     }
-    if let Some(last) = alone {
-        out.push((false, format!("`{last}")));
+    None
+}
+
+/// Splits text into `(is_code, slice)` pairs; preserves lone unmatched backticks
+/// and shell assignment substitutions such as ``ver=`git rev-parse HEAD` ``.
+fn split_code_spans(text: &str) -> Vec<(bool, String)> {
+    let mut out: Vec<(bool, String)> = Vec::new();
+    let mut rest = text;
+    let mut plain = String::new();
+    while let Some(at) = rest.find('`') {
+        let before_tick = &rest[..at];
+        let prev = before_tick
+            .chars()
+            .next_back()
+            .or_else(|| plain.chars().next_back());
+        let after_open = &rest[at + 1..];
+        let is_shell_assign = prev == Some('=');
+        if let Some(close) = after_open.find('`') {
+            plain.push_str(before_tick);
+            if !plain.is_empty() {
+                out.push((false, std::mem::take(&mut plain)));
+            }
+            let inner = &after_open[..close];
+            let content = if is_shell_assign {
+                format!("`{inner}`")
+            } else {
+                inner.to_owned()
+            };
+            out.push((true, content));
+            rest = &after_open[close + 1..];
+            continue;
+        }
+        plain.push_str(before_tick);
+        plain.push('`');
+        rest = after_open;
+    }
+    plain.push_str(rest);
+    if !plain.is_empty() {
+        out.push((false, plain));
     }
     out
 }
@@ -357,14 +502,16 @@ mod tests {
             ("Delete a/**/x and b/**/y?", "Delete a/**/x and b/**/y?"),
             ("2 ** 3 ** 4", "2 ** 3 ** 4"),
             ("(**both** `**x**`)", "(both **x**)"),
-            (
-                "Use *italic*, _emph_, __bold__, ~~old~~",
-                "Use italic, emph, bold, old",
-            ),
+            ("Use __bold__ and ~~old~~", "Use bold and old"),
+            ("ls *foo* and rm -rf *tmp*", "ls *foo* and rm -rf *tmp*"),
             ("2 * 3 * 4 and foo_bar_baz", "2 * 3 * 4 and foo_bar_baz"),
             (
                 "_private_var and *.rs and *.toml",
                 "_private_var and *.rs and *.toml",
+            ),
+            (
+                "ver=`git rev-parse HEAD` and **done** `ok`",
+                "ver=`git rev-parse HEAD` and done ok",
             ),
             (
                 "**Mac Beta 62 (`v1.0.0-beta.62`, build `2313`)** live",
@@ -374,6 +521,10 @@ mod tests {
                 "See [`rust-app.md`](https://example.com) and ![icon](a.png)",
                 "See rust-app.md and icon",
             ),
+            (
+                "Read [API docs](https://example.com/a(b)) and [wiki](https://en.wikipedia.org/wiki/Rust_(lang))",
+                "Read API docs and wiki",
+            ),
             ("", ""),
         ] {
             assert_eq!(strip_inline_markdown(input), expected, "input: {input}");
@@ -382,10 +533,10 @@ mod tests {
 
     #[test]
     fn plain_summary_cleans_blocks_links_and_bounds_untrusted_text() {
-        let note = "\n---\n# Open work\n- **Mac Beta 62 (`v1.0.0-beta.62`)** on **TestFlight**\n- [x] Shipped [PR #54](https://github.com/sskarz/aere-agents/pull/54)\n> Next: *check* `rust-app.md`\n";
+        let note = "\n---\n# Open work\n1. Check the **notes** at [docs](https://example.com/a(b))\n- **Mac Beta 62 (`v1.0.0-beta.62`)** on **TestFlight**\n- [x] Shipped [PR #54](https://github.com/sskarz/aere-agents/pull/54)\n> Next: `rust-app.md`\n";
         assert_eq!(
-            plain_summary(note, 200),
-            "Open work Mac Beta 62 (v1.0.0-beta.62) on TestFlight Shipped PR #54 Next: check rust-app.md"
+            plain_summary(note, 240),
+            "Open work Check the notes at docs Mac Beta 62 (v1.0.0-beta.62) on TestFlight Shipped PR #54 Next: rust-app.md"
         );
         assert_eq!(plain_summary(" \n** **\n---\n", 100), "");
         assert_eq!(plain_summary("#110 is open", 100), "#110 is open");
@@ -393,7 +544,39 @@ mod tests {
             plain_summary("-5 degrees [x] (y)", 100),
             "-5 degrees [x] (y)"
         );
+        assert_eq!(plain_summary("3.14 is pi", 100), "3.14 is pi");
+        assert_eq!(plain_summary("2027-01-01", 100), "2027-01-01");
         assert_eq!(plain_summary("A\u{202e}B", 100), "A\\u{202e}B");
         assert!(plain_summary(&"é [".repeat(100_000), 80).chars().count() <= 81);
+    }
+
+    #[test]
+    fn plain_summary_and_multiline_preserve_raw_and_fenced_commands_paths_and_diffs() {
+        // Raw shell globs, paths, redirects, and diff lines stay verbatim.
+        assert_eq!(plain_summary("ls *foo*", 100), "ls *foo*");
+        assert_eq!(plain_summary("+    run()", 100), "+    run()");
+        assert_eq!(plain_summary("-    old()", 100), "-    old()");
+        assert_eq!(
+            plain_summary(
+                "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n+    run()",
+                200
+            ),
+            "--- a/src/lib.rs +++ b/src/lib.rs @@ -1 +1 @@ +    run()"
+        );
+        assert_eq!(plain_summary(">out.log", 100), ">out.log");
+
+        // Fenced code blocks strip fence lines and keep interior commands/diffs verbatim.
+        let fenced = "Run this:\n```sh\n# comment\nls *foo*\necho `date`\n```\n~~~diff\n-    old()\n+    run()\n~~~";
+        assert_eq!(
+            plain_summary(fenced, 200),
+            "Run this: # comment ls *foo* echo `date` -    old() +    run()"
+        );
+
+        let multiline =
+            "Check **these**:\n```sh\nls *foo*\necho `date`\n+    run()\n```\nDone with `ok`.";
+        assert_eq!(
+            strip_markdown_multiline(multiline),
+            "Check these:\nls *foo*\necho `date`\n+    run()\nDone with ok."
+        );
     }
 }

@@ -244,6 +244,12 @@ impl MemoryPage {
         let rule = if note.is_rule { " · Rule" } else { "" };
         let group = SharedString::from(format!("memory-{file}"));
         let what = crate::text::plain_summary(&note.description, LINE_CHARACTERS);
+        let summary = div().truncate().text_size(px(13.)).child(what.clone());
+        #[cfg(all(test, feature = "test-support"))]
+        let summary = {
+            let what = what.clone();
+            summary.debug_selector(move || format!("memory summary {what}"))
+        };
         h_flex()
             .id(group.clone())
             .debug_selector(move || selector)
@@ -276,7 +282,7 @@ impl MemoryPage {
                                 None => d.child(format!("{name}{rule}")),
                             }),
                     )
-                    .child(div().truncate().text_size(px(13.)).child(what))
+                    .child(summary)
                     .child(
                         div()
                             .truncate()
@@ -296,6 +302,7 @@ impl MemoryPage {
                     .child(remove),
             )
             .says(name)
+            .when(!what.is_empty(), |d| d.aria_description(what))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open(Some(opens.clone()), window, cx);
             }))

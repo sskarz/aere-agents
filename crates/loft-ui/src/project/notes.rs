@@ -152,14 +152,21 @@ impl NoteForm {
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.file.is_some() && self.there.is_some() {
+        if self.is_gone {
+            self.gives_up(cx);
+        } else if self.file.is_some() && self.there.is_some() {
+            let had_other = self.is_other;
             self.fills = true;
-            self.problem = None;
-            self.is_other = false;
             self.mode = Mode::View;
             self.fill(window, cx);
             self.waits.focus(window, cx);
-            cx.notify();
+            if had_other {
+                // Reload the newer saved note instead of showing the stale snapshot.
+                self.settle(false, cx);
+            } else {
+                self.problem = None;
+                cx.notify();
+            }
         } else {
             self.gives_up(cx);
         }
@@ -623,16 +630,23 @@ impl Render for NoteForm {
                         &raw,
                         std::sync::Arc::new(|url, _, cx| crate::file_links::open_outside(url, cx)),
                     );
+                    let md_inner =
+                        crate::items::code_blocks(crate::text::view(&md).selectable(true), &p);
+                    let md_content = div().w_full().min_w_0().child(md_inner);
+                    #[cfg(all(test, feature = "test-support"))]
+                    let md_content = {
+                        let summary = crate::text::plain_summary(&raw, 400);
+                        gpui_kit::InteractiveElement::debug_selector(md_content, move || {
+                            format!("note body {summary}")
+                        })
+                    };
                     let md_box = div()
                         .relative()
                         .w_full()
                         .min_w_0()
                         .text_sm()
                         .children(said)
-                        .child(crate::items::code_blocks(
-                            crate::text::view(&md).selectable(true),
-                            &p,
-                        ));
+                        .child(md_content);
                     #[cfg(all(test, feature = "test-support"))]
                     let md_box = gpui_kit::InteractiveElement::debug_selector(md_box, || {
                         "note markdown".into()
