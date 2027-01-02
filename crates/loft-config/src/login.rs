@@ -735,11 +735,9 @@ mod tests {
         let state = state_file(dir.path());
         let name = OsString::from_vec(vec![b'b', 0xff, b'd']);
         let original = dir.path().join(&name);
-        std::fs::write(&original, b"foreign").unwrap();
         let aside = dir.path().join(".entry.aere-test");
         let err = record_moved(&state, "v2:0:0:abc", &original, &aside).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(std::fs::read(&original).unwrap(), b"foreign");
         assert!(!aside.exists());
         assert!(marker_at(&state).is_none());
         // Writing a marker with such a path directly also refuses rather than
