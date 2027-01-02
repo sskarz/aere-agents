@@ -6,8 +6,8 @@ use super::notes::Mate;
 use super::*;
 use crate::BusMsg;
 use loft_protocol::{
-    ArtifactFormat, ArtifactId, ArtifactInfo, CanvasAsk, CanvasSaid, ErrorCode, Event, PageAction,
-    PageButton, PageId, PageInput, PageMouse,
+    ArtifactFormat, ArtifactId, ArtifactInfo, CanvasAsk, CanvasMode, CanvasSaid, ErrorCode, Event,
+    PageAction, PageButton, PageId, PageInput, PageMouse,
 };
 
 const LOGIN: &str = "<!doctype html><html><head><meta name=\"viewport\" content=\"width=400\">\
@@ -688,6 +688,10 @@ async fn live_the_canvas_saves_and_follows() {
         other => panic!("{other:?}"),
     };
     let page: PageId = opened(None).await;
+    let ask = |ask| Request::ArtifactCanvas {
+        id: page.clone(),
+        ask,
+    };
     let run = async |script: &str| {
         core.pages
             .ask_canvas(&page, script.to_owned(), Duration::from_secs(5))
@@ -703,6 +707,14 @@ async fn live_the_canvas_saves_and_follows() {
         panic!("never: {script} {:?}", run("JSON.stringify([canvas.canEdit, canvas.design, [...canvas.pages.values()].map((part) => part.state)])").await);
     };
     is("window.aereCanvas && canvas.canEdit && canvas.design.frames.length === 2 && [...canvas.pages.values()].every((part) => part.state === '')").await;
+    // A live design opens in Interact (sandboxed live iframes); editing a page by hand switches to Edit mode.
+    is("canvas.mode === 'interact' && canvas.root.dataset.mode === 'interact'").await;
+    lead.asks(ask(CanvasAsk::Mode {
+        mode: CanvasMode::Edit,
+    }))
+    .await
+    .unwrap();
+    is("canvas.mode === 'edit' && [...canvas.pages.values()].every((part) => part.page.doc)").await;
     let file = async |name: &str| {
         let name = name.to_owned();
         let data = core.on_shelf(move |all| {
@@ -796,10 +808,6 @@ async fn live_the_canvas_saves_and_follows() {
         "{}",
         part.line
     );
-    let ask = |ask| Request::ArtifactCanvas {
-        id: page.clone(),
-        ask,
-    };
     // And whoever comes later can ask.
     let Ok(Response::CanvasSaid { said }) = lead.asks(ask(CanvasAsk::Say)).await else {
         panic!("it says nothing");

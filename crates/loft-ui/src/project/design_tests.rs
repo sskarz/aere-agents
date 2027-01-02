@@ -618,9 +618,7 @@ fn unified_canvas_modes_and_page_tabs_switch_cleanly(cx: &mut TestAppContext) {
 
 #[test]
 fn palette_helpers_handle_counts_offset_and_zoom() {
-    use crate::project::mode_palette::{
-        palette_bottom_offset, palette_comment_count, zoom_percent,
-    };
+    use crate::project::mode_palette::{DOCK_BOTTOM, palette_comment_count, zoom_percent};
     use loft_protocol::{ArtifactComment, ArtifactCommentSent};
 
     let unsent = ArtifactComment {
@@ -646,10 +644,8 @@ fn palette_helpers_handle_counts_offset_and_zoom() {
     assert_eq!(palette_comment_count(true, &comments), 2);
     assert_eq!(palette_comment_count(false, &comments), 1);
 
-    // Floating mode palette lifts above canvas-parts.js `.tools` bar in Edit/Comment mode.
-    assert_eq!(palette_bottom_offset(CanvasMode::Interact), 16.);
-    assert_eq!(palette_bottom_offset(CanvasMode::Edit), 72.);
-    assert_eq!(palette_bottom_offset(CanvasMode::Comment), 72.);
+    // The a26 dock sits at the same bottom in every mode: the legacy canvas `.tools` bar is gone.
+    assert_eq!(DOCK_BOTTOM, 16.);
 
     assert_eq!(zoom_percent(1.0), 100);
     assert_eq!(zoom_percent(1.25), 125);
@@ -690,6 +686,159 @@ fn floating_mode_palette_renders_on_design(cx: &mut TestAppContext) {
         asks,
         [CanvasAsk::Zoom { by: 0 }, CanvasAsk::ZoomTo { percent: 50 }]
     );
+}
+
+const _: () = assert!(crate::project::design_chrome::ACTION_SIDE >= 24.);
+
+#[test]
+fn a26_top_bar_actions_are_fixed_squares_with_room_for_their_glyph() {
+    // A 16pt glyph in a fixed square with breathing room on both sides: `low()`'s 9px horizontal
+    // padding inside a 24px icon button left only a 6px clipped sliver.
+    let chrome = include_str!("design_chrome.rs");
+    for button in [
+        "buttons::glyph(\"design-dials\")",
+        "buttons::glyph(\"artifact-share\")",
+        "buttons::glyph(\"artifact-full-page\")",
+        "buttons::glyph(\"artifact-more\")",
+    ] {
+        assert!(chrome.contains(button), "missing {button}");
+    }
+    assert!(chrome.contains("action(self.play_button(cx))"));
+    assert!(!chrome.contains(".low().icon("));
+}
+
+#[gpui::test]
+fn design_top_bar_actions_never_clip_with_long_titles(cx: &mut TestAppContext) {
+    use crate::project::design_chrome::ACTION_SIDE;
+    const LONG: &str = "A very long design title that keeps going and going so the top bar must truncate it instead of squeezing the action icons";
+    let mut app = Shown::new(cx);
+    let mut kept = artifacts(&[LONG]);
+    kept.kinds = vec!["design"];
+    kept.frames = vec!["Home", "Checkout"];
+    let _engine = app.has_made(kept);
+    app.shows_all_artifacts();
+    let card: &'static str = Box::leak(format!("artifact {LONG}").into_boxed_str());
+    app.clicks(card);
+    app.pictures_of("canvas");
+    app.plays(1_000);
+    app.canvas_says(CanvasSaid::Dials { count: 2 });
+
+    for width in [1024., 1240., 1600.] {
+        app.cx.simulate_resize(size(px(width), px(800.)));
+        app.draws();
+        let title = app.cx.debug_bounds("versions").expect("versions menu");
+        let play = app.cx.debug_bounds("play").expect("play");
+        let dials = app.cx.debug_bounds("dials").expect("dials");
+        let share = app.cx.debug_bounds("share").expect("share");
+        let more = app.cx.debug_bounds("more").expect("more");
+        for (name, b) in [
+            ("play", play),
+            ("dials", dials),
+            ("share", share),
+            ("more", more),
+        ] {
+            assert!(
+                (f32::from(b.size.width) - ACTION_SIDE).abs() < 0.5,
+                "{name} width {} at {width}",
+                f32::from(b.size.width)
+            );
+            assert!(
+                (f32::from(b.size.height) - ACTION_SIDE).abs() < 0.5,
+                "{name} height {} at {width}",
+                f32::from(b.size.height)
+            );
+            assert!(
+                b.left() >= px(0.) && b.right() <= px(width),
+                "{name} leaves the window at {width}: {b:?}"
+            );
+            assert!(
+                b.top() >= px(0.) && b.bottom() <= px(800.),
+                "{name} leaves the top bar at {width}: {b:?}"
+            );
+        }
+        assert!(
+            title.left() >= px(0.),
+            "title leaves the window at {width}: {title:?}"
+        );
+        assert!(
+            title.right() <= play.left(),
+            "title runs into Play at {width}: {title:?} {play:?}"
+        );
+        assert!(
+            f32::from(title.size.width) >= 120.,
+            "title squeezed to {} at {width}",
+            f32::from(title.size.width)
+        );
+        assert!(
+            play.right() <= dials.left()
+                && dials.right() <= share.left()
+                && share.right() <= more.left(),
+            "actions overlap at {width}"
+        );
+    }
+}
+
+#[gpui::test]
+fn floating_design_dock_keeps_the_same_bottom_in_every_mode(cx: &mut TestAppContext) {
+    use crate::project::mode_palette::DOCK_BOTTOM;
+    let (mut app, _engine) = designs(cx);
+    let gap = |app: &mut Shown| {
+        let stage = app.cx.debug_bounds("artifact page").expect("stage");
+        let dock = app.cx.debug_bounds("canvas mode palette").expect("dock");
+        f32::from(stage.bottom() - dock.bottom())
+    };
+    assert!((gap(&mut app) - DOCK_BOTTOM).abs() < 0.5, "Interact");
+    app.clicks("canvas mode edit");
+    assert!((gap(&mut app) - DOCK_BOTTOM).abs() < 0.5, "Edit");
+    app.clicks("canvas mode comment");
+    assert!((gap(&mut app) - DOCK_BOTTOM).abs() < 0.5, "Comment");
+}
+
+#[gpui::test]
+fn design_dock_undo_redo_dispatch_and_enabled_state(cx: &mut TestAppContext) {
+    let (mut app, engine) = designs(cx);
+    let asks = |engine: &Engine| -> Vec<CanvasAsk> {
+        asked(engine)
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::ArtifactCanvas { ask, .. } => Some(ask),
+                _ => None,
+            })
+            .collect()
+    };
+    // Undo/redo stay out of the dock outside Edit mode.
+    assert!(!app.sees("canvas-undo off") && !app.sees("canvas-redo off"));
+    app.clicks("canvas mode edit");
+    assert!(asks(&engine).contains(&CanvasAsk::Mode {
+        mode: CanvasMode::Edit
+    }));
+    // With no history both are dimmed and inert.
+    assert!(app.sees("canvas-undo off") && app.sees("canvas-redo off"));
+    app.clicks("canvas-undo off");
+    app.clicks("canvas-redo off");
+    assert!(
+        !asks(&engine)
+            .iter()
+            .any(|ask| matches!(ask, CanvasAsk::Undo | CanvasAsk::Redo))
+    );
+    // History from the canvas enables them and dispatches the right ask.
+    app.canvas_says(CanvasSaid::History {
+        can_undo: true,
+        can_redo: false,
+    });
+    assert!(app.sees("canvas-undo on") && app.sees("canvas-redo off"));
+    app.clicks("canvas-undo on");
+    assert!(asks(&engine).contains(&CanvasAsk::Undo));
+    app.canvas_says(CanvasSaid::History {
+        can_undo: false,
+        can_redo: true,
+    });
+    assert!(app.sees("canvas-undo off") && app.sees("canvas-redo on"));
+    app.clicks("canvas-redo on");
+    assert!(asks(&engine).contains(&CanvasAsk::Redo));
+    // Comment mode hides them again.
+    app.clicks("canvas mode comment");
+    assert!(!app.sees("canvas-undo off") && !app.sees("canvas-redo on"));
 }
 
 #[gpui::test]
