@@ -118,8 +118,7 @@ impl Tasks {
 }
 
 fn clean(raw: &str) -> String {
-    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed.chars().take(MAX_TASK_CHARS).collect()
+    crate::text::plain_summary(raw, MAX_TASK_CHARS)
 }
 
 #[cfg(test)]
@@ -161,5 +160,16 @@ mod tests {
         assert_eq!(done.label(), "All 2 tasks complete");
         assert!(Tasks::from_input(&json!({"todos": []})).is_none());
         assert!(Tasks::from_input(&json!({})).is_none());
+    }
+
+    #[test]
+    fn tasks_strip_raw_markdown_marks() {
+        let input = json!({
+            "todos": [
+                {"content": "Fix **Memory Notes** in `project_memory.rs`", "status": "in_progress"}
+            ]
+        });
+        let tasks = Tasks::from_input(&input).unwrap();
+        assert_eq!(tasks.label(), "Fix Memory Notes in project_memory.rs");
     }
 }

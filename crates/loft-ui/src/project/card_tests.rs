@@ -326,6 +326,7 @@ fn a_notes_menu_is_the_same_in_the_settings(cx: &mut TestAppContext) {
     // One with words that aren't saved opens instead.
     app.clicks("memory Good Earth");
     app.settles();
+    app.clicks("edit note");
     app.clicks("what a note says");
     app.types("Wet. ");
     app.clicks("leave note");
@@ -366,7 +367,9 @@ fn a_note_is_opened_written_and_come_back_to(cx: &mut TestAppContext) {
     app.sets_up(Page::Memory);
     app.clicks("memory Soil");
     app.settles();
-    assert!(app.sees("what a note says") && !app.sees("memory Water"));
+    assert!(app.sees("note markdown") && app.sees("what a note says") && !app.sees("memory Water"));
+    app.clicks("edit note");
+    app.settles();
     app.types("Wet. ");
     // Not saved, it is told as instructions are.
     app.clicks("page Folders");
@@ -402,6 +405,7 @@ fn each_unsaved_note_is_told(cx: &mut TestAppContext) {
     for note in ["memory Soil", "memory Water"] {
         app.clicks(note);
         app.settles();
+        app.clicks("edit note");
         app.clicks("what a note says");
         app.types("Wet. ");
         app.clicks("leave note");
@@ -420,6 +424,7 @@ fn each_unsaved_note_is_told(cx: &mut TestAppContext) {
     app.sets_up(Page::Memory);
     app.clicks("memory Soil");
     app.settles();
+    app.clicks("edit note");
     app.clicks("what a note says");
     app.types("Wet. ");
     app.keys_and_waits("escape");
@@ -459,7 +464,9 @@ fn a_note_is_written_and_opened_with_the_keys(cx: &mut TestAppContext) {
     assert!(!app.sees("memory Soil") && !app.sees("what a note says"));
     built::arrives();
     app.settles();
-    assert!(app.sees("what a note says"));
+    assert!(app.sees("note markdown") && app.sees("what a note says"));
+    app.clicks("edit note");
+    app.settles();
     app.types("Dry. ");
     app.keys_and_waits("secondary-enter");
     let is_written = (engine.borrow().notes.iter()).any(|(_, text)| text.contains("Dry. "));
@@ -479,6 +486,7 @@ fn the_page_follows_what_agents_do_to_the_notes(cx: &mut TestAppContext) {
     app.sets_up(Page::Memory);
     app.clicks("memory Soil");
     app.settles();
+    app.clicks("edit note");
     app.clicks("what a note says");
     app.types("Wet. ");
     app.clicks("leave note");
@@ -536,6 +544,85 @@ fn a_deleted_note_can_be_put_back_until_all_is_forgotten(cx: &mut TestAppContext
     let is_forgotten = engine.borrow().notes.is_empty() && engine.borrow().gone.is_empty();
     assert!(is_forgotten && app.sees("No notes yet."));
     assert!(!app.sees("forget-everything"), "there is nothing to forget");
+}
+
+#[gpui::test]
+fn a_memory_note_renders_markdown_in_view_mode_and_strips_marks_in_list_rows(
+    cx: &mut TestAppContext,
+) {
+    let mut app = Shown::new(cx);
+    let mut kept = notes(&["**Open** `work`"]);
+    kept.notes[0].1 =
+        "1. **Mac Beta 62 (`v1.0.0-beta.62`)** — [docs](https://example.com/a(b))\n```sh\nls *foo*\n```"
+            .into();
+    app.has_made(kept);
+    app.sets_up(Page::Memory);
+    assert!(app.sees("memory Open work"));
+    assert!(app.sees("memory summary Mac Beta 62 (v1.0.0-beta.62) — docs ls *foo*"));
+    app.clicks("memory Open work");
+    app.settles();
+    assert!(app.sees("note markdown") && app.sees("edit note") && !app.sees("save note"));
+    assert!(app.sees("note body Mac Beta 62 (v1.0.0-beta.62) — docs ls *foo*"));
+    app.clicks("edit note");
+    app.settles();
+    assert!(!app.sees("note markdown") && app.sees("save note") && app.sees("cancel note"));
+    app.types("Draft ");
+    app.clicks("cancel note");
+    app.settles();
+    assert!(app.sees("note markdown") && !app.sees("save note"));
+}
+
+#[gpui::test]
+fn cancelling_a_note_after_a_concurrent_update_reloads_the_newer_version(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["Soil"]));
+    app.sets_up(Page::Memory);
+    app.clicks("memory Soil");
+    app.settles();
+    assert!(app.sees("note body About Soil"));
+    app.clicks("edit note");
+    app.settles();
+    app.types("Draft ");
+    // Another agent updates the note while the user is editing.
+    engine.borrow_mut().notes[0].1 = "**Updated** by agent".into();
+    engine.borrow_mut().saves += 1;
+    app.has_noted();
+    app.settles();
+    assert!(app.sees("take theirs"));
+    // Cancelling discards the draft and reloads the newer saved version.
+    app.clicks("cancel note");
+    app.settles();
+    assert!(app.sees("note markdown") && !app.sees("take theirs") && !app.sees("save note"));
+    assert!(app.sees("note body Updated by agent"));
+}
+
+#[gpui::test]
+fn cancelling_a_note_keeps_conflict_actionable_when_reload_fails(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["Soil"]));
+    app.sets_up(Page::Memory);
+    app.clicks("memory Soil");
+    app.settles();
+    app.clicks("edit note");
+    app.settles();
+    app.types("Draft ");
+    engine.borrow_mut().notes[0].1 = "**Updated** by agent".into();
+    engine.borrow_mut().saves += 1;
+    app.has_noted();
+    app.settles();
+    assert!(app.sees("take theirs"));
+    // If reloading the newer note fails on Cancel, keep "Show the New One" actionable.
+    engine.borrow_mut().is_away = true;
+    app.clicks("cancel note");
+    app.settles();
+    assert!(
+        app.sees("note markdown") && app.sees("take theirs") && app.sees("note body About Soil")
+    );
+    // Once the engine is back, clicking "Show the New One" loads the newer version.
+    engine.borrow_mut().is_away = false;
+    app.clicks("take theirs");
+    app.settles();
+    assert!(!app.sees("take theirs") && app.sees("note body Updated by agent"));
 }
 
 /// What the chats outside projects remember is on the AI Agents page.
@@ -600,6 +687,7 @@ fn a_note_that_was_deleted_meanwhile_is_saved_again_after_a_word(cx: &mut TestAp
     app.sets_up(Page::Memory);
     app.clicks("memory Soil");
     app.settles();
+    app.clicks("edit note");
     app.clicks("what a note says");
     app.types("Wet. ");
     engine.borrow_mut().notes.clear();

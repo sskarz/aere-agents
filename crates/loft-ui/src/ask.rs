@@ -624,7 +624,7 @@ impl AskForm {
             .unwrap_or_else(|| self.request.title.clone());
         let reason = prompt
             .as_ref()
-            .map(|s| s.reason.clone())
+            .map(|s| crate::text::strip_inline_markdown(&s.reason))
             .unwrap_or_default();
 
         // Describe the exact verified destination on the host machine.
@@ -999,12 +999,13 @@ pub(crate) fn render_record(
                     .on_click(toggle),
             )
             .when(!unfolded, |d| {
-                d.children(crate::items::first_line(&plan).map(|line| {
+                let preview = crate::text::plain_summary(&plan, 200);
+                d.children((!preview.is_empty()).then(|| {
                     div()
                         .text_sm()
                         .text_color(p.muted_foreground)
                         .truncate()
-                        .child(line)
+                        .child(preview)
                 }))
             })
             .when(unfolded, |d| {

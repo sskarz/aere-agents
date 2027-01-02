@@ -459,7 +459,7 @@ impl Line {
     /// What stands before the names, and after them.
     fn around(&self) -> (&'static str, String) {
         let one = match self.threads.as_slice() {
-            [one] => one_line(&one.words, WORDS),
+            [one] => crate::text::plain_summary(&one.words, WORDS),
             _ => String::new(),
         };
         let is_one = self.threads.len() == 1;
@@ -854,7 +854,7 @@ fn name(
         0 => "news from".into(),
         at => format!("news from {at}"),
     });
-    let words = one_line(&named.words, WORDS_IN_TIP);
+    let words = crate::text::plain_summary(&named.words, WORDS_IN_TIP);
     let tip = match words.is_empty() {
         true => named.whole(),
         false => format!("{}\n{words}", named.whole()),

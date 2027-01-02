@@ -247,6 +247,32 @@ pub(super) fn question_words_with_lines(
     most: usize,
     preserve_lines: bool,
 ) -> String {
+    let text = if preserve_lines {
+        crate::command_text::words(&question.text)
+    } else {
+        in_sight(&question.text)
+    };
+    format_question(question, &text, most)
+}
+
+/// Formats a question for display in a coordinator card: strips prose Markdown
+/// on the intact multiline body BEFORE flattening long compact questions (`> MOST_LINES`)
+/// or truncating to `most`, so fenced code blocks keep their boundaries and literal content.
+pub(super) fn display_question_words(
+    question: &aere_wire::Question,
+    most: usize,
+    preserve_lines: bool,
+) -> String {
+    let cleaned = crate::text::strip_markdown_multiline(&question.text);
+    let text = if preserve_lines {
+        crate::command_text::words(&cleaned)
+    } else {
+        in_sight(&cleaned)
+    };
+    format_question(question, &text, most)
+}
+
+fn format_question(question: &aere_wire::Question, text: &str, most: usize) -> String {
     let one = |words: &Option<String>| {
         let words = one_line(words.as_deref().unwrap_or_default(), TITLE_CHARACTERS);
         Some(words).filter(|words| !words.is_empty())
@@ -265,18 +291,13 @@ pub(super) fn question_words_with_lines(
         true => format!(" ({} of {count})", at + 1),
         false => String::new(),
     };
-    let text = if preserve_lines {
-        crate::command_text::words(&question.text)
-    } else {
-        in_sight(&question.text)
-    };
     let room = most.saturating_sub(words.chars().count() + place.chars().count());
     match text.char_indices().nth(room.saturating_sub(1)) {
         Some((end, _)) if text.chars().count() > room => {
             words.push_str(&text[..end]);
             words.push('\u{2026}');
         }
-        _ => words.push_str(&text),
+        _ => words.push_str(text),
     }
     words.push_str(&place);
     words
@@ -570,8 +591,8 @@ fn words(
     let (asked, is_question) = match &asks.wants {
         Wants::Permission { tool, kind, .. } => (permission_words(tool, kind), false),
         Wants::Question(question) => {
-            // Preserve bounded original line breaks when expanded; clamp visually when collapsed.
-            let text = question_words_with_lines(question, crate::ask::sheet::TEXT, expanded);
+            // Process fences & Markdown before compact flattening or truncation.
+            let text = display_question_words(question, crate::ask::sheet::TEXT, expanded);
             (text, true)
         }
     };
@@ -946,6 +967,44 @@ mod tests {
         // Short questions that wrap only at narrow widths remain bounded and non-empty.
         let short = aere_wire::Question::new("Pick one option for deployment.", Vec::new());
         assert!(!question_words_with_lines(&short, 500, false).is_empty());
+    }
+
+    #[test]
+    fn compact_and_expanded_questions_preserve_fenced_shell_blocks_over_twelve_lines() {
+        let mut lines = vec![
+            "Run **this** *script*:".to_owned(),
+            "```sh".to_owned(),
+            "echo `date`".to_owned(),
+            "ls *foo*".to_owned(),
+        ];
+        for n in 1..=MOST_LINES {
+            lines.push(format!("step_{n}=ok"));
+        }
+        lines.push("```".to_owned());
+        let question = aere_wire::Question::new(lines.join("\n"), Vec::new());
+
+        let compact = display_question_words(&question, 800, false);
+        assert!(
+            !compact.contains("```"),
+            "fence markers stripped: {compact}"
+        );
+        assert!(
+            !compact.contains('\n'),
+            "compact folds >12 lines: {compact}"
+        );
+        assert!(compact.contains("Run this script:"), "{compact}");
+        assert!(compact.contains("echo `date`"), "{compact}");
+        assert!(compact.contains("ls *foo*"), "{compact}");
+
+        let expanded = display_question_words(&question, 800, true);
+        assert!(
+            !expanded.contains("```"),
+            "fence markers stripped: {expanded}"
+        );
+        assert!(
+            expanded.contains("Run this script:\necho `date`\nls *foo*\n"),
+            "{expanded}"
+        );
     }
 
     #[test]

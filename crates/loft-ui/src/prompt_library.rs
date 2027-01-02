@@ -599,7 +599,7 @@ impl Render for PromptLibraryView {
                     PromptScope::User => "Global",
                 };
                 let subtitle = if !prompt.description.is_empty() {
-                    prompt.description.clone()
+                    crate::text::plain_summary(&prompt.description, 90)
                 } else {
                     prompt
                         .body

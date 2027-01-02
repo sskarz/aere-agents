@@ -725,7 +725,26 @@ impl Render for PluginCard {
                     .overflow_y_scroll()
                     .gap(px(12.))
                     .when(!about.is_empty(), |d| {
-                        d.child(div().flex_none().text_size(px(13.)).child(about))
+                        let said = crate::reader::words(
+                            "plugin-card-about-said",
+                            None,
+                            &about,
+                            std::sync::Arc::new(|url, _, cx| {
+                                crate::file_links::open_outside(url, cx)
+                            }),
+                        );
+                        d.child(
+                            div()
+                                .relative()
+                                .flex_none()
+                                .min_w_0()
+                                .text_size(px(13.))
+                                .children(said)
+                                .child(
+                                    crate::text::rendered("plugin-card-about-md", about, &p)
+                                        .selectable(true),
+                                ),
+                        )
                     })
                     .children(inside),
             )

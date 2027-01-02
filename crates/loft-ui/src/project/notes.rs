@@ -13,10 +13,12 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Enter, Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    App, AppContext as _, Context, Entity, FocusHandle, FontWeight, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{
     ErrorBody, ErrorCode, NoteDraft, NoteInfo, NoteSeen, NoteVersion, ProjectId, Request, Response,
@@ -42,12 +44,22 @@ struct There {
     versions: Vec<NoteVersion>,
 }
 
+/// Whether an open note is being read as rendered Markdown or edited as raw source.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    View,
+    Edit,
+}
+
 pub(crate) struct NoteForm {
     store: Entity<AppStore>,
     project: ProjectId,
     /// Its file, unless it is a new one.
     file: Option<String>,
     there: Option<There>,
+    mode: Mode,
+    /// Cached rendered Markdown for View mode, rebuilt when the body changes.
+    preview: Option<(String, Entity<TextViewState>)>,
     name: Entity<InputState>,
     description: Entity<InputState>,
     body: Entity<TextareaState>,
@@ -94,11 +106,18 @@ impl NoteForm {
             }),
             cx.subscribe(&body, move |this, _, event, cx| changed(this, event, cx)),
         ];
+        let mode = if note.is_some() {
+            Mode::View
+        } else {
+            Mode::Edit
+        };
         let mut this = Self {
             store,
             project,
             file: note.map(|note| note.file),
             there: None,
+            mode,
+            preview: None,
             name,
             description,
             body,
@@ -118,11 +137,56 @@ impl NoteForm {
     }
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.file {
-            Some(_) if self.there.is_none() => self.waits.focus(window, cx),
-            Some(_) => self.body.update(cx, |body, cx| body.focus(window, cx)),
-            None => self.name.update(cx, |name, cx| name.focus(window, cx)),
+        match (self.mode, &self.file) {
+            (Mode::View, _) => self.waits.focus(window, cx),
+            (Mode::Edit, Some(_)) if self.there.is_none() => self.waits.focus(window, cx),
+            (Mode::Edit, Some(_)) => self.body.update(cx, |body, cx| body.focus(window, cx)),
+            (Mode::Edit, None) => self.name.update(cx, |name, cx| name.focus(window, cx)),
         }
+    }
+
+    fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mode = Mode::Edit;
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_gone {
+            self.gives_up(cx);
+        } else if self.file.is_some() && self.there.is_some() {
+            let had_other = self.is_other;
+            self.fills = true;
+            self.mode = Mode::View;
+            self.fill(window, cx);
+            self.waits.focus(window, cx);
+            if had_other {
+                // Reload the newer saved note instead of showing the stale snapshot.
+                self.settle(false, cx);
+            } else {
+                self.problem = None;
+                cx.notify();
+            }
+        } else {
+            self.gives_up(cx);
+        }
+    }
+
+    fn ensure_preview(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, Entity<TextViewState>)> {
+        let body = self.there.as_ref()?.body.as_str();
+        if body.trim().is_empty() {
+            return None;
+        }
+        let stale = self.preview.as_ref().is_none_or(|(text, _)| text != body);
+        if stale {
+            let text = body.to_owned();
+            let md = cx.new(|cx| TextViewState::markdown(&text, cx).selectable(true));
+            self.preview = Some((text, md));
+        }
+        self.preview.clone()
     }
 
     fn draft(&self, cx: &App) -> NoteDraft {
@@ -150,6 +214,9 @@ impl NoteForm {
     }
 
     pub fn say(&mut self, words: &'static str, cx: &mut Context<Self>) {
+        if self.is_changed(cx) {
+            self.mode = Mode::Edit;
+        }
         self.problem = Some(words.into());
         cx.notify();
     }
@@ -304,11 +371,14 @@ impl NoteForm {
 
     /// The person saw that somebody else saved it. Theirs goes over that, or goes.
     fn settle(&mut self, keeps_mine: bool, cx: &mut Context<Self>) {
+        if self.is_busy {
+            return;
+        }
         let Some(file) = self.file.clone() else {
             return;
         };
         let project_id = self.project.clone();
-        self.is_other = false;
+        // Keep `is_other` intact until the read succeeds so a failed reload preserves "Show the New One".
         let had = self.draft(cx);
         self.ask(
             Request::ReadNote { project_id, file },
@@ -377,7 +447,7 @@ impl NoteForm {
         (self.body).update(cx, |field, cx| field.set_value(body, window, cx));
         // As the fields have it: they may write a line's end their own way.
         self.filled = self.draft(cx);
-        if self.waits.is_focused(window) {
+        if self.mode == Mode::Edit && self.waits.is_focused(window) {
             self.body.update(cx, |body, cx| body.focus(window, cx));
         }
     }
@@ -442,6 +512,12 @@ impl Render for NoteForm {
         } else {
             "Note"
         };
+        let is_viewing = is_here && self.mode == Mode::View;
+        let edit_button = is_viewing.then(|| {
+            named("edit note", buttons::soft("edit-note").on_row())
+                .label("Edit")
+                .on_click(cx.listener(|this, _, window, cx| this.edit(window, cx)))
+        });
         let top = h_flex()
             .h(px(44.))
             .flex_none()
@@ -472,7 +548,8 @@ impl Render for NoteForm {
                     .text_color(p.muted_foreground)
                     .children(saved),
             )
-            .children(self.versions(cx));
+            .children(self.versions(cx))
+            .children(edit_button);
         let problem = self.problem.clone().map(|problem| {
             v_flex()
                 .flex_none()
@@ -524,7 +601,7 @@ impl Render for NoteForm {
             .child(
                 named("cancel note", buttons::soft("cancel-note").on_row())
                     .label("Cancel")
-                    .on_click(cx.listener(|this, _, _, cx| this.gives_up(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx))),
             )
             .child(
                 named("save note", buttons::main("save-note").on_row())
@@ -532,14 +609,115 @@ impl Render for NoteForm {
                     .disabled(!is_changed || self.is_busy)
                     .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
             );
+        let preview = is_viewing.then(|| self.ensure_preview(cx)).flatten();
+        let view_body = is_viewing.then(|| {
+            let note = self.there.as_ref().map(|there| &there.note);
+            let name = note
+                .map(|note| crate::text::plain_summary(&note.name, 200))
+                .unwrap_or_default();
+            let is_rule = note.is_some_and(|note| note.is_rule);
+            let desc = note
+                .map(|note| crate::text::plain_summary(&note.description, 400))
+                .unwrap_or_default();
+            let first_line = self
+                .there
+                .as_ref()
+                .map(|there| crate::text::plain_summary(&there.body, 400))
+                .unwrap_or_default();
+            let show_desc = !desc.is_empty() && !first_line.starts_with(&desc);
+            let content = match preview {
+                Some((raw, md)) => {
+                    let said = crate::reader::words(
+                        "note-body-said",
+                        None,
+                        &raw,
+                        std::sync::Arc::new(|url, _, cx| crate::file_links::open_outside(url, cx)),
+                    );
+                    let md_inner =
+                        crate::items::code_blocks(crate::text::view(&md).selectable(true), &p);
+                    let md_content = div().w_full().min_w_0().child(md_inner);
+                    #[cfg(all(test, feature = "test-support"))]
+                    let md_content = {
+                        let summary = crate::text::plain_summary(&raw, 400);
+                        gpui_kit::InteractiveElement::debug_selector(md_content, move || {
+                            format!("note body {summary}")
+                        })
+                    };
+                    let md_box = div()
+                        .relative()
+                        .w_full()
+                        .min_w_0()
+                        .text_sm()
+                        .children(said)
+                        .child(md_content);
+                    #[cfg(all(test, feature = "test-support"))]
+                    let md_box = gpui_kit::InteractiveElement::debug_selector(md_box, || {
+                        "note markdown".into()
+                    });
+                    md_box
+                }
+                None => div()
+                    .text_sm()
+                    .text_color(p.muted_foreground)
+                    .child("No content yet."),
+            };
+            let body = v_flex()
+                .id("note-view-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .pt(px(6.))
+                .pb(px(14.))
+                .gap(px(10.))
+                .when(!name.is_empty() || is_rule, |d| {
+                    d.child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .when(!name.is_empty(), |d| {
+                                d.child(
+                                    crate::ink::title(20.)
+                                        .id("note-view-title")
+                                        .heads(name.clone(), 3)
+                                        .child(name),
+                                )
+                            })
+                            .when(is_rule, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(7.))
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(p.muted)
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.muted_foreground)
+                                        .child("Rule"),
+                                )
+                            }),
+                    )
+                })
+                .when(show_desc, |d| {
+                    d.child(div().text_sm().text_color(p.muted_foreground).child(desc))
+                })
+                .child(content);
+            #[cfg(all(test, feature = "test-support"))]
+            let body =
+                gpui_kit::InteractiveElement::debug_selector(body, || "what a note says".into());
+            body
+        });
         let says = div().flex_1().min_h_0();
         #[cfg(all(test, feature = "test-support"))]
         let says = gpui_kit::InteractiveElement::debug_selector(says, || "what a note says".into());
         v_flex()
             .key_context(super::KEY_CONTEXT)
-            .when(!is_here, |d| d.track_focus(&self.waits))
+            .when(!is_here || is_viewing, |d| d.track_focus(&self.waits))
             // (Return is a new line in the note, and is done with the other fields.)
             .capture_action(cx.listener(|this, enter: &Enter, window, cx| {
+                if this.mode != Mode::Edit {
+                    return;
+                }
                 let has_keys = |field: &Entity<InputState>| {
                     gpui_kit::Focusable::focus_handle(field.read(cx), cx).is_focused(window)
                 };
@@ -554,7 +732,8 @@ impl Render for NoteForm {
             .px(px(14.))
             .child(top)
             .children(problem)
-            .when(is_here, |d| {
+            .children(view_body)
+            .when(is_here && self.mode == Mode::Edit, |d| {
                 d.child(Input::new(&self.name))
                     .child(Input::new(&self.description).mt(px(6.)))
                     .child(

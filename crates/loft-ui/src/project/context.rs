@@ -1317,9 +1317,29 @@ impl ContextView {
             lines.join("\n").chars().take(SHEET_CHARACTERS).collect()
         });
         let has_words = !words.is_empty();
-        let words = match words.is_empty() {
-            true => super::given::HINT.to_owned(),
-            false => crate::command_text::words(&words),
+        let plain_words = match has_words {
+            true => crate::text::plain_summary(&words, SHEET_CHARACTERS),
+            false => super::given::HINT.to_owned(),
+        };
+        let body = if has_words {
+            div()
+                .w_full()
+                .text_sm()
+                .text_color(p.muted_foreground)
+                .overflow_hidden()
+                .child(crate::text::rendered(
+                    "instructions-preview-md",
+                    crate::command_text::words(&words),
+                    p,
+                ))
+        } else {
+            div()
+                .w_full()
+                .text_sm()
+                .text_color(p.muted_foreground)
+                .line_clamp(SHEET_LINES)
+                .text_ellipsis()
+                .child(plain_words.clone())
         };
         let is_away = At::of(&self.project, self.store.read(cx)).is_away;
         let view = cx.weak_entity();
@@ -1338,7 +1358,7 @@ impl ContextView {
                     .bg(p.muted)
                     .cursor_pointer()
                     .says_quietly("Instructions")
-                    .aria_description(words.clone())
+                    .aria_description(plain_words)
                     .child(
                         div()
                             .absolute()
@@ -1360,15 +1380,7 @@ impl ContextView {
                                             .child(crate::reader::title("Instructions"))
                                             .child(crate::ink::underline(p)),
                                     )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .text_sm()
-                                            .text_color(p.muted_foreground)
-                                            .line_clamp(SHEET_LINES)
-                                            .text_ellipsis()
-                                            .child(words),
-                                    ),
+                                    .child(body),
                             ),
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.open_instructions(window, cx)))
@@ -1891,14 +1903,15 @@ impl ContextView {
             }
         };
         let renaming = self.renaming.as_ref().filter(|it| it.file == note.file);
+        let plain_name = crate::text::plain_summary(&note.name, NAME_CHARACTERS);
         let name = match renaming {
             Some(it) => it.field.clone().into_any_element(),
-            None => one_name(&note.name),
+            None => one_name(&plain_name),
         };
         self.line_of(id, IconName::FileText, &note.name, name, under, None, p)
             .cursor_pointer()
             .hover(|d| d.bg(p.hover))
-            .says_quietly(note.name.clone())
+            .says_quietly(plain_name)
             .child(
                 div()
                     .flex_none()

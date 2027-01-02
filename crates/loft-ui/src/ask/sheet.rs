@@ -91,54 +91,10 @@ impl Paint {
     }
 }
 
-/// A question's words without the marks for code and bold: a card has neither. Marks that stand for themselves stay: `**` in code, or in
+/// A question's words without inline Markdown marks: a card has none. Marks that stand for themselves stay: `**` in code, or in
 /// a path.
 pub(super) fn without_marks(text: &str) -> String {
-    let mut parts: Vec<&str> = text.split('`').collect();
-    // One that is alone stays.
-    let alone = (parts.len().is_multiple_of(2))
-        .then(|| parts.pop())
-        .flatten();
-    let mut out = String::with_capacity(text.len());
-    for (at, part) in parts.into_iter().enumerate() {
-        if at % 2 == 0 {
-            out.push_str(&without_bold(part));
-        } else {
-            out.push_str(part);
-        }
-    }
-    if let Some(last) = alone {
-        out.push('`');
-        out.push_str(&without_bold(last));
-    }
-    out
-}
-
-fn without_bold(text: &str) -> String {
-    let is_beside =
-        |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() && !"/*\\.".contains(c));
-    let is_word = |c: Option<char>| c.is_some_and(|c| !c.is_whitespace() && !"/*\\".contains(c));
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("**") {
-        let (before, marked) = (&rest[..at], &rest[at + 2..]);
-        let begins = is_beside(before.chars().next_back().or(out.chars().next_back()))
-            && is_word(marked.chars().next());
-        let end = begins.then(|| marked.find("**")).flatten();
-        out.push_str(before);
-        match end {
-            Some(end) if is_word(marked[..end].chars().next_back()) => {
-                out.push_str(&marked[..end]);
-                rest = &marked[end + 2..];
-            }
-            _ => {
-                out.push_str("**");
-                rest = marked;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
+    crate::text::strip_inline_markdown(text)
 }
 
 /// The soft shadow of a card that asks.
