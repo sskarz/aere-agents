@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Colours for a shell command in the timeline: commands, flags, strings,
 //! variables, `$(…)`, operators and comments, from the syntax theme. A small
 //! tokenizer rather than a grammar, so the desktop and browser builds colour
@@ -5,7 +6,54 @@
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{App, HighlightStyle};
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash as _, Hasher as _};
 use std::ops::Range;
+use std::sync::Arc;
+
+const MAX_HIGHLIGHT_CACHE: usize = 128;
+
+#[derive(Default)]
+struct HighlightCache {
+    entries: HashMap<(usize, u64), (String, Vec<(Range<usize>, HighlightStyle)>)>,
+    order: VecDeque<(usize, u64)>,
+}
+
+impl HighlightCache {
+    fn get(&self, theme_id: usize, command: &str) -> Option<Vec<(Range<usize>, HighlightStyle)>> {
+        let key = (theme_id, hash_str(command));
+        self.entries
+            .get(&key)
+            .filter(|(cached, _)| cached == command)
+            .map(|(_, spans)| spans.clone())
+    }
+
+    fn insert(
+        &mut self,
+        theme_id: usize,
+        command: &str,
+        spans: Vec<(Range<usize>, HighlightStyle)>,
+    ) {
+        let key = (theme_id, hash_str(command));
+        if !self.entries.contains_key(&key) {
+            if self.order.len() >= MAX_HIGHLIGHT_CACHE
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.entries.remove(&oldest);
+            }
+            self.order.push_back(key);
+        }
+        self.entries.insert(key, (command.to_owned(), spans));
+    }
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.len().hash(&mut h);
+    s.hash(&mut h);
+    h.finish()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -36,16 +84,27 @@ impl Kind {
     }
 }
 
-/// Highlights for `command`, as byte ranges.
+/// Highlights for `command`, as byte ranges (cached per theme + command).
 pub fn highlights(command: &str, cx: &App) -> Vec<(Range<usize>, HighlightStyle)> {
+    thread_local! {
+        static CACHE: RefCell<HighlightCache> = RefCell::default();
+    }
     let theme = &cx.theme().highlight_theme;
-    tokens(command)
-        .into_iter()
-        .filter_map(|(range, kind)| {
-            let style = kind.theme_names().iter().find_map(|n| theme.style(n))?;
-            Some((range, style))
-        })
-        .collect()
+    let theme_id = Arc::as_ptr(theme).addr();
+    CACHE.with(|cache| {
+        if let Some(hit) = cache.borrow().get(theme_id, command) {
+            return hit;
+        }
+        let spans: Vec<(Range<usize>, HighlightStyle)> = tokens(command)
+            .into_iter()
+            .filter_map(|(range, kind)| {
+                let style = kind.theme_names().iter().find_map(|n| theme.style(n))?;
+                Some((range, style))
+            })
+            .collect();
+        cache.borrow_mut().insert(theme_id, command, spans.clone());
+        spans
+    })
 }
 
 const KEYWORDS: &[&str] = &[
@@ -314,5 +373,28 @@ mod tests {
         ] {
             let _ = tokens(s);
         }
+    }
+
+    #[test]
+    fn highlight_cache_hits_invalidates_on_theme_change_and_evicts() {
+        let mut cache = HighlightCache::default();
+        let sample = vec![(0..3, HighlightStyle::default())];
+        cache.insert(1, "git status", sample.clone());
+        assert_eq!(cache.get(1, "git status"), Some(sample.clone()));
+        // Different theme invalidates cleanly.
+        assert_eq!(cache.get(2, "git status"), None);
+        // Different command text misses cleanly.
+        assert_eq!(cache.get(1, "git diff"), None);
+        // Bounded capacity evicts the oldest entry.
+        for i in 0..(MAX_HIGHLIGHT_CACHE + 16) {
+            cache.insert(1, &format!("cmd-{i}"), sample.clone());
+        }
+        assert!(cache.entries.len() <= MAX_HIGHLIGHT_CACHE);
+        assert_eq!(cache.get(1, "git status"), None);
+        assert!(
+            cache
+                .get(1, &format!("cmd-{}", MAX_HIGHLIGHT_CACHE + 15))
+                .is_some()
+        );
     }
 }

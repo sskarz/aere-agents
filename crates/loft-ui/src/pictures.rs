@@ -12,8 +12,7 @@ use gpui_kit::{
 use loft_docs::pictures::PictureKind;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
-use web_time::Instant;
+use web_time::{Duration, Instant};
 
 /// The most pixels one picture is kept with: 64 MB.
 const MAX_PIXELS: u64 = 16_000_000;
@@ -26,8 +25,8 @@ const MAX_PIXELS_IN_DOCUMENT: u64 = 4_000_000;
 /// ones past it are left out.
 const MAX_DOCUMENT_PIXELS: u64 = 500_000_000;
 /// The most memory decoded pictures take, in bytes, before the ones not drawn
-/// for longest are let go.
-const MAX_KEPT: usize = 512 * 1024 * 1024;
+/// for longest are let go (128 MiB; on-screen pictures stay regardless).
+const MAX_KEPT: usize = 128 * 1024 * 1024;
 /// What was drawn so lately is on screen.
 const ON_SCREEN: Duration = Duration::from_secs(5);
 
@@ -214,7 +213,13 @@ thread_local! {
 /// The file at `path` is this version of it: one that was written again is
 /// read again.
 pub(crate) fn is_version(path: &std::path::Path, version: u64) {
-    VERSIONS.with_borrow_mut(|all| all.insert(path.to_path_buf(), version));
+    const MAX_VERSIONS: usize = 2048;
+    VERSIONS.with_borrow_mut(|all| {
+        if all.len() >= MAX_VERSIONS && !all.contains_key(path) {
+            all.clear();
+        }
+        all.insert(path.to_path_buf(), version);
+    });
 }
 
 pub(crate) fn version(path: &std::path::Path) -> u64 {

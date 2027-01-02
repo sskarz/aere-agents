@@ -50,7 +50,9 @@ pub struct ReplyRef {
 
 impl ReplyRef {
     pub(crate) fn new(message_id: impl Into<String>, speaker: &str, text: &str) -> Self {
-        let plain = strip_markdown(text);
+        // Bound Markdown stripping to a small prefix past the excerpt cap so
+        // replying to a long message never scans or allocates the whole body.
+        let plain = strip_markdown_bounded(text, MAX_EXCERPT_CHARS, MAX_EXCERPT_BYTES);
         Self {
             message_id: message_id.into(),
             speaker: clean(speaker, MAX_SPEAKER_CHARS, MAX_SPEAKER_BYTES),
@@ -106,25 +108,71 @@ impl ReplyRef {
     }
 }
 
+/// Fast check for whether `item` has non-empty replyable text, stopping as soon
+/// as a single visible excerpt character is found. Used on every render frame
+/// so the hover-only Reply button does not strip full messages on every paint.
+pub(crate) fn has_reply_content(item: &Item) -> bool {
+    let text = match &item.body {
+        ItemBody::AssistantMessage { text } => text.as_str(),
+        ItemBody::UserMessage { text, from, .. } => {
+            match ReplyRef::from_message_from(from.as_ref()) {
+                Some(reply) => strip_prompt_prefix(text, &reply),
+                None => text.as_str(),
+            }
+        }
+        _ => return false,
+    };
+    if text.trim().is_empty() {
+        return false;
+    }
+    let sample = strip_markdown_bounded(text, 1, 4);
+    sample
+        .chars()
+        .any(|ch| !is_dropped_control_or_bidi(ch) && !is_collapsed_space(ch))
+}
+
+fn is_collapsed_space(ch: char) -> bool {
+    ch == '\u{2028}' || ch == '\u{2029}' || ch.is_whitespace()
+}
+
 /// Drops bidi/format and C0/C1 control characters, collapses all whitespace and line breaks into
 /// single spaces, and truncates safely on both character and UTF-8 byte boundaries.
 pub(crate) fn clean(text: &str, max_chars: usize, max_bytes: usize) -> String {
     if max_chars == 0 || max_bytes == 0 {
         return String::new();
     }
-    let mut normalized = String::with_capacity(text.len().min(max_bytes + 16));
+    // Single streaming pass: collapse whitespace and stop once we know whether
+    // the output overflows `max_chars` or `max_bytes`.
+    let mut collapsed = String::with_capacity(text.len().min(max_bytes + 4));
+    let mut chars_count = 0usize;
+    let mut pending_space = false;
+    let mut overflowed = false;
     for ch in text.chars() {
         if is_dropped_control_or_bidi(ch) {
             continue;
         }
-        if ch == '\u{2028}' || ch == '\u{2029}' || ch.is_whitespace() {
-            normalized.push(' ');
-        } else {
-            normalized.push(ch);
+        if is_collapsed_space(ch) {
+            if !collapsed.is_empty() {
+                pending_space = true;
+            }
+            continue;
         }
+        let add_space = usize::from(pending_space);
+        let next_chars = chars_count + add_space + 1;
+        let next_bytes = collapsed.len() + add_space + ch.len_utf8();
+        if next_chars > max_chars || next_bytes > max_bytes {
+            overflowed = true;
+            break;
+        }
+        if pending_space {
+            collapsed.push(' ');
+            chars_count += 1;
+            pending_space = false;
+        }
+        collapsed.push(ch);
+        chars_count += 1;
     }
-    let collapsed = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.chars().count() <= max_chars && collapsed.len() <= max_bytes {
+    if !overflowed {
         return collapsed;
     }
     let ellipsis = '\u{2026}';
@@ -174,7 +222,22 @@ fn prefix_fitting(text: &str, max_chars: usize, max_bytes: usize) -> &str {
 /// Converts common Markdown syntax into clean plain text suitable for a 1-line quote excerpt,
 /// preserving literal contents inside backtick code spans and fenced blocks.
 pub(crate) fn strip_markdown(input: &str) -> String {
-    let mut out = String::with_capacity(input.len().min(1024));
+    strip_markdown_inner(input, usize::MAX, usize::MAX)
+}
+
+/// Bounded variant of [`strip_markdown`] that stops once enough visible content
+/// has been collected to satisfy `clean(..., max_chars, max_bytes)`.
+fn strip_markdown_bounded(input: &str, max_chars: usize, max_bytes: usize) -> String {
+    strip_markdown_inner(
+        input,
+        max_chars.saturating_add(32),
+        max_bytes.saturating_add(128),
+    )
+}
+
+fn strip_markdown_inner(input: &str, char_limit: usize, byte_limit: usize) -> String {
+    let mut out = String::with_capacity(input.len().min(byte_limit.min(1024)));
+    let mut visible_chars = 0usize;
     let mut in_fence = false;
     for raw_line in input.lines() {
         let line = raw_line.trim();
@@ -190,6 +253,13 @@ pub(crate) fn strip_markdown(input: &str) -> String {
                 out.push(' ');
             }
             out.push_str(line);
+            visible_chars += line
+                .chars()
+                .filter(|&c| !is_dropped_control_or_bidi(c) && !is_collapsed_space(c))
+                .count();
+            if visible_chars >= char_limit || out.len() >= byte_limit {
+                break;
+            }
             continue;
         }
         // Strip leading blockquote markers, headings, and list bullets/numbers.
@@ -228,7 +298,14 @@ pub(crate) fn strip_markdown(input: &str) -> String {
             if !out.is_empty() {
                 out.push(' ');
             }
+            visible_chars += stripped
+                .chars()
+                .filter(|&c| !is_dropped_control_or_bidi(c) && !is_collapsed_space(c))
+                .count();
             out.push_str(&stripped);
+            if visible_chars >= char_limit || out.len() >= byte_limit {
+                break;
+            }
         }
     }
     out
@@ -685,5 +762,23 @@ mod tests {
         };
         let restored = ReplyRef::from_message_from(Some(&from)).unwrap();
         assert_eq!(restored, first);
+    }
+
+    #[test]
+    fn has_reply_content_matches_from_item_without_scanning_whole_message() {
+        let empty = make_item(
+            "e1",
+            json!({"kind": "assistant_message", "text": "   \n***\n"}),
+        );
+        assert!(!has_reply_content(&empty));
+        assert!(ReplyRef::from_item(&empty, "Codex").is_none());
+
+        let long = format!("**Hello** world\n\n{}", "paragraph ".repeat(2_000));
+        let msg = make_item("a1", json!({"kind": "assistant_message", "text": long}));
+        assert!(has_reply_content(&msg));
+        let reply = ReplyRef::from_item(&msg, "Codex").unwrap();
+        assert!(reply.excerpt.starts_with("Hello world"));
+        assert!(reply.excerpt.chars().count() <= MAX_EXCERPT_CHARS);
+        assert!(reply.excerpt.len() <= MAX_EXCERPT_BYTES);
     }
 }

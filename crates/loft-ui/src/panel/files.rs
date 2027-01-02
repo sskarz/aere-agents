@@ -31,6 +31,8 @@ pub struct FileTree {
     root: FsRoot,
     dirs: HashMap<String, DirState>,
     expanded: HashSet<String>,
+    /// Cached flattened tree rows, rebuilt only when `dirs` or `expanded` changes.
+    rows: Vec<Row>,
     selected: Option<String>,
     scroll: UniformListScrollHandle,
 }
@@ -51,6 +53,7 @@ impl FileTree {
             root,
             dirs: HashMap::new(),
             expanded: HashSet::new(),
+            rows: Vec::new(),
             selected: None,
             scroll: UniformListScrollHandle::new(),
         };
@@ -60,6 +63,7 @@ impl FileTree {
 
     fn load(&mut self, dir: String, cx: &mut Context<Self>) {
         self.dirs.insert(dir.clone(), DirState::Loading);
+        self.rebuild_rows();
         let body = Request::ListDir {
             root: self.root.clone(),
             rel_path: dir.clone(),
@@ -71,6 +75,7 @@ impl FileTree {
                 Err(err) => DirState::Failed(err.message),
             };
             this.dirs.insert(dir, state);
+            this.rebuild_rows();
             cx.notify();
         });
         cx.notify();
@@ -79,6 +84,7 @@ impl FileTree {
     /// Reload every loaded directory (after an agent turn changed files).
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let dirs: Vec<String> = self.dirs.keys().cloned().collect();
+        let mut removed = false;
         for dir in dirs {
             if dir.is_empty() || self.expanded.contains(&dir) {
                 let body = Request::ListDir {
@@ -88,12 +94,17 @@ impl FileTree {
                 request_in(&self.store, body, cx, move |this, result, cx| {
                     if let Ok(Response::DirListing { entries }) = result {
                         this.dirs.insert(dir, DirState::Loaded(entries));
+                        this.rebuild_rows();
                         cx.notify();
                     }
                 });
             } else {
                 self.dirs.remove(&dir);
+                removed = true;
             }
+        }
+        if removed {
+            self.rebuild_rows();
         }
     }
 
@@ -104,8 +115,10 @@ impl FileTree {
                 self.expanded.insert(entry.rel_path.clone());
                 if !matches!(self.dirs.get(&entry.rel_path), Some(DirState::Loaded(_))) {
                     self.load(entry.rel_path.clone(), cx);
+                    return;
                 }
             }
+            self.rebuild_rows();
             cx.notify();
         } else {
             cx.emit(FileTreeEvent::Open(entry.rel_path.clone()));
@@ -113,10 +126,10 @@ impl FileTree {
         }
     }
 
-    fn rows(&self) -> Vec<Row> {
+    fn rebuild_rows(&mut self) {
         let mut rows = Vec::new();
         self.push_rows("", 0, &mut rows);
-        rows
+        self.rows = rows;
     }
 
     fn push_rows(&self, dir: &str, depth: usize, rows: &mut Vec<Row>) {
@@ -157,19 +170,15 @@ impl FileTree {
 impl Render for FileTree {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
-        let rows = self.rows();
-        let count = rows.len();
-        let selected = self.selected.clone();
-        let expanded = self.expanded.clone();
+        let count = self.rows.len();
         v_flex().size_full().child(
             uniform_list(
                 "file-tree",
                 count,
                 cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                     let p = Palette::of(cx);
-                    let rows = this.rows();
                     range
-                        .filter_map(|ix| rows.get(ix).map(|r| (ix, r)))
+                        .filter_map(|ix| this.rows.get(ix).map(|r| (ix, r)))
                         .map(|(ix, row)| {
                             let indent = px(10. + row.depth as f32 * 14.);
                             let Some(entry) = row.entry.clone() else {
@@ -186,8 +195,8 @@ impl Render for FileTree {
                                     .child(row.note.clone().unwrap_or_default())
                                     .into_any_element();
                             };
-                            let is_open = entry.is_dir && expanded.contains(&entry.rel_path);
-                            let active = selected.as_deref() == Some(entry.rel_path.as_str());
+                            let is_open = entry.is_dir && this.expanded.contains(&entry.rel_path);
+                            let active = this.selected.as_deref() == Some(entry.rel_path.as_str());
                             h_flex()
                                 .id(ElementId::Name(entry.rel_path.clone().into()))
                                 .h(px(26.))

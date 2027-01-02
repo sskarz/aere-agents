@@ -103,6 +103,7 @@ impl WorkbenchPanel {
         if let Some((_, pane)) = self.take_docked(thread_id, ix, cx) {
             pane.update(cx, |p, cx| p.close(cx));
         }
+        self.stop_ports_poll_if_idle();
     }
 
     /// Run a project action in `thread_id`: in the shell it has (wherever
@@ -151,6 +152,7 @@ impl WorkbenchPanel {
                     panel.dock.push((key, pane.clone()));
                     panel.dock_active = panel.dock.len() - 1;
                 }
+                self.ensure_ports_poll(cx);
                 focus_terminal(&pane, window, cx);
                 cx.emit(PanelEvent::ShowDock);
                 pane

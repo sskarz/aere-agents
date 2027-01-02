@@ -65,23 +65,88 @@ fn on_another_computer(path: &std::path::Path, cwd: &std::path::Path) -> bool {
 }
 
 /// Width ÷ height of the image file at `path`, read from its header
-/// (cached).
+/// (cached, bounded).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn image_ratio(path: &std::path::Path) -> Option<f32> {
+    const MAX_RATIOS: usize = 512;
     thread_local! {
         static RATIOS: std::cell::RefCell<std::collections::HashMap<(u64, std::path::PathBuf), Option<f32>>> =
             Default::default();
     }
     RATIOS.with(|cache| {
-        *cache
-            .borrow_mut()
-            .entry((crate::pictures::version(path), path.to_path_buf()))
-            .or_insert_with(|| {
-                // Opening a pipe would wait for its other end.
-                std::fs::metadata(path).ok().filter(|file| file.is_file())?;
-                let size = imagesize::size(path).ok()?;
-                (size.width > 0 && size.height > 0).then(|| size.width as f32 / size.height as f32)
-            })
+        let mut cache = cache.borrow_mut();
+        let key = (crate::pictures::version(path), path.to_path_buf());
+        if let Some(&ratio) = cache.get(&key) {
+            return ratio;
+        }
+        if cache.len() >= MAX_RATIOS {
+            cache.clear();
+        }
+        let ratio = (|| {
+            // Opening a pipe would wait for its other end.
+            std::fs::metadata(path).ok().filter(|file| file.is_file())?;
+            let size = imagesize::size(path).ok()?;
+            (size.width > 0 && size.height > 0).then(|| size.width as f32 / size.height as f32)
+        })();
+        cache.insert(key, ratio);
+        ratio
+    })
+}
+
+/// What a press on a link in a reply does (cached per `(cwd, thread)` to avoid
+/// rebuilding the link-opener `Arc` on every visible row repaint).
+fn opens_links(cwd: String, thread: Option<loft_protocol::ThreadId>) -> crate::reader::Opens {
+    const MAX_OPENERS: usize = 32;
+    thread_local! {
+        static OPENERS: std::cell::RefCell<
+            std::collections::HashMap<(String, Option<loft_protocol::ThreadId>), crate::reader::Opens>,
+        > = Default::default();
+    }
+    OPENERS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let key = (cwd, thread);
+        if let Some(cached) = cache.get(&key) {
+            return cached.clone();
+        }
+        if cache.len() >= MAX_OPENERS {
+            cache.clear();
+        }
+        let (cwd, thread) = key.clone();
+        let opens: crate::reader::Opens = std::sync::Arc::new(move |url, window, cx| {
+            if crate::named::opens(url, thread.as_ref(), window, cx) {
+                return;
+            }
+            let store = crate::windows::store_of(window, cx);
+            // On another computer its files can't be looked at from here:
+            // a path is taken at its word, and the panel says if it isn't
+            // there.
+            let elsewhere = store.as_ref().is_some_and(|s| s.read(cx).is_elsewhere());
+            // A "localhost:3000" link written on another machine means that
+            // machine: it opens there, at a port this computer forwards.
+            if let Some((machine, _)) = thread.as_ref().and_then(|id| id.is_there())
+                && let Some((port, secure)) = crate::workspace::machines::local_site(url)
+                && let Some(store) = store.clone()
+            {
+                let machine = machine.to_owned();
+                store.update(cx, |s, cx| s.open_site_there(&machine, port, secure, cx));
+                return;
+            }
+            let target = if elsewhere {
+                crate::file_links::link_path_target(url, &cwd)
+            } else {
+                crate::file_links::link_file_target(url, &cwd)
+            };
+            match (target, store, thread.clone()) {
+                (Some(open), Some(store), Some(thread)) => {
+                    store.update(cx, |s, cx| s.open_file(thread, open, cx));
+                }
+                // Not a local file of ours: a web or mail link opens in the
+                // browser; anything else is never handed to the system.
+                _ => crate::file_links::open_outside(url, cx),
+            }
+        });
+        cache.insert(key, opens.clone());
+        opens
     })
 }
 
@@ -110,43 +175,6 @@ pub(crate) fn reply_text_view(
         // One that still stands in the text: nothing an agent says makes the
         // app read a file or fetch an address by itself.
         .image_source(|_: &gpui_kit::SharedUri| crate::host::blank_image())
-}
-
-/// What a press on a link in a reply does.
-fn opens_links(cwd: String, thread: Option<loft_protocol::ThreadId>) -> crate::reader::Opens {
-    std::sync::Arc::new(move |url, window, cx| {
-        if crate::named::opens(url, thread.as_ref(), window, cx) {
-            return;
-        }
-        let store = crate::windows::store_of(window, cx);
-        // On another computer its files can't be looked at from here:
-        // a path is taken at its word, and the panel says if it isn't
-        // there.
-        let elsewhere = store.as_ref().is_some_and(|s| s.read(cx).is_elsewhere());
-        // A "localhost:3000" link written on another machine means that
-        // machine: it opens there, at a port this computer forwards.
-        if let Some((machine, _)) = thread.as_ref().and_then(|id| id.is_there())
-            && let Some((port, secure)) = crate::workspace::machines::local_site(url)
-            && let Some(store) = store.clone()
-        {
-            let machine = machine.to_owned();
-            store.update(cx, |s, cx| s.open_site_there(&machine, port, secure, cx));
-            return;
-        }
-        let target = if elsewhere {
-            crate::file_links::link_path_target(url, &cwd)
-        } else {
-            crate::file_links::link_file_target(url, &cwd)
-        };
-        match (target, store, thread.clone()) {
-            (Some(open), Some(store), Some(thread)) => {
-                store.update(cx, |s, cx| s.open_file(thread, open, cx));
-            }
-            // Not a local file of ours: a web or mail link opens in the
-            // browser; anything else is never handed to the system.
-            _ => crate::file_links::open_outside(url, cx),
-        }
-    })
 }
 
 /// The words of `item` for a screen reader, where they are drawn as plain text.
@@ -223,6 +251,10 @@ pub(crate) fn arrived(text: &str) -> &str {
     /// Longer than any link: more isn't kept back.
     const MOST: usize = 2000;
     let line = &text[text.rfind('\n').map_or(0, |at| at + 1)..];
+    // Fast path for the common case of plain streaming prose without any `[`.
+    if !line.contains('[') {
+        return text;
+    }
     let start = match line.rfind("](") {
         Some(at) if link_end(&line[at + 2..]).is_none() => {
             let mut open = 1;
@@ -260,6 +292,9 @@ pub(crate) fn arrived(text: &str) -> &str {
 
 /// Whether `text` ends inside a block of code.
 fn ends_in_a_fence(text: &str) -> bool {
+    if !text.contains("```") && !text.contains("~~~") {
+        return false;
+    }
     let mut open: Option<(char, usize)> = None;
     for line in text.lines() {
         // In a list or a quote too.
@@ -308,6 +343,11 @@ fn nested_line(line: &str) -> bool {
 /// "…" ends the line that is cut, or stands on a line of its own where the message goes on with another one.
 pub(crate) fn folded(text: &str) -> Option<(String, usize)> {
     let text = text.trim();
+    if text.len() <= FOLDED_CHARS + 200
+        && text.bytes().filter(|&b| b == b'\n').count() <= FOLDED_LINES + 1
+    {
+        return None;
+    }
     let lines = text.split('\n').count();
     if lines <= FOLDED_LINES + 2 && text.chars().nth(FOLDED_CHARS + 200).is_none() {
         return None;
@@ -450,6 +490,57 @@ pub(crate) fn plain_markdown(text: &str) -> String {
         }
     }
     out
+}
+
+/// Cached [`plain_markdown`] per `(item_id, folded)`: reuses the exact same
+/// [`SharedString`] pointer across frames so `gpui-kit`'s `TextViewState`
+/// skips byte comparisons and re-escaping on every streaming repaint.
+const MAX_PLAIN_MD_CACHE: usize = 128;
+
+#[derive(Default)]
+struct PlainMarkdownCache {
+    entries: std::collections::HashMap<(loft_protocol::ItemId, bool), (usize, u64, SharedString)>,
+    order: std::collections::VecDeque<(loft_protocol::ItemId, bool)>,
+}
+
+impl PlainMarkdownCache {
+    fn get_or_build(
+        &mut self,
+        id: &loft_protocol::ItemId,
+        is_folded: bool,
+        text: &str,
+    ) -> SharedString {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut h);
+        let hash = h.finish();
+        let key = (id.clone(), is_folded);
+        if let Some((len, cached_hash, escaped)) = self.entries.get(&key)
+            && *len == text.len()
+            && *cached_hash == hash
+        {
+            return escaped.clone();
+        }
+        let escaped = SharedString::from(plain_markdown(text));
+        if !self.entries.contains_key(&key) {
+            if self.order.len() >= MAX_PLAIN_MD_CACHE
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.entries.remove(&oldest);
+            }
+            self.order.push_back(key.clone());
+        }
+        self.entries
+            .insert(key, (text.len(), hash, escaped.clone()));
+        escaped
+    }
+}
+
+fn cached_plain_markdown(id: &loft_protocol::ItemId, is_folded: bool, text: &str) -> SharedString {
+    thread_local! {
+        static CACHE: std::cell::RefCell<PlainMarkdownCache> = Default::default();
+    }
+    CACHE.with(|cache| cache.borrow_mut().get_or_build(id, is_folded, text))
 }
 
 /// How many rows, and ticks beside them, were built for each chat, and requests answered in it.
@@ -629,41 +720,51 @@ pub fn render_row(
                 true,
                 crate::theme::extras(cx),
             );
-            let agent = crate::workspace::harness_name(&model.thread.harness);
-            let reply_ref = crate::reply::ReplyRef::from_item(item, agent);
-            match reply_ref {
-                Some(reply) => {
-                    let group = SharedString::from(format!("agent-msg-{}", item.id));
-                    let store = store.clone();
-                    let tid = item.thread_id.clone();
-                    let reply_btn = buttons::bare(SharedString::from(format!("reply-{}", item.id)))
-                        .low()
-                        .icon(IconName::Undo2)
-                        .label("Reply")
-                        .accessibility_label("Reply to message")
-                        .on_click(move |_, _, cx| {
-                            let (tid, reply) = (tid.clone(), reply.clone());
-                            store.update(cx, |_, cx| {
-                                cx.emit(crate::store::StoreEvent::ReplyTo {
-                                    thread_id: tid,
-                                    reply,
-                                });
+            if crate::reply::has_reply_content(item) {
+                let group = SharedString::from(format!("agent-msg-{}", item.id));
+                let store = store.clone();
+                let thread = thread.clone();
+                let tid = item.thread_id.clone();
+                let item_id = item.id.clone();
+                let reply_btn = buttons::bare(SharedString::from(format!("reply-{}", item.id)))
+                    .low()
+                    .icon(IconName::Undo2)
+                    .label("Reply")
+                    .accessibility_label("Reply to message")
+                    .on_click(move |_, _, cx| {
+                        let reply = {
+                            let state = thread.read(cx);
+                            state.model.as_ref().and_then(|model| {
+                                let item = model.items.iter().find(|it| it.id == item_id)?;
+                                let agent = crate::workspace::harness_name(&model.thread.harness);
+                                crate::reply::ReplyRef::from_item(item, agent)
+                            })
+                        };
+                        let Some(reply) = reply else {
+                            return;
+                        };
+                        let tid = tid.clone();
+                        store.update(cx, |_, cx| {
+                            cx.emit(crate::store::StoreEvent::ReplyTo {
+                                thread_id: tid,
+                                reply,
                             });
                         });
-                    v_flex()
-                        .group(group.clone())
-                        .w_full()
-                        .gap_0p5()
-                        .child(body)
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .justify_end()
-                                .child(crate::reader::under_pointer(div(), group).child(reply_btn)),
-                        )
-                        .into_any_element()
-                }
-                None => body,
+                    });
+                v_flex()
+                    .group(group.clone())
+                    .w_full()
+                    .gap_0p5()
+                    .child(body)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .child(crate::reader::under_pointer(div(), group).child(reply_btn)),
+                    )
+                    .into_any_element()
+            } else {
+                body
             }
         }
         Row::Item(i) => render_item(thread, state, &model.items[*i], p, crate::theme::extras(cx)),
@@ -1005,43 +1106,61 @@ fn render_item_spaced(
                             jump_thread.update(cx, |t, cx| t.jump_to(to, cx));
                         })
                     });
-                    let reply_action = store.and_then(|store| {
-                        let reply = crate::reply::ReplyRef::from_item(item, "You")?;
-                        let store = store.clone();
-                        let tid = item.thread_id.clone();
-                        Some(
-                            crate::reader::under_pointer(div(), group.clone()).child(
-                                buttons::glyph(SharedString::from(format!(
-                                    "reply-user-{}",
-                                    item.id
-                                )))
-                                .icon(IconName::Undo2)
-                                .xsmall()
-                                .tip("Reply")
-                                .accessibility_label("Reply to message")
-                                .on_click(move |_, _, cx| {
-                                    let (tid, reply) = (tid.clone(), reply.clone());
-                                    store.update(cx, |_, cx| {
-                                        cx.emit(crate::store::StoreEvent::ReplyTo {
-                                            thread_id: tid,
-                                            reply,
-                                        });
-                                    });
-                                }),
-                            ),
-                        )
-                    });
+                    let reply_action =
+                        store
+                            .filter(|_| crate::reply::has_reply_content(item))
+                            .map(|store| {
+                                let store = store.clone();
+                                let thread = thread.clone();
+                                let tid = item.thread_id.clone();
+                                let item_id = item.id.clone();
+                                crate::reader::under_pointer(div(), group.clone()).child(
+                                    buttons::glyph(SharedString::from(format!(
+                                        "reply-user-{}",
+                                        item.id
+                                    )))
+                                    .icon(IconName::Undo2)
+                                    .xsmall()
+                                    .tip("Reply")
+                                    .accessibility_label("Reply to message")
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            let reply = {
+                                                let state = thread.read(cx);
+                                                state.model.as_ref().and_then(|model| {
+                                                    let item = model
+                                                        .items
+                                                        .iter()
+                                                        .find(|it| it.id == item_id)?;
+                                                    crate::reply::ReplyRef::from_item(item, "You")
+                                                })
+                                            };
+                                            let Some(reply) = reply else {
+                                                return;
+                                            };
+                                            let tid = tid.clone();
+                                            store.update(cx, |_, cx| {
+                                                cx.emit(crate::store::StoreEvent::ReplyTo {
+                                                    thread_id: tid,
+                                                    reply,
+                                                });
+                                            });
+                                        },
+                                    ),
+                                )
+                            });
                     // Exactly as typed: `#` and `**` stay what they are.
-                    let as_typed = |id: &str, text: &str| {
+                    let as_typed = |id: &str, is_folded: bool, text: &str| {
                         let id = SharedString::from(format!("{id}-{}", item.id));
-                        crate::text::markdown(id, plain_markdown(text)).selectable(true)
+                        crate::text::markdown(id, cached_plain_markdown(&item.id, is_folded, text))
+                            .selectable(true)
                     };
                     // Its own document once find in the conversation has
                     // looked in it (to highlight what it found).
                     let view = match (&fold, state.markdown.get(&item.id)) {
-                        (Some((first, _)), _) if !open => as_typed("user-first", first),
+                        (Some((first, _)), _) if !open => as_typed("user-first", true, first),
                         (_, Some(md)) => crate::text::view(md),
-                        _ => as_typed("user-md", text),
+                        _ => as_typed("user-md", false, text),
                     };
                     let body = reply_text_view(
                         view,
@@ -1130,8 +1249,10 @@ fn render_item_spaced(
             let thread_id = state.model.as_ref().map(|m| m.thread.id.clone());
             match state.markdown.get(&item.id) {
                 Some(md) => {
-                    reply_text_view(crate::text::view(md).stream_fade(true), cwd, thread_id, p)
-                        .into_any_element()
+                    // Render streamed chunks immediately without gpui-kit's 30 Hz
+                    // per-word fade timer, which otherwise repaints the entire
+                    // window continuously during streaming.
+                    reply_text_view(crate::text::view(md), cwd, thread_id, p).into_any_element()
                 }
                 None => reply_text_view(
                     crate::text::markdown(
@@ -1346,10 +1467,9 @@ fn render_now_line(
         return div().into_any_element();
     };
     let (mut verb, mut rest) = state.now_line.fades(cx);
+    let fading = !cx.reduce_motion() && verb.min(rest) < 1.;
     if cx.reduce_motion() {
         (verb, rest) = (1., 1.);
-    } else if verb.min(rest) < 1. {
-        window.request_animation_frame();
     }
     let link = Some(shown.link).filter(|link| {
         let has_room = !crate::theme::is_narrow(window);
@@ -1370,6 +1490,11 @@ fn render_now_line(
         .text_color(p.muted_foreground)
         // (While it waits the pen rests.)
         .child(ink::wave(!shown.is_still, p))
+        // Piggyback on the shared low-rate clock rather than waking at 120 Hz:
+        // when `!shown.is_still`, `ink::wave` already registers on that clock.
+        .when(fading && shown.is_still, |d| {
+            d.child(crate::spinner::stepping(|_| div().into_any_element()))
+        })
         .child(
             h_flex()
                 .min_w_0()
@@ -1560,6 +1685,7 @@ fn render_work_rollup(
         .collect();
     let toggle_key = key.clone();
     let thread = thread.clone();
+    let label = folded_label(&tools);
     let line = h_flex()
         .id(SharedString::from(format!("rollup-{}", key.0)))
         .min_w_0()
@@ -1570,8 +1696,8 @@ fn render_work_rollup(
         .text_color(p.muted_foreground)
         .cursor_pointer()
         .hover(|d| d.text_color(p.foreground))
-        .unfolds(folded_label(&tools), expanded)
-        .child(div().min_w_0().truncate().child(folded_label(&tools)))
+        .unfolds(label.clone(), expanded)
+        .child(div().min_w_0().truncate().child(label))
         .child(chevron(expanded))
         .on_click(move |_, _, cx| {
             let key = toggle_key.clone();
@@ -1725,6 +1851,7 @@ fn render_work_step(
         let open = state.is_expanded(&key, false);
         let toggle_key = key.clone();
         let thread_h = thread.clone();
+        let summary = summarize(&tool_items);
         let pill = h_flex().child(
             h_flex()
                 .id(SharedString::from(format!("group-{key}")))
@@ -1751,9 +1878,9 @@ fn render_work_step(
                 })
                 .cursor_pointer()
                 .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                .unfolds(summarize(&tool_items), open)
+                .unfolds(summary.clone(), open)
                 .child(status_icon(tools_running, tools_failed, false, p))
-                .child(summarize(&tool_items))
+                .child(summary)
                 .child(chevron(open))
                 .on_click(move |_, _, cx| {
                     let key = toggle_key.clone();
@@ -2213,7 +2340,7 @@ fn render_waiting(tasks: &[String], p: &Palette) -> AnyElement {
                 .text_color(p.foreground)
                 .child(what),
         );
-    crate::spinner::looping(std::time::Duration::from_millis(1800), |at| {
+    crate::spinner::looping(web_time::Duration::from_millis(1800), |at| {
         row.opacity(gpui_kit::pulsating_between(0.5, 1.0)(at))
             .into_any_element()
     })
@@ -2436,6 +2563,7 @@ pub(crate) fn render_tool_group(
         let open = state.is_expanded(&key, false);
         let thread_h = thread.clone();
         let toggle_key = key.clone();
+        let summary = summarize(items);
         col = col.child(
             h_flex()
                 .id(SharedString::from(format!("group-{key}")))
@@ -2445,9 +2573,9 @@ pub(crate) fn render_tool_group(
                 .text_color(p.muted_foreground)
                 .cursor_pointer()
                 .hover(|d| d.text_color(p.foreground))
-                .unfolds(summarize(items), open)
+                .unfolds(summary.clone(), open)
                 .child(status_icon(running, false, false, p))
-                .child(summarize(items))
+                .child(summary)
                 .child(chevron(open))
                 .on_click(move |_, _, cx| {
                     let key = toggle_key.clone();
@@ -3028,7 +3156,7 @@ pub(crate) fn agent_avatar(
     let mut avatar = div().relative().flex_none().size(px(size)).child(circle);
     if running {
         // A soft halo that swells and fades behind the dot.
-        let halo = crate::spinner::looping(std::time::Duration::from_millis(1400), move |at| {
+        let halo = crate::spinner::looping(web_time::Duration::from_millis(1400), move |at| {
             let t = gpui_kit::ease_in_out(at);
             let grow = dot_size * 0.9 * t;
             div()
@@ -4511,6 +4639,28 @@ mod tests {
         assert_eq!(plain_markdown("a\n    \nb"), "a\n\nb");
         assert_eq!(plain_markdown("a\n\tb\tc"), format!("a  \n{TAB}b{TAB}c"));
         assert_eq!(plain_markdown("a\r\nb\r\n\r\nc"), "a  \nb\n\nc");
+    }
+
+    #[test]
+    fn plain_markdown_cache_reuses_allocation_invalidates_and_evicts() {
+        let mut cache = PlainMarkdownCache::default();
+        let id = ItemId("u1".into());
+        let first = cache.get_or_build(&id, false, "hello *world*");
+        let second = cache.get_or_build(&id, false, "hello *world*");
+        assert_eq!(first.as_ref(), "hello \\*world\\*");
+        // Identical pointer so TextViewState::set_element_text hits its O(1) fast path.
+        assert_eq!(first.as_ptr(), second.as_ptr());
+        // Folded and changed text invalidate cleanly.
+        let folded_val = cache.get_or_build(&id, true, "hello *world*");
+        assert_ne!(first.as_ptr(), folded_val.as_ptr());
+        let updated = cache.get_or_build(&id, false, "changed #text");
+        assert_eq!(updated.as_ref(), "changed \\#text");
+        // Eviction keeps memory bounded.
+        for i in 0..(MAX_PLAIN_MD_CACHE + 16) {
+            let k = ItemId(format!("u-{i}"));
+            let _ = cache.get_or_build(&k, false, "msg");
+        }
+        assert!(cache.entries.len() <= MAX_PLAIN_MD_CACHE);
     }
 
     /// The numbers and the "…" are those of today's app (`AgentPastedText.folded`).

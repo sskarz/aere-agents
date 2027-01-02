@@ -173,13 +173,15 @@ impl FileViewer {
         let Some(text) = self.current_text(cx) else {
             return;
         };
-        let lang = language_for(&self.rel_path).to_owned();
+        let lang = language_for(&self.rel_path);
         let initial = text.clone();
         let state = cx.new(|cx| {
             let mut s = EditorState::new(window, cx)
-                .language(lang)
                 .line_number(true)
                 .soft_wrap(false);
+            if needs_syntax_highlighting(lang) {
+                s = s.language(lang.to_owned());
+            }
             s.set_value(initial, window, cx);
             s
         });
@@ -444,6 +446,15 @@ impl FileViewer {
                 return;
             }
             let language = language_for(&self.rel_path);
+            if !needs_syntax_highlighting(language) {
+                // Plain text needs no tree-sitter grammar: skip `SyntaxHighlighter::new`
+                // so opening a `.txt`/log file never initializes `LanguageRegistry::singleton()`.
+                let source = plain_editor(&text, window, cx);
+                self.content = Content::Code(source);
+                self.pending = None;
+                cx.notify();
+                return;
+            }
             // Parse before showing, so the file appears already coloured
             // rather than plain and then repainted. The previous content stays
             // up meanwhile.
@@ -511,6 +522,26 @@ impl FileViewer {
             cx.reveal_path(std::path::Path::new(path));
         }
     }
+}
+
+/// Whether `language` needs a syntax grammar loaded (`"text"` and empty stay plain).
+pub(crate) fn needs_syntax_highlighting(language: &str) -> bool {
+    !language.is_empty() && language != "text"
+}
+
+fn plain_editor(
+    text: &str,
+    window: &mut Window,
+    cx: &mut Context<FileViewer>,
+) -> Entity<EditorState> {
+    let text = text.to_owned();
+    cx.new(|cx| {
+        let mut state = EditorState::new(window, cx)
+            .line_number(true)
+            .soft_wrap(false);
+        state.set_value(text, window, cx);
+        state
+    })
 }
 
 fn code_editor(
@@ -1164,5 +1195,8 @@ mod tests {
         assert!(is_html(&extension("nested/page.HTM")));
         assert!(!is_html(&extension("notes.md")));
         assert!(!is_html(&extension("data.xml")));
+        assert!(needs_syntax_highlighting(language_for("src/main.rs")));
+        assert!(!needs_syntax_highlighting(language_for("notes.unknown")));
+        assert!(!needs_syntax_highlighting(""));
     }
 }
