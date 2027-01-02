@@ -10,7 +10,7 @@
 //! through `kAELaunchedAsLogInItem`). Elsewhere this is quietly a no-op.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 mod platform;
 
@@ -37,12 +37,21 @@ impl Whose {
     }
 }
 
+/// An entry moved aside to be verified, kept in the marker so a later call
+/// can put it back if restoring it failed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Moved {
+    original: PathBuf,
+    aside: PathBuf,
+}
+
 /// What was recorded about the entry: whose it is, and for Aere's own the
-/// token that identifies the exact entry it made.
+/// token that identifies the exact entry it made (and any entry moved aside
+/// for recovery).
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Marker {
     Person,
-    Aere { token: String },
+    Aere { token: String, moved: Option<Moved> },
 }
 
 impl Marker {
@@ -57,9 +66,20 @@ impl Marker {
         let mut lines = text.lines();
         match lines.next()?.trim() {
             "person" => Some(Self::Person),
-            "aere" => Some(Self::Aere {
-                token: lines.next().map(str::trim).unwrap_or("").to_owned(),
-            }),
+            "aere" => {
+                let token = lines.next().map(str::trim).unwrap_or("").to_owned();
+                let mut moved = None;
+                for line in lines {
+                    let Some(rest) = line.trim().strip_prefix("moved=") else {
+                        continue;
+                    };
+                    let mut parts = rest.splitn(2, ':');
+                    let original = parts.next().and_then(path_from_hex)?;
+                    let aside = parts.next().and_then(path_from_hex)?;
+                    moved = Some(Moved { original, aside });
+                }
+                Some(Self::Aere { token, moved })
+            }
             _ => None,
         }
     }
@@ -67,9 +87,52 @@ impl Marker {
     fn text(&self) -> String {
         match self {
             Self::Person => "person\n".into(),
-            Self::Aere { token } => format!("aere\n{token}\n"),
+            Self::Aere { token, moved } => {
+                let mut out = format!("aere\n{token}\n");
+                if let Some(moved) = moved {
+                    out.push_str(&format!(
+                        "moved={}:{}\n",
+                        hex_encode(moved.original.to_string_lossy().as_bytes()),
+                        hex_encode(moved.aside.to_string_lossy().as_bytes())
+                    ));
+                }
+                out
+            }
         }
     }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes.iter().copied() {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let digit = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    };
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks(2) {
+        out.push((digit(pair[0])? << 4) | digit(pair[1])?);
+    }
+    Some(out)
+}
+
+fn path_from_hex(text: &str) -> Option<PathBuf> {
+    let bytes = hex_decode(text)?;
+    Some(PathBuf::from(String::from_utf8(bytes).ok()?))
 }
 
 /// Whether an entry is there (enabled, or waiting for the person's approval).
@@ -103,9 +166,9 @@ pub trait Service {
     /// that it is absent.
     fn presence(&self) -> io::Result<Presence>;
     /// Installs Aere's entry without replacing one that is already there.
-    fn turn_on(&self) -> io::Result<Installed>;
+    fn turn_on(&self, state_file: &Path) -> io::Result<Installed>;
     /// Removes the entry only if `token` still identifies it.
-    fn turn_off(&self, token: &str) -> io::Result<Removal>;
+    fn turn_off(&self, token: &str, state_file: &Path) -> io::Result<Removal>;
 }
 
 /// Whether start-at-login should be registered for the current settings.
@@ -148,25 +211,130 @@ fn remove_marker(state_file: &Path) {
     }
 }
 
+fn restore_moved(moved: &Moved) -> io::Result<()> {
+    let meta = match std::fs::symlink_metadata(&moved.aside) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_dir() {
+        if std::fs::symlink_metadata(&moved.original).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the original login item path is occupied",
+            ));
+        }
+        return std::fs::rename(&moved.aside, &moved.original);
+    }
+    match std::fs::hard_link(&moved.aside, &moved.original) {
+        Ok(()) => match std::fs::remove_file(&moved.aside) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        },
+        Err(err) => {
+            if std::fs::symlink_metadata(&moved.original).is_ok() {
+                return Err(err);
+            }
+            std::fs::rename(&moved.aside, &moved.original)
+        }
+    }
+}
+
+/// Puts a moved entry back at its original path without overwriting a newer
+/// one there.
+#[cfg(any(all(target_os = "macos", not(test)), target_os = "linux"))]
+pub(crate) fn restore_moved_paths(original: &Path, aside: &Path) -> io::Result<()> {
+    restore_moved(&Moved {
+        original: original.to_path_buf(),
+        aside: aside.to_path_buf(),
+    })
+}
+
+/// Records an entry about to be moved aside, before it is touched.
+#[cfg(any(all(target_os = "macos", not(test)), target_os = "linux"))]
+pub(crate) fn record_moved(
+    state_file: &Path,
+    token: &str,
+    original: &Path,
+    aside: &Path,
+) -> io::Result<()> {
+    let marker = Marker::Aere {
+        token: token.to_owned(),
+        moved: Some(Moved {
+            original: original.to_path_buf(),
+            aside: aside.to_path_buf(),
+        }),
+    };
+    if save_marker(state_file, &marker) {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "login item recovery state couldn't be saved",
+        ))
+    }
+}
+
+/// Clears a recorded move once the entry was removed or put back.
+#[cfg(any(all(target_os = "macos", not(test)), target_os = "linux"))]
+pub(crate) fn clear_moved(state_file: &Path, token: &str) {
+    let Some(marker) = marker_at(state_file) else {
+        return;
+    };
+    if let Marker::Aere { token: saved, .. } = marker
+        && saved == token
+    {
+        let _ = save_marker(
+            state_file,
+            &Marker::Aere {
+                token: saved,
+                moved: None,
+            },
+        );
+    }
+}
+
+fn restores_pending(state_file: &Path, marker: &mut Option<Marker>) -> bool {
+    let Some(Marker::Aere {
+        token,
+        moved: Some(moved),
+    }) = marker.as_ref()
+    else {
+        return true;
+    };
+    let (token, moved) = (token.clone(), moved.clone());
+    if let Err(err) = restore_moved(&moved) {
+        tracing::debug!(%err, "a moved login item couldn't be put back yet");
+        return false;
+    }
+    let updated = Marker::Aere { token, moved: None };
+    *marker = Some(updated.clone());
+    save_marker(state_file, &updated)
+}
+
 /// Follows the wanted state, returning false if the service refused.
 pub fn follow(wanted: bool, state_file: &Path, service: &dyn Service) -> bool {
-    let marker = marker_at(state_file);
+    let mut marker = marker_at(state_file);
+    if !restores_pending(state_file, &mut marker) {
+        return false;
+    }
     if wanted {
         if marker.is_some() {
             return true;
         }
         return match service.presence() {
             Ok(Presence::Present) => save_marker(state_file, &Marker::Person),
-            Ok(Presence::Absent) => match service.turn_on() {
+            Ok(Presence::Absent) => match service.turn_on(state_file) {
                 Ok(Installed::AlreadyThere) => save_marker(state_file, &Marker::Person),
                 Ok(Installed::Created(token)) => {
                     let marker = Marker::Aere {
                         token: token.clone(),
+                        moved: None,
                     };
                     if save_marker(state_file, &marker) {
                         true
                     } else {
-                        match service.turn_off(&token) {
+                        match service.turn_off(&token, state_file) {
                             Ok(_) => {}
                             Err(err) => {
                                 tracing::warn!(%err, "login item couldn't be turned back off")
@@ -194,7 +362,7 @@ pub fn follow(wanted: bool, state_file: &Path, service: &dyn Service) -> bool {
             remove_marker(state_file);
             true
         }
-        Marker::Aere { token } => match service.turn_off(&token) {
+        Marker::Aere { token, .. } => match service.turn_off(&token, state_file) {
             Ok(Removal::Removed | Removal::AlreadyGone | Removal::NotOurs) => {
                 remove_marker(state_file);
                 true
@@ -257,7 +425,7 @@ mod tests {
             })
         }
 
-        fn turn_on(&self) -> io::Result<Installed> {
+        fn turn_on(&self, _state_file: &Path) -> io::Result<Installed> {
             self.calls.borrow_mut().push("on".into());
             if *self.turn_on_fails.borrow() {
                 return Err(io::Error::other("refused"));
@@ -277,7 +445,7 @@ mod tests {
             Ok(Installed::Created(token))
         }
 
-        fn turn_off(&self, token: &str) -> io::Result<Removal> {
+        fn turn_off(&self, token: &str, _state_file: &Path) -> io::Result<Removal> {
             self.calls.borrow_mut().push("off".into());
             if *self.turn_off_fails.borrow() {
                 return Err(io::Error::other("refused"));
@@ -410,6 +578,47 @@ mod tests {
         assert!(!follow(true, &file, &fake));
         assert_eq!(*fake.calls.borrow(), ["presence", "on", "off"]);
         assert!(fake.entry.borrow().is_none());
+    }
+
+    #[test]
+    fn a_moved_entry_recorded_in_the_marker_is_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_file(dir.path());
+        let original = dir.path().join("entry");
+        let aside = dir.path().join(".entry.aere-test");
+        std::fs::write(&aside, b"foreign").unwrap();
+        let moved = Moved {
+            original: original.clone(),
+            aside: aside.clone(),
+        };
+        let token = "v2:0:0:abc";
+        assert!(save_marker(
+            &state,
+            &Marker::Aere {
+                token: token.into(),
+                moved: Some(moved.clone()),
+            }
+        ));
+        assert!(matches!(
+            marker_at(&state),
+            Some(Marker::Aere { moved: Some(found), .. }) if found == moved
+        ));
+        // While the original name is occupied, nothing is overwritten.
+        std::fs::write(&original, b"newer").unwrap();
+        let fake = Fake::new();
+        assert!(!follow(false, &state, &fake));
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "newer");
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "foreign");
+        assert!(matches!(
+            marker_at(&state),
+            Some(Marker::Aere { moved: Some(_), .. })
+        ));
+        // Once it is free again, the marker puts the moved entry back.
+        std::fs::remove_file(&original).unwrap();
+        assert!(follow(false, &state, &fake));
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "foreign");
+        assert!(!aside.exists());
+        assert!(marker_at(&state).is_none());
     }
 
     #[test]

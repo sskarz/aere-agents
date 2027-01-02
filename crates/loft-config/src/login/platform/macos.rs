@@ -7,8 +7,11 @@
     reason = "SMAppService legacy cleanup has no safe wrapper among our dependencies"
 )]
 
-use super::{hex_encode, install_id};
-use crate::login::{BACKGROUND_ARG, Installed, Presence, Removal, Service};
+use super::install_id;
+use crate::login::{
+    BACKGROUND_ARG, Installed, Presence, Removal, Service, clear_moved, hex_encode, record_moved,
+    restore_moved_paths,
+};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool};
 use objc2::{class, msg_send};
@@ -94,34 +97,20 @@ fn plist_for(exe: &Path, nonce: &str) -> io::Result<String> {
     ))
 }
 
-fn move_aside(path: &Path) -> io::Result<Option<PathBuf>> {
+fn new_aside(path: &Path) -> io::Result<PathBuf> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("login-item");
-    for _ in 0..4 {
+    for _ in 0..8 {
         let aside = path.with_file_name(format!(".{name}.aere-{}", install_id()));
-        if std::fs::symlink_metadata(&aside).is_ok() {
-            continue;
-        }
-        match std::fs::rename(path, &aside) {
-            Ok(()) => return Ok(Some(aside)),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err),
+        if std::fs::symlink_metadata(&aside).is_err() {
+            return Ok(aside);
         }
     }
     Err(io::Error::other(
         "couldn't reserve a temporary name for the login item",
     ))
-}
-
-fn restore_aside(aside: &Path, path: &Path) -> io::Result<()> {
-    std::fs::hard_link(aside, path)?;
-    match std::fs::remove_file(aside) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    }
 }
 
 fn read_regular(path: &Path) -> io::Result<Option<(Metadata, Vec<u8>)>> {
@@ -147,7 +136,12 @@ fn read_regular(path: &Path) -> io::Result<Option<(Metadata, Vec<u8>)>> {
     Ok(Some((meta, bytes)))
 }
 
-fn remove_owned(path: &Path, verify: impl Fn(&Metadata, &[u8]) -> bool) -> io::Result<Removal> {
+fn remove_owned(
+    state_file: &Path,
+    token: &str,
+    path: &Path,
+    verify: impl Fn(&Metadata, &[u8]) -> bool,
+) -> io::Result<Removal> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if !meta.file_type().is_file() => return Ok(Removal::NotOurs),
         Ok(_) => {}
@@ -159,31 +153,50 @@ fn remove_owned(path: &Path, verify: impl Fn(&Metadata, &[u8]) -> bool) -> io::R
         Some(_) => return Ok(Removal::NotOurs),
         None => return Ok(Removal::AlreadyGone),
     }
-    let Some(aside) = move_aside(path)? else {
-        return Ok(Removal::AlreadyGone);
-    };
+    let aside = new_aside(path)?;
+    record_moved(state_file, token, path, &aside)?;
+    match std::fs::rename(path, &aside) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            clear_moved(state_file, token);
+            return Ok(Removal::AlreadyGone);
+        }
+        Err(err) => {
+            clear_moved(state_file, token);
+            return Err(err);
+        }
+    }
     let ours = match read_regular(&aside) {
         Ok(Some((meta, bytes))) => verify(&meta, &bytes),
         Ok(None) => false,
         Err(err) => {
-            restore_aside(&aside, path)?;
+            if restore_moved_paths(path, &aside).is_ok() {
+                clear_moved(state_file, token);
+            }
             return Err(err);
         }
     };
     if !ours {
-        return match restore_aside(&aside, path) {
-            Ok(()) => Ok(Removal::NotOurs),
+        return match restore_moved_paths(path, &aside) {
+            Ok(()) => {
+                clear_moved(state_file, token);
+                Ok(Removal::NotOurs)
+            }
             Err(err) => Err(io::Error::new(
                 err.kind(),
                 format!("a foreign login item couldn't be put back: {err}"),
             )),
         };
     }
-    match std::fs::remove_file(&aside) {
+    let removal = match std::fs::remove_file(&aside) {
         Ok(()) => Ok(Removal::Removed),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Removal::AlreadyGone),
         Err(err) => Err(err),
+    };
+    if removal.is_ok() {
+        clear_moved(state_file, token);
     }
+    removal
 }
 
 fn main_service() -> io::Result<Retained<AnyObject>> {
@@ -245,7 +258,7 @@ impl Service for System {
         legacy_presence()
     }
 
-    fn turn_on(&self) -> io::Result<Installed> {
+    fn turn_on(&self, state_file: &Path) -> io::Result<Installed> {
         if self.presence()? == Presence::Present {
             return Ok(Installed::AlreadyThere);
         }
@@ -266,24 +279,23 @@ impl Service for System {
         };
         let meta = handle.metadata()?;
         let (device, inode) = (meta.dev(), meta.ino());
+        let token = format!("agent-v2:{device}:{inode}:{nonce}");
         let written = handle
             .write_all(contents.as_bytes())
             .and_then(|()| handle.sync_all());
         drop(handle);
         if let Err(err) = written {
-            if let Err(cleanup) =
-                remove_owned(&file, |meta, _| meta.dev() == device && meta.ino() == inode)
-            {
+            if let Err(cleanup) = remove_owned(state_file, &token, &file, |meta, _| {
+                meta.dev() == device && meta.ino() == inode
+            }) {
                 tracing::debug!(%cleanup, "failed login item wasn't removed");
             }
             return Err(err);
         }
-        Ok(Installed::Created(format!(
-            "agent-v2:{device}:{inode}:{nonce}"
-        )))
+        Ok(Installed::Created(token))
     }
 
-    fn turn_off(&self, token: &str) -> io::Result<Removal> {
+    fn turn_off(&self, token: &str, state_file: &Path) -> io::Result<Removal> {
         if token.is_empty() || token == LEGACY_TOKEN {
             return legacy_turn_off();
         }
@@ -312,7 +324,7 @@ impl Service for System {
         }
         let file = plist_path(nonce)?;
         let expected = plist_for(&std::env::current_exe()?, nonce)?;
-        remove_owned(&file, |meta, bytes| {
+        remove_owned(state_file, token, &file, |meta, bytes| {
             meta.dev() == device && meta.ino() == inode && bytes == expected.as_bytes()
         })
     }

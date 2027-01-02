@@ -1,22 +1,6 @@
 // Changed for Aere Agents: new here.
 //! The computer's own login item service.
 
-/// Hex of `bytes`, for ownership tokens kept in the marker file.
-#[cfg(any(
-    all(target_os = "macos", not(test)),
-    target_os = "linux",
-    target_os = "windows"
-))]
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes.iter().copied() {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
-}
-
 /// A fresh id for one installed entry, so a replacement can't share its name
 /// or nonce.
 #[cfg(any(
@@ -53,8 +37,11 @@ mod macos;
 
 #[cfg(target_os = "linux")]
 mod system {
-    use super::{hex_encode, install_id};
-    use crate::login::{BACKGROUND_ARG, Installed, Presence, Removal, Service};
+    use super::install_id;
+    use crate::login::{
+        BACKGROUND_ARG, Installed, Presence, Removal, Service, clear_moved, hex_encode,
+        record_moved, restore_moved_paths,
+    };
     use std::fs::{Metadata, OpenOptions};
     use std::io::{self, Read as _, Write as _};
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
@@ -134,34 +121,20 @@ mod system {
         (!nonce.is_empty()).then_some((device, inode, nonce))
     }
 
-    fn move_aside(path: &Path) -> io::Result<Option<PathBuf>> {
+    fn new_aside(path: &Path) -> io::Result<PathBuf> {
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or(FILE_NAME);
-        for _ in 0..4 {
+        for _ in 0..8 {
             let aside = path.with_file_name(format!(".{name}.aere-{}", install_id()));
-            if std::fs::symlink_metadata(&aside).is_ok() {
-                continue;
-            }
-            match std::fs::rename(path, &aside) {
-                Ok(()) => return Ok(Some(aside)),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(err) => return Err(err),
+            if std::fs::symlink_metadata(&aside).is_err() {
+                return Ok(aside);
             }
         }
         Err(io::Error::other(
             "couldn't reserve a temporary name for the login item",
         ))
-    }
-
-    fn restore_aside(aside: &Path, path: &Path) -> io::Result<()> {
-        std::fs::hard_link(aside, path)?;
-        match std::fs::remove_file(aside) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err),
-        }
     }
 
     fn read_regular(path: &Path) -> io::Result<Option<(Metadata, Vec<u8>)>> {
@@ -189,9 +162,15 @@ mod system {
     }
 
     /// Moves the entry aside, verifies it is still the one whose identity and
-    /// contents are expected, and only then deletes it. A replacement is put
-    /// back where it was.
-    fn remove_owned(path: &Path, verify: impl Fn(&Metadata, &[u8]) -> bool) -> io::Result<Removal> {
+    /// contents are expected, and only then deletes it. The moved path is
+    /// recorded in the marker before the move, so a foreign entry that raced
+    /// in can always be found and put back.
+    fn remove_owned(
+        state_file: &Path,
+        token: &str,
+        path: &Path,
+        verify: impl Fn(&Metadata, &[u8]) -> bool,
+    ) -> io::Result<Removal> {
         // Check the path without moving it first: foreign directories,
         // symlinks and non-regular files are never displaced.
         match std::fs::symlink_metadata(path) {
@@ -205,33 +184,52 @@ mod system {
             Some(_) => return Ok(Removal::NotOurs),
             None => return Ok(Removal::AlreadyGone),
         }
-        let Some(aside) = move_aside(path)? else {
-            return Ok(Removal::AlreadyGone);
-        };
+        let aside = new_aside(path)?;
+        record_moved(state_file, token, path, &aside)?;
+        match std::fs::rename(path, &aside) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                clear_moved(state_file, token);
+                return Ok(Removal::AlreadyGone);
+            }
+            Err(err) => {
+                clear_moved(state_file, token);
+                return Err(err);
+            }
+        }
         let ours = match read_regular(&aside) {
             Ok(Some((meta, bytes))) => verify(&meta, &bytes),
             Ok(None) => false,
             Err(err) => {
-                restore_aside(&aside, path)?;
+                if restore_moved_paths(path, &aside).is_ok() {
+                    clear_moved(state_file, token);
+                }
                 return Err(err);
             }
         };
         if !ours {
             // A foreign entry raced in between the check and the move: put it
-            // back, and report an error (never success) if it can't be.
-            return match restore_aside(&aside, path) {
-                Ok(()) => Ok(Removal::NotOurs),
+            // back (or leave it recorded in the marker for a later retry).
+            return match restore_moved_paths(path, &aside) {
+                Ok(()) => {
+                    clear_moved(state_file, token);
+                    Ok(Removal::NotOurs)
+                }
                 Err(err) => Err(io::Error::new(
                     err.kind(),
                     format!("a foreign login item couldn't be put back: {err}"),
                 )),
             };
         }
-        match std::fs::remove_file(&aside) {
+        let removal = match std::fs::remove_file(&aside) {
             Ok(()) => Ok(Removal::Removed),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Removal::AlreadyGone),
             Err(err) => Err(err),
+        };
+        if removal.is_ok() {
+            clear_moved(state_file, token);
         }
+        removal
     }
 
     impl Service for System {
@@ -244,7 +242,7 @@ mod system {
             }
         }
 
-        fn turn_on(&self) -> io::Result<Installed> {
+        fn turn_on(&self, state_file: &Path) -> io::Result<Installed> {
             let file = autostart_file()?;
             let exe = std::env::current_exe()?;
             let nonce = install_id();
@@ -265,22 +263,23 @@ mod system {
             };
             let meta = handle.metadata()?;
             let (device, inode) = (meta.dev(), meta.ino());
+            let token = format!("v2:{device}:{inode}:{nonce}");
             let written = handle
                 .write_all(entry.as_bytes())
                 .and_then(|()| handle.sync_all());
             drop(handle);
             if let Err(err) = written {
-                if let Err(cleanup) =
-                    remove_owned(&file, |meta, _| meta.dev() == device && meta.ino() == inode)
-                {
+                if let Err(cleanup) = remove_owned(state_file, &token, &file, |meta, _| {
+                    meta.dev() == device && meta.ino() == inode
+                }) {
                     tracing::debug!(%cleanup, "failed login item wasn't removed");
                 }
                 return Err(err);
             }
-            Ok(Installed::Created(format!("v2:{device}:{inode}:{nonce}")))
+            Ok(Installed::Created(token))
         }
 
-        fn turn_off(&self, token: &str) -> io::Result<Removal> {
+        fn turn_off(&self, token: &str, state_file: &Path) -> io::Result<Removal> {
             let file = autostart_file()?;
             let exe = std::env::current_exe()?;
             if !token.starts_with("v2:") {
@@ -289,13 +288,15 @@ mod system {
                 if !is_legacy_ours {
                     return Ok(Removal::NotOurs);
                 }
-                return remove_owned(&file, |_, bytes| bytes == legacy.as_bytes());
+                return remove_owned(state_file, token, &file, |_, bytes| {
+                    bytes == legacy.as_bytes()
+                });
             }
             let Some((device, inode, nonce)) = parse_token(token) else {
                 return Ok(Removal::NotOurs);
             };
             let expected = entry_for(&exe, Some(nonce))?;
-            remove_owned(&file, |meta, bytes| {
+            remove_owned(state_file, token, &file, |meta, bytes| {
                 meta.dev() == device && meta.ino() == inode && bytes == expected.as_bytes()
             })
         }
@@ -309,8 +310,8 @@ mod system {
         reason = "the Win32 registry API has no safe wrapper among our dependencies"
     )]
 
-    use super::{hex_encode, install_id};
-    use crate::login::{BACKGROUND_ARG, Installed, Presence, Removal, Service};
+    use super::install_id;
+    use crate::login::{BACKGROUND_ARG, Installed, Presence, Removal, Service, hex_encode};
     use std::io;
     use std::os::windows::ffi::OsStrExt as _;
     use std::ptr;
@@ -555,7 +556,7 @@ mod system {
             })
         }
 
-        fn turn_on(&self) -> io::Result<Installed> {
+        fn turn_on(&self, _state_file: &std::path::Path) -> io::Result<Installed> {
             let access = KEY_READ | KEY_SET_VALUE;
             let key = match open(access)? {
                 Some(key) => key,
@@ -588,7 +589,7 @@ mod system {
             )))
         }
 
-        fn turn_off(&self, expected: &str) -> io::Result<Removal> {
+        fn turn_off(&self, expected: &str, _state_file: &std::path::Path) -> io::Result<Removal> {
             let transaction = Transaction::begin()?;
             let removal = (|| {
                 let Some(key) = open_transacted(KEY_READ | KEY_SET_VALUE, &transaction)? else {
@@ -644,11 +645,11 @@ mod system {
             Ok(Presence::Absent)
         }
 
-        fn turn_on(&self) -> io::Result<Installed> {
+        fn turn_on(&self, _state_file: &std::path::Path) -> io::Result<Installed> {
             Ok(Installed::AlreadyThere)
         }
 
-        fn turn_off(&self, _token: &str) -> io::Result<Removal> {
+        fn turn_off(&self, _token: &str, _state_file: &std::path::Path) -> io::Result<Removal> {
             Ok(Removal::AlreadyGone)
         }
     }
