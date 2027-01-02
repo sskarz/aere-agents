@@ -252,6 +252,17 @@ impl CueView {
         cx.notify();
     }
 
+    /// Cancels any armed wake timer on handoff so no onboarding wake lingers.
+    pub(crate) fn clear_wake(&mut self) {
+        self.wake = None;
+    }
+
+    /// Whether a wake timer is currently armed (tests only).
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn has_wake(&self) -> bool {
+        self.wake.is_some()
+    }
+
     /// His place, his clock and his picture, for this frame. Where he can be pressed.
     fn prepare(
         &mut self,

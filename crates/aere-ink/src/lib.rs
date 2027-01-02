@@ -5,8 +5,13 @@
 //! long as the window lives. The pieces here are small drawings that are made once and then only placed: turned over for the other corners, and
 //! stretched along their length, where stretching doesn't show. However large a box is, it takes the same few pieces.
 
+mod onboarding;
 mod stamps;
 
+pub use onboarding::{
+    POCKET_EMPTY, POCKET_FILL, POCKET_PICKED, RING_CHOSEN, RING_FILL, RING_PENDING, RING_READY,
+    RingLook, onboarding_pocket, onboarding_ring,
+};
 pub use stamps::{SHAPES, picked_loop, stamp_card, stamp_cover, stamp_lines, stamp_place};
 
 /// The family of [`TITLE_FONT_FILE`], for titles only (bold italic is all there is of it).

@@ -368,12 +368,17 @@ impl AgentCard {
 
     /// Once a way to sign in was picked and its page is known. (The agents that are signed in to by their own program have that open it.)
     fn opens_page(&mut self, cx: &mut Context<Self>) {
+        let step = self.store.read(cx).agent_step(&self.agent).cloned();
+        if !matches!(step, Some(AgentStep::SigningIn { .. })) {
+            // The next one has a page and a code of its own.
+            (self.opened, self.code) = (false, None);
+        }
         if !self.picked {
             return;
         }
-        let page = match self.store.read(cx).agent_step(&self.agent) {
+        let page = match step {
             Some(AgentStep::Choosing { .. } | AgentStep::SigningIn { page: None, .. }) => return,
-            Some(AgentStep::SigningIn { page, .. }) => page.clone(),
+            Some(AgentStep::SigningIn { page, .. }) => page,
             _ => None,
         };
         self.picked = false;
@@ -776,6 +781,18 @@ pub(crate) fn bar(share: f32, p: &Palette) -> impl IntoElement + use<> {
 
 /// Comes in under what is there already, instead of popping up.
 pub(crate) fn opens(id: impl Into<SharedString>, content: AnyElement) -> AnyElement {
+    opens_with(id, false, content)
+}
+
+/// Same as [`opens`], passing `content` straight through under Reduce Motion.
+pub(crate) fn opens_with(
+    id: impl Into<SharedString>,
+    reduced: bool,
+    content: AnyElement,
+) -> AnyElement {
+    if reduced {
+        return content;
+    }
     div()
         .w_full()
         .overflow_hidden()
@@ -794,10 +811,6 @@ impl Render for AgentCard {
         let store = self.store.read(cx);
         let status = store.harness_status.get(&self.agent).cloned();
         let step = store.agent_step(&self.agent).cloned();
-        if !matches!(step, Some(AgentStep::SigningIn { .. })) {
-            // The next one has a page and a code of its own.
-            (self.opened, self.code) = (false, None);
-        }
         if self.in_settings {
             return self.row_in_settings(status.as_ref(), step.as_ref(), &p, window, cx);
         }
@@ -823,7 +836,11 @@ impl Render for AgentCard {
             )
             .children(below.map(|(what, below)| {
                 let below = div().pl(px(32.)).pb_3().child(below);
-                opens(self.id(what), below.into_any_element())
+                opens_with(
+                    self.id(what),
+                    crate::theme::reduce_motion(cx),
+                    below.into_any_element(),
+                )
             }))
             .into_any_element()
     }
