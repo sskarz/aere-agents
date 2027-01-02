@@ -508,15 +508,8 @@ impl Core {
             };
             let env = agent_env(&base_env, &hcfg);
             let has_key = self.keys.signs_in(&harness, &env);
-            let probed = id.clone();
-            let auth =
-                tokio::task::spawn_blocking(move || probe_harness_auth(&probed, &binary, &env));
-            let auth = tokio::time::timeout_at(until, auth).await;
-            let signed_in = auth
-                .ok()
-                .and_then(Result::ok)
-                .flatten()
-                .map(|a| a.signed_in || has_key);
+            let auth = tokio::time::timeout_at(until, probe_harness_auth(id, &binary, &env)).await;
+            let signed_in = auth.ok().flatten().map(|a| a.signed_in || has_key);
             if signed_in == Some(false) {
                 continue;
             }

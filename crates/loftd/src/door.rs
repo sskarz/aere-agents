@@ -49,30 +49,25 @@ const MACHINES_PAUSE: std::time::Duration = std::time::Duration::from_millis(250
 pub(crate) struct Doorway {
     inner: Arc<std::sync::OnceLock<Result<Arc<Door>, Arc<str>>>>,
     ready: tokio::sync::watch::Receiver<bool>,
-    done: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
 }
 
 /// One-shot writer half for [`Doorway`].
 pub(crate) struct DoorwaySlot {
     inner: Arc<std::sync::OnceLock<Result<Arc<Door>, Arc<str>>>>,
     ready: tokio::sync::watch::Sender<bool>,
-    done: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
 }
 
 pub(crate) fn pending() -> (Doorway, DoorwaySlot) {
     let inner = Arc::new(std::sync::OnceLock::new());
     let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
-    let done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     (
         Doorway {
             inner: inner.clone(),
             ready: ready_rx,
-            done: done.clone(),
         },
         DoorwaySlot {
             inner,
             ready: ready_tx,
-            done,
         },
     )
 }
@@ -80,43 +75,18 @@ pub(crate) fn pending() -> (Doorway, DoorwaySlot) {
 impl DoorwaySlot {
     pub(crate) fn resolve(self, value: Result<Arc<Door>, Arc<str>>) {
         let _ = self.inner.set(value);
-        // Drop notifies both `ready` and `done`.
+        // Drop notifies `ready`.
     }
 }
 
 impl Drop for DoorwaySlot {
     fn drop(&mut self) {
         let _ = self.ready.send(true);
-        let (lock, cv) = &*self.done;
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        cv.notify_all();
     }
 }
 
 impl Doorway {
     pub(crate) fn get(&self) -> Option<&Result<Arc<Door>, Arc<str>>> {
-        self.inner.get()
-    }
-
-    pub(crate) fn get_or_wait_blocking(
-        &self,
-        timeout: Duration,
-    ) -> Option<&Result<Arc<Door>, Arc<str>>> {
-        if let Some(value) = self.inner.get() {
-            return Some(value);
-        }
-        let wait = || {
-            let (lock, cv) = &*self.done;
-            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = cv.wait_timeout_while(guard, timeout, |done| !*done);
-        };
-        if tokio::runtime::Handle::try_current()
-            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-        {
-            tokio::task::block_in_place(wait);
-        } else {
-            wait();
-        }
         self.inner.get()
     }
 
@@ -236,17 +206,14 @@ pub(crate) async fn open(
     Ok(door)
 }
 
-/// For the app's requests about it. Waits briefly if cold startup is still
-/// finishing `door::open` so direct requests never fail with a transient error.
-pub(crate) fn of(hub: &Hub) -> Result<&Door, ErrorBody> {
-    match hub.door.get_or_wait_blocking(Duration::from_secs(5)) {
-        Some(Ok(door)) => Ok(door),
-        Some(Err(why)) => Err(ErrorBody::new(ErrorCode::Unsupported, &**why)),
-        None => Err(ErrorBody::new(
-            ErrorCode::Conflict,
-            "Other machines are still starting up.",
-        )),
-    }
+/// For the app's requests about it. Awaits `door::open` asynchronously if cold
+/// startup is still finishing so direct requests never block an executor thread
+/// or fail transiently with `Conflict`.
+pub(crate) async fn of(hub: &Hub) -> Result<Arc<Door>, ErrorBody> {
+    hub.door
+        .wait()
+        .await
+        .map_err(|why| ErrorBody::new(ErrorCode::Unsupported, &*why))
 }
 
 pub(crate) fn unsaved(why: aere_door::Unsaved) -> ErrorBody {

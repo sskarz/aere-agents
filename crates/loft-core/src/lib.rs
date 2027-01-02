@@ -787,7 +787,7 @@ impl Core {
         let file = opts.paths.as_ref();
         let file = file.map(|p| p.private_dir().join("sign-ins.json"));
         let sign_ins_afar = sign_ins_afar::SignInsAfar::new(file);
-        let cli_probes_file = (!cli_probe::has_custom_test_shell())
+        let cli_probes_file = (opts.env_ready.is_some() && !cli_probe::has_custom_shell(&opts.env))
             .then(|| opts.paths.as_ref())
             .flatten()
             .map(|p| p.private_dir().join("cli-probes.json"));
@@ -1533,23 +1533,17 @@ impl Core {
                 };
                 // Auth is never disk-cached so external sign-in/out is always
                 // revalidated live. Only acquire the CLI semaphore for harnesses
-                // whose auth check may spawn a subprocess (and bind the permit
-                // inside the bounded `spawn_blocking` worker).
-                let id = harness.as_str().to_owned();
-                let auth_permit = if matches!(id.as_str(), HarnessId::OPENCODE | HarnessId::COPILOT)
-                {
-                    None
-                } else {
-                    self.cli_probes.acquire().await
-                };
-                let path_for_auth = path.clone();
-                let env_for_auth = env.clone();
-                let mut auth = tokio::task::spawn_blocking(move || {
-                    let _permit = auth_permit;
-                    probe_harness_auth(&id, &path_for_auth, &env_for_auth)
-                })
-                .await
-                .map_err(internal)?;
+                // whose auth check may spawn a subprocess; `probe_harness_auth`
+                // uses `output_within` so timeout or cancellation kills the
+                // process group before `auth_permit` drops.
+                let auth_permit =
+                    if matches!(harness.as_str(), HarnessId::OPENCODE | HarnessId::COPILOT) {
+                        None
+                    } else {
+                        self.cli_probes.acquire().await
+                    };
+                let mut auth = probe_harness_auth(harness.as_str(), &path, &env).await;
+                drop(auth_permit);
                 // Upstream release check runs outside the CLI semaphore and consults
                 // the 6-hour disk cache so warm starts make zero network requests.
                 let update = if let (Some(installed), Some(fetch)) =
@@ -5143,42 +5137,30 @@ pub(crate) fn in_no_project(
     }
 }
 
-/// Run a fast, non-interactive CLI status command with a short timeout.
-fn quick_cli_output(
+/// Run a fast, non-interactive CLI status command with a bounded deadline
+/// covering both child exit and stdout/stderr pipe drain, terminating the
+/// entire process group on timeout or cancellation.
+async fn quick_cli_output(
     binary: &std::path::Path,
     args: &[&str],
     env: &std::collections::HashMap<String, String>,
 ) -> Option<std::process::Output> {
-    let mut cmd = std::process::Command::new(binary);
+    let mut cmd = tokio::process::Command::new(binary);
     cmd.args(args)
         .env_clear()
         .envs(env.iter())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    in_no_project(&mut cmd, env);
-    let mut child = cmd.spawn().ok()?;
+        .stdin(std::process::Stdio::null());
+    in_no_project(cmd.as_std_mut(), env);
     // (In a test the machine may be busy with all the others.)
-    let within = if cfg!(test) { 60 } else { 2 };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(within);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().ok(),
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            Err(_) => return None,
-        }
-    }
+    let within = Duration::from_secs(if cfg!(test) { 60 } else { 2 });
+    loft_harness::process::output_within(&mut cmd, within)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Best-effort, fast local authentication check for an installed agent CLI.
-fn probe_harness_auth(
+async fn probe_harness_auth(
     id: &str,
     binary: &std::path::Path,
     env: &std::collections::HashMap<String, String>,
@@ -5223,7 +5205,7 @@ fn probe_harness_auth(
                     in_app: false,
                 });
             }
-            if let Some(out) = quick_cli_output(binary, &["auth", "status"], env)
+            if let Some(out) = quick_cli_output(binary, &["auth", "status"], env).await
                 && out.status.success()
             {
                 let text = String::from_utf8_lossy(&out.stdout);
@@ -5294,7 +5276,9 @@ fn probe_harness_auth(
                         || v.get("tokens").is_some_and(|t| !t.is_null())
                 })
                 // It may keep its sign-in in the system's keychain.
-                || quick_cli_output(binary, &["login", "status"], env).is_some_and(|out| {
+                || quick_cli_output(binary, &["login", "status"], env)
+                    .await
+                    .is_some_and(|out| {
                     let says = |text: &[u8]| String::from_utf8_lossy(text).contains("Logged in");
                     out.status.success() && (says(&out.stdout) || says(&out.stderr))
                 });
@@ -5307,7 +5291,7 @@ fn probe_harness_auth(
             })
         }
         HarnessId::KIRO => {
-            if let Some(out) = quick_cli_output(binary, &["whoami"], env) {
+            if let Some(out) = quick_cli_output(binary, &["whoami"], env).await {
                 let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
                 let signed_in = out.status.success() && !text.is_empty();
                 let account = signed_in
@@ -5331,7 +5315,7 @@ fn probe_harness_auth(
         }
         HarnessId::ANTIGRAVITY => {
             // (Its folder is there as soon as it ran once.)
-            let out = quick_cli_output(binary, &["login", "--status"], env)?;
+            let out = quick_cli_output(binary, &["login", "--status"], env).await?;
             let said = [&*out.stdout, &*out.stderr].map(String::from_utf8_lossy);
             let signed_in = out.status.success();
             if !signed_in

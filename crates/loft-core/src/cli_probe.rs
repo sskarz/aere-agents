@@ -437,39 +437,55 @@ impl CliProbeCache {
 }
 
 pub(crate) fn uses_keychain_auth(harness: &str) -> bool {
-    matches!(harness, HarnessId::ANTIGRAVITY | HarnessId::KIRO)
+    matches!(
+        harness,
+        HarnessId::CODEX | HarnessId::ANTIGRAVITY | HarnessId::KIRO
+    )
 }
 
-/// Detect test harnesses that point `$SHELL` at a stand-in script outside
-/// standard shell names (e.g. `<tempdir>/shell`).
-pub(crate) fn has_custom_test_shell() -> bool {
+/// Detect test harnesses that point `$SHELL` (in process env or `CoreOptions.env`)
+/// outside standard system shell directories (including fake scripts named `sh` or `bash`).
+pub(crate) fn has_custom_shell(env: &HashMap<String, String>) -> bool {
     #[cfg(unix)]
     {
-        let Ok(shell) = std::env::var("SHELL") else {
-            return false;
-        };
-        let name = Path::new(&shell)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-        !matches!(
-            name,
-            "sh" | "bash"
-                | "zsh"
-                | "fish"
-                | "dash"
-                | "ksh"
-                | "tcsh"
-                | "csh"
-                | "nu"
-                | "elvish"
-                | "pwsh"
-        )
+        let proc_shell = std::env::var("SHELL").ok();
+        let opt_shell = env.get("SHELL").cloned();
+        [proc_shell, opt_shell]
+            .into_iter()
+            .flatten()
+            .any(|shell| !is_standard_shell_path(&shell))
     }
     #[cfg(not(unix))]
     {
+        let _ = env;
         false
     }
+}
+
+#[cfg(unix)]
+fn is_standard_shell_path(shell: &str) -> bool {
+    const SYSTEM_DIRS: [&str; 10] = [
+        "/bin",
+        "/usr/bin",
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+        "/opt/local/bin",
+        "/usr/pkg/bin",
+        "/run/current-system/sw/bin",
+        "/nix/store",
+        "/etc/profiles",
+        "/sbin",
+    ];
+    let path = Path::new(shell);
+    if !path.is_absolute() {
+        return false;
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let known_name = matches!(
+        name,
+        "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "tcsh" | "csh" | "nu" | "elvish" | "pwsh"
+    );
+    known_name && SYSTEM_DIRS.iter().any(|dir| path.starts_with(dir))
 }
 
 fn unix_now_secs() -> u64 {
@@ -805,6 +821,18 @@ mod tests {
         std::fs::write(xdg_data.join("opencode").join("auth.json"), "{}").unwrap();
         let oc_after = ProbeKey::compute(&opencode, &bin, &hcfg, &oc_env, false, false).unwrap();
         assert_ne!(oc_before, oc_after);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_shell_paths_disable_disk_cache_even_when_named_sh_or_bash() {
+        assert!(is_standard_shell_path("/bin/zsh"));
+        assert!(is_standard_shell_path("/usr/bin/bash"));
+        assert!(is_standard_shell_path("/opt/homebrew/bin/fish"));
+        assert!(!is_standard_shell_path("/tmp/fake-test/sh"));
+        assert!(!is_standard_shell_path("/tmp/fake-test/bash"));
+        assert!(!is_standard_shell_path("/tmp/fake-test/shell"));
+        assert!(!is_standard_shell_path("bash"));
     }
 
     #[tokio::test]

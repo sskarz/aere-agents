@@ -689,48 +689,50 @@ async fn who_is_signed_in_is_read_where_the_agent_keeps_it() {
         ("HOME".to_owned(), user.display().to_string()),
         ("PATH".to_owned(), String::new()),
     ]);
-    let auth =
-        |id: &str| crate::probe_harness_auth(id, std::path::Path::new("/nowhere/agent"), &env);
+    let auth = |id: &str| {
+        let env = &env;
+        async move { crate::probe_harness_auth(id, std::path::Path::new("/nowhere/agent"), env).await }
+    };
     let writes = |name: &str, text: &str| {
         let file = user.join(name);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, text).unwrap();
     };
-    assert!(!auth(HarnessId::COPILOT).unwrap().signed_in);
+    assert!(!auth(HarnessId::COPILOT).await.unwrap().signed_in);
     let first = "// Managed automatically.\n{\n  \"firstLaunchAt\": \"2026\"\n}\n";
     writes(".copilot/config.json", first);
-    assert!(!auth(HarnessId::COPILOT).unwrap().signed_in);
+    assert!(!auth(HarnessId::COPILOT).await.unwrap().signed_in);
     let since = r#"{"loggedInUsers":[{"host":"https://github.com","login":"somebody"}]}"#;
     writes(
         ".copilot/config.json",
         &format!("// Managed automatically.\n{since}"),
     );
-    let copilot = auth(HarnessId::COPILOT).unwrap();
+    let copilot = auth(HarnessId::COPILOT).await.unwrap();
     assert!(copilot.signed_in);
     assert_eq!(copilot.account.as_deref(), Some("somebody"));
     // Without a sign-in of its own it takes the one of GitHub's program.
     writes(".copilot/config.json", first);
     let hosts = |of: &str| format!("{of}:\n    users:\n        other:\n    user: another\n");
     writes(".config/gh/hosts.yml", &hosts("github.example"));
-    assert!(!auth(HarnessId::COPILOT).unwrap().signed_in);
+    assert!(!auth(HarnessId::COPILOT).await.unwrap().signed_in);
     let both = hosts("github.example") + &hosts("github.com");
     writes(".config/gh/hosts.yml", &both);
-    let copilot = auth(HarnessId::COPILOT).unwrap();
+    let copilot = auth(HarnessId::COPILOT).await.unwrap();
     assert_eq!(copilot.account.as_deref(), Some("another"));
 
-    assert!(!auth(HarnessId::CODEX).unwrap().signed_in);
+    assert!(!auth(HarnessId::CODEX).await.unwrap().signed_in);
     writes(".codex/config.toml", "model_provider = \"openai\"\n");
-    assert!(!auth(HarnessId::CODEX).unwrap().signed_in);
+    assert!(!auth(HarnessId::CODEX).await.unwrap().signed_in);
     writes(".codex/config.toml", "model_provider = \"mine\"\n");
     assert_eq!(
-        auth(HarnessId::CODEX),
+        auth(HarnessId::CODEX).await,
         None,
         "there is nothing to sign in to"
     );
     let before_openai =
         "model_provider = \"mine\"\n[model_providers.mine]\nrequires_openai_auth = true\n";
     writes(".codex/config.toml", before_openai);
-    assert!(!auth(HarnessId::CODEX).unwrap().signed_in);
+    assert!(!auth(HarnessId::CODEX).await.unwrap().signed_in);
 }
 
 async fn until<T>(look: impl Fn() -> Option<T>) -> T {
