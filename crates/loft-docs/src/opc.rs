@@ -2,6 +2,7 @@
 //! Open Packaging Conventions: the zip container, part lookup and relationships
 //! shared by docx and pptx.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 
@@ -62,6 +63,10 @@ impl<'a> Package<'a> {
         let Some(&index) = self.names.get(&normalize_name(name)) else {
             return Ok(None);
         };
+        self.read_index(index, name).map(Some)
+    }
+
+    fn read_index(&mut self, index: usize, name: &str) -> anyhow::Result<Vec<u8>> {
         let file = self
             .zip
             .by_index(index)
@@ -81,7 +86,7 @@ impl<'a> Package<'a> {
             );
         }
         self.read_budget -= out.len() as u64;
-        Ok(Some(out))
+        Ok(out)
     }
 
     pub fn read(&mut self, name: &str) -> anyhow::Result<Vec<u8>> {
@@ -132,7 +137,7 @@ impl<'a> Package<'a> {
         if size > self.image_budget {
             return None;
         }
-        let bytes = self.read_opt(part).ok()??;
+        let bytes = self.read_index(index, part).ok()?;
         self.image_budget = self.image_budget.saturating_sub(bytes.len() as u64);
         Some(bytes)
     }
@@ -302,6 +307,31 @@ fn percent_decode(s: &str) -> String {
 
 fn hex(b: u8) -> Option<u8> {
     (b as char).to_digit(16).map(|d| d as u8)
+}
+
+/// Decodes a text buffer without copying when it is already valid UTF-8.
+pub fn decode_text_cow(bytes: &[u8]) -> Cow<'_, str> {
+    let utf16 = |bytes: &[u8], le: bool| {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| {
+                if le {
+                    u16::from_le_bytes(pair)
+                } else {
+                    u16::from_be_bytes(pair)
+                }
+            })
+            .collect();
+        Cow::Owned(String::from_utf16_lossy(&units))
+    };
+    match bytes {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest),
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, true),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, false),
+        _ => String::from_utf8_lossy(bytes),
+    }
 }
 
 /// Decodes an XML part to a `String`: strips a UTF-8 BOM, decodes UTF-16 with

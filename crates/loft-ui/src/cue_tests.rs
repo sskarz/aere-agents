@@ -1,6 +1,7 @@
 // Changed for Aere Agents: new here.
 
 use super::*;
+use aere_cue::Seen;
 use loft_protocol::{Snapshot, Thread, Turn};
 use serde_json::{Value, json};
 
@@ -157,4 +158,245 @@ fn the_last_answer_is_a_yes_or_a_no() {
     );
     // One that ran out was answered by nobody.
     assert_eq!(answer(&[("expired", None)]), None);
+}
+
+#[test]
+fn loop_frame_key_quantizes_and_distinguishes_poses() {
+    let base = Seen {
+        eyes: at(-0.4, -0.1),
+        lids: 1.,
+        written: 0.5,
+        lean: 0.0,
+        dots: [0.0, 0.5, 1.0],
+    };
+    let same = Seen {
+        eyes: at(-0.401, -0.099),
+        lids: 0.9,
+        written: 0.501,
+        lean: 0.02,
+        dots: [0.01, 0.502, 0.99],
+    };
+    assert_eq!(SeenKey::of(base), SeenKey::of(same));
+
+    let blinked = Seen { lids: 0., ..base };
+    assert_ne!(SeenKey::of(base), SeenKey::of(blinked));
+
+    let moved_dots = Seen {
+        dots: [0.5, 0.5, 1.0],
+        ..base
+    };
+    assert_ne!(SeenKey::of(base), SeenKey::of(moved_dots));
+}
+
+#[test]
+fn transition_cadence_caps_automatic_frames_at_30hz() {
+    assert!((FRAME - 1. / 30.).abs() < 1e-9);
+    const {
+        assert!(INTERACTIVE_FRAME < FRAME);
+        assert!(FRAME < LOOP);
+    }
+}
+
+#[test]
+fn cached_production_frame_preserves_reduce_motion_crossfade_source() {
+    let old_pic = Picture {
+        x: 12,
+        y: -8,
+        width: 2,
+        height: 2,
+        bgra: vec![
+            10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+        ],
+    };
+    let image = image_of(&old_pic).expect("valid 2x2 BGRA picture");
+    assert_eq!(
+        picture_of((old_pic.x, old_pic.y), &image),
+        Some(old_pic.clone())
+    );
+
+    let seat = Seat {
+        x: 54.,
+        edge: 200.,
+        left: 0.,
+        right: 400.,
+        scale: SCALE,
+        top: 0.,
+        field: (0., 600.),
+    };
+    let key = FrameKey {
+        main: SeenKey::of(Seen::default()),
+        mates: None,
+    };
+    // Production cached frames intentionally leave `picture: None` and rely on
+    // `Drawn::snapshot()` reconstructing the previous `Picture` from `RenderImage`.
+    let drawn = Drawn {
+        at: 1.0,
+        inks: Inks {
+            ink: [0., 0., 0.],
+            paper: [1., 1., 1.],
+            red: [1., 0., 0.],
+            pixels: 2.,
+        },
+        seat,
+        origin: (old_pic.x, old_pic.y),
+        cached: Some(key),
+        picture: None,
+        image: Some(image),
+    };
+    let recovered = drawn.snapshot().expect("reconstructed from RenderImage");
+    assert_eq!(recovered, old_pic);
+
+    let new_pic = Picture {
+        bgra: vec![200u8; old_pic.bgra.len()],
+        ..old_pic.clone()
+    };
+    let blended = new_pic.fading_from(&recovered, 0.5);
+    assert_ne!(blended, recovered);
+    assert_ne!(blended, new_pic);
+}
+
+#[cfg(feature = "test-support")]
+mod window_cache_tests {
+    use super::*;
+    use gpui_kit::{AppContext as _, Entity, ParentElement as _, div};
+
+    struct Host {
+        cue: Entity<CueView>,
+        visible: bool,
+        news: News,
+    }
+
+    impl Host {
+        fn new(cx: &mut Context<Self>) -> Self {
+            let p = Palette::of(cx);
+            let cue = cx.new(|cx| CueView::new(&p, cx));
+            Self {
+                cue,
+                visible: true,
+                news: News {
+                    chat: "c1".into(),
+                    is_new: false,
+                    job: Job::Work {
+                        doing: Doing::Think,
+                        many: false,
+                    },
+                    ..News::default()
+                },
+            }
+        }
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let p = Palette::of(cx);
+            div()
+                .relative()
+                .w(px(600.))
+                .h(px(400.))
+                .child(
+                    div()
+                        .mt(px(220.))
+                        .w(px(400.))
+                        .child(self.cue.read(cx).edge()),
+                )
+                .children(self.visible.then(|| {
+                    let news = self.news.clone();
+                    self.cue
+                        .update(cx, |cue, cx| cue.tell(&news, true, false, &p, cx));
+                    self.cue.clone()
+                }))
+        }
+    }
+
+    fn draws(vcx: &mut gpui::VisualTestContext) {
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    }
+
+    fn plays(vcx: &mut gpui::VisualTestContext, ms: u64) {
+        for _ in 0..ms / 50 {
+            vcx.executor().advance_clock(Duration::from_millis(50));
+            draws(vcx);
+        }
+    }
+
+    #[gpui::test]
+    fn hiding_and_reopening_cue_evicts_and_rebuilds_loop_cache(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (host, vcx) = cx.add_window_view(|_, cx| Host::new(cx));
+        let cue = host.read_with(vcx, |h, _| h.cue.clone());
+        draws(vcx);
+        plays(vcx, 2_500);
+
+        cue.read_with(vcx, |cue, _| {
+            assert!(
+                !cue.cache.is_empty(),
+                "expected loop frames cached while thinking"
+            );
+            let drawn = cue.drawn.as_ref().expect("drawn while visible");
+            assert!(drawn.cached.is_some());
+            assert!(drawn.picture.is_none());
+        });
+
+        // Omitting Cue from the tree (as when a chat is put away) drops its
+        // DetachGuard at frame end and evicts every cached Metal atlas image.
+        host.update(vcx, |h, cx| {
+            h.visible = false;
+            cx.notify();
+        });
+        draws(vcx);
+        cue.read_with(vcx, |cue, _| {
+            assert!(cue.cache.is_empty(), "cache must clear when hidden");
+            assert!(cue.drawn.is_none(), "active frame must clear when hidden");
+        });
+
+        // Reopening restores rendering and repopulates the loop cache cleanly.
+        host.update(vcx, |h, cx| {
+            h.visible = true;
+            cx.notify();
+        });
+        draws(vcx);
+        plays(vcx, 1_500);
+        cue.read_with(vcx, |cue, _| {
+            assert!(cue.drawn.is_some(), "reopened cue must render");
+            assert!(
+                !cue.cache.is_empty(),
+                "reopened cue must repopulate loop cache"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn enabling_reduce_motion_mid_loop_crossfades_from_cached_frame(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (host, vcx) = cx.add_window_view(|_, cx| Host::new(cx));
+        let cue = host.read_with(vcx, |h, _| h.cue.clone());
+        draws(vcx);
+        plays(vcx, 2_500);
+
+        cue.read_with(vcx, |cue, _| {
+            let drawn = cue.drawn.as_ref().expect("drawn in loop");
+            assert!(drawn.cached.is_some());
+            assert!(drawn.picture.is_none());
+        });
+
+        vcx.update(|_, cx| cx.set_reduce_motion(true));
+        host.update(vcx, |h, cx| {
+            h.news.job = Job::Ask;
+            cx.notify();
+        });
+        draws(vcx);
+
+        cue.read_with(vcx, |cue, _| {
+            assert!(
+                cue.old.is_some(),
+                "toggling Reduce Motion mid-loop must start crossfade from cached frame"
+            );
+            assert!(
+                cue.cache.is_empty(),
+                "loop cache must clear when Reduce Motion turns on"
+            );
+        });
+    }
 }

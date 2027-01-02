@@ -17,10 +17,13 @@ enum Does {
     Deletes,
 }
 
-/// What is asked of a project of this name, by what was typed, and whether it is asked for by its name. ("project" lists them all, "delete
-/// project" too.)
-fn asked(typed: &str, name: &str) -> Option<(Does, bool)> {
-    let typed = typed.trim().to_lowercase();
+/// What is asked of a project of this name, by what was typed (already trimmed
+/// and lowercased), and whether it is asked for by its name. ("project" lists
+/// them all, "delete project" too.)
+fn asked_lower(typed: &str, name: &str) -> Option<(Does, bool)> {
+    if typed.is_empty() {
+        return None;
+    }
     let name = name.to_lowercase();
     let lists = |words: &str| words.chars().count() >= 4 && "projects".starts_with(words);
     if let Some(rest) = typed.strip_prefix("delete ") {
@@ -32,19 +35,29 @@ fn asked(typed: &str, name: &str) -> Option<(Does, bool)> {
         return (is_named || named.is_empty()).then_some((Does::Deletes, is_named));
     }
     // ("open web" and "open project web" say the same.)
-    let what = typed.strip_prefix("open ").map_or(&*typed, str::trim);
+    let what = typed.strip_prefix("open ").map_or(typed, str::trim);
     let is_named = |words: &str| !words.is_empty() && name.contains(words);
     let after = what.strip_prefix("project ").map(str::trim);
     let is_named = is_named(what) || after.is_some_and(is_named);
     (is_named || lists(what)).then_some((Does::Opens, is_named))
 }
 
+#[cfg(test)]
+fn asked(typed: &str, name: &str) -> Option<(Does, bool)> {
+    asked_lower(&typed.trim().to_lowercase(), name)
+}
+
 /// The rows for what is typed.
 pub(super) fn rows(store: &Entity<AppStore>, typed: &str, cx: &App) -> Vec<Entry> {
+    let typed_lower = typed.trim().to_lowercase();
+    if typed_lower.is_empty() {
+        return Vec::new();
+    }
     let shown = store.read(cx);
     let projects = shown.workspace.projects.iter();
     let projects = projects.filter(|project| !shown.is_chats(project) && !project.is_archived);
-    let asked = projects.filter_map(|project| Some((project, asked(typed, &project.name)?)));
+    let asked =
+        projects.filter_map(|project| Some((project, asked_lower(&typed_lower, &project.name)?)));
     let mut asked: Vec<_> = asked.collect();
     // (Return is for the first.)
     asked.sort_by_key(|(_, (_, is_named))| !is_named);

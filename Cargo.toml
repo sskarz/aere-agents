@@ -58,8 +58,8 @@ loft-voice = { path = "crates/loft-voice" }
 workspace-hack = { path = "crates/workspace-hack" }
 
 # UI — gpui-kit pins the matching gpui-pre release (ADR-0005). Syntax
-# highlighting is chosen per target in loft-ui: tree-sitter natively, syntect
-# in the browser (tree-sitter's C grammars don't build for wasm32).
+# highlighting uses syntect across native and wasm32 (~200 languages in
+# ~1.4 MiB instead of 37 MiB of statically-linked tree-sitter C grammars).
 gpui-kit = { version = "=0.9.0" }
 
 # terminal (ADR-0007): Ghostty's libghostty-vt, built from the pinned Ghostty
@@ -196,11 +196,33 @@ debug = "line-tables-only"
 [profile.release.package."*"]
 codegen-units = 1
 
+# Shipping packages (`cargo xtask dist-mac`, Linux/Windows release packages):
+# size-optimized with full LTO and a single codegen unit to collapse cross-crate
+# monomorphization bloat, while keeping hot CPU raster/rendering crates at
+# `opt-level = 3`. Keeps line tables so `dsymutil` / `.pdb` capture crash
+# symbolication before the shipped binaries are stripped. Keeps `panic = "unwind"`
+# because `loft-docs` and `aere-market` guard untrusted input with `catch_unwind`.
+[profile.dist]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"
+
+[profile.dist.package.loft-raster]
+opt-level = 3
+[profile.dist.package.aere-cue]
+opt-level = 3
+[profile.dist.package.tiny-skia]
+opt-level = 3
+[profile.dist.package.tiny-skia-path]
+opt-level = 3
+
 # The browser client (`cargo xtask web --release`): size matters most, since
 # every byte is downloaded.
 [profile.web-release]
 inherits = "release"
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 debug = false
@@ -218,3 +240,6 @@ ghostty-vt-sys = { path = "vendor/ghostty-vt-sys" }
 # markdown 1 without two panics that an agent's answer could end the app with
 # (vendor/markdown/AERE.md).
 markdown = { path = "vendor/markdown" }
+# gpui-pre-apple 0.3.11 with lower Metal idle/active RAM and auto-precompiled
+# Metal shaders when xcrun metal/metallib are available (vendor/gpui-pre-apple/AERE.md).
+gpui-pre-apple = { path = "vendor/gpui-pre-apple" }

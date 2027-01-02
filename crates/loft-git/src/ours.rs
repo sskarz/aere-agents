@@ -1632,6 +1632,7 @@ fn has_no_programs(text: &[u8], leads_back: impl Fn(&str) -> bool) -> bool {
         return false;
     }
     let mut section = String::new();
+    let mut word = String::new();
     for line in text.split(|b| *b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.contains(&b'\r') {
@@ -1648,9 +1649,11 @@ fn has_no_programs(text: &[u8], leads_back: impl Fn(&str) -> bool) -> bool {
             let Some(after) = after_head(&head[end..]) else {
                 return false;
             };
-            let name = String::from_utf8_lossy(&head[..end]).to_ascii_lowercase();
             // (`[filter.its]` is an old way to say `[filter "its"]`.)
-            section = name.split('.').next().unwrap_or("").to_owned();
+            section.clear();
+            for &b in head[..end].split(|b| *b == b'.').next().unwrap_or(&[]) {
+                section.push(b.to_ascii_lowercase() as char);
+            }
             rest = after.trim_ascii_start();
         }
         if rest.is_empty() || matches!(rest[0], b'#' | b';') {
@@ -1658,7 +1661,10 @@ fn has_no_programs(text: &[u8], leads_back: impl Fn(&str) -> bool) -> bool {
         }
         let is_word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'-';
         let end = rest.iter().take_while(|b| is_word(b)).count();
-        let word = String::from_utf8_lossy(&rest[..end]).to_ascii_lowercase();
+        word.clear();
+        for &b in &rest[..end] {
+            word.push(b.to_ascii_lowercase() as char);
+        }
         let value = String::from_utf8_lossy(rest[end..].trim_ascii_start());
         let value = value.strip_prefix('=').unwrap_or("");
         let value = value.trim_matches([' ', '\t']);
@@ -1685,6 +1691,7 @@ fn after_head(text: &[u8]) -> Option<&[u8]> {
     }
 }
 
+#[cfg(all(test, unix))]
 fn has(text: &[u8], word: &[u8]) -> bool {
     text.windows(word.len()).any(|w| w == word)
 }
@@ -1880,7 +1887,10 @@ fn may_have_inside(git_dir: &Path, index: &Path) -> bool {
 /// Whether the ids in a repository aren't the usual ones, as far as can be seen.
 fn has_other_ids(git_dir: &Path) -> bool {
     let config = || text_of(&dirs_of(git_dir)?.pop()?.join("config"), MOST_SETTINGS)?;
-    config().is_none_or(|text| has(&text.to_ascii_lowercase(), b"objectformat"))
+    config().is_none_or(|text| {
+        text.windows(12)
+            .any(|w| w.eq_ignore_ascii_case(b"objectformat"))
+    })
 }
 
 /// Whether an index has only files and links, each as an entry of its own. It is

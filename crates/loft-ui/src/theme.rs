@@ -72,11 +72,10 @@ impl Palette {
     pub fn of(cx: &App) -> Self {
         let theme = cx.theme();
         let c = &theme.colors;
-        let settings = cx
-            .try_global::<AppearanceState>()
-            .map(|s| s.config.clone())
-            .unwrap_or_default();
-        let compact = settings.density == "compact";
+        let (compact, content_width) = match cx.try_global::<AppearanceState>() {
+            Some(s) => (s.config.density == "compact", s.config.content_width),
+            None => (false, 780.0),
+        };
         Self {
             dark: theme.mode.is_dark(),
             background: c.background,
@@ -107,7 +106,7 @@ impl Palette {
             red: rgb(red(theme.mode.is_dark())).into(),
             mono: theme.mono_font_family.clone(),
             mono_size: theme.mono_font_size,
-            content_width: px(settings.content_width.clamp(560.0, 1400.0)),
+            content_width: px(content_width.clamp(560.0, 1400.0)),
             row_gap: if compact { px(10.) } else { px(12.) },
         }
     }

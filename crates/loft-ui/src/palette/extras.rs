@@ -284,43 +284,80 @@ pub(super) fn messages(
         .map(|item| to(item))
         .collect();
     // (The last answer's have names of their own.)
-    let turns = model.turns.iter().enumerate().rev().skip(1).take(MESSAGES);
+    let turns: Vec<(usize, &Turn)> = model
+        .turns
+        .iter()
+        .enumerate()
+        .rev()
+        .skip(1)
+        .take(MESSAGES)
+        .map(|(at, turn)| (model.turns.len() - 1 - at, turn))
+        .collect();
+    // Collect each recent turn's first user message and assistant reply text in
+    // one linear pass instead of scanning `model.items` once per turn.
+    let mut by_turn: std::collections::HashMap<&loft_protocol::TurnId, (Option<&Item>, Vec<&str>)> =
+        turns
+            .iter()
+            .map(|(_, turn)| (&turn.id, (None, Vec::new())))
+            .collect();
+    if !by_turn.is_empty() {
+        for item in &model.items {
+            let Some(turn_id) = item.turn_id.as_ref() else {
+                continue;
+            };
+            let Some((asked, replies)) = by_turn.get_mut(turn_id) else {
+                continue;
+            };
+            match &item.body {
+                ItemBody::UserMessage { .. } if asked.is_none() => *asked = Some(item),
+                ItemBody::AssistantMessage { text }
+                    if item.parent_id.is_none() && !text.trim().is_empty() =>
+                {
+                    replies.push(text.as_str());
+                }
+                _ => {}
+            }
+        }
+    }
     let earlier: Vec<_> = turns
-        .filter_map(|(at, turn)| {
+        .into_iter()
+        .filter_map(|(later, turn)| {
+            let (asked, replies) = by_turn.remove(&turn.id).unwrap_or_default();
+            let reply = (!replies.is_empty()).then(|| replies.join("\n\n"));
             // A turn that the agent began by itself goes by how its answer begins.
-            let mut items = model.items.iter();
-            let asked = items.find(|item| {
-                item.turn_id.as_ref() == Some(&turn.id)
-                    && matches!(item.body, ItemBody::UserMessage { .. })
-            });
             let words = match asked {
                 Some(item) => named(item),
-                None => words_on_a_line(items::reply_of(model, turn)?.trim_start(), 90),
+                None => words_on_a_line(reply.as_deref()?.trim_start(), 90),
             };
-            Some((model.turns.len() - 1 - at, turn, words))
+            Some((later, turn, words, reply))
         })
         .collect();
     let may_fork = model.running_turn().is_none()
         && !thread.is_coordinator()
         && thread.id.is_there().is_none();
-    all.extend(earlier.iter().filter(|_| may_fork).map(|(_, turn, words)| {
-        let (id, agent, turn_id) = (
-            thread.id.clone(),
-            items::whose_turn(model, turn).0,
-            turn.id.clone(),
-        );
-        entry(
-            format!("Fork after: {words}"),
-            IconName::GitFork,
-            None,
-            move |v, _, cx| {
-                let (id, agent, at) = (id.clone(), agent.clone(), Some(turn_id.clone()));
-                v.store.update(cx, |s, cx| s.fork_thread(id, agent, at, cx));
-            },
-        )
-    }));
-    all.extend((earlier.iter()).filter_map(|(_, turn, words)| {
-        let reply = items::reply_of(model, turn)?;
+    all.extend(
+        earlier
+            .iter()
+            .filter(|_| may_fork)
+            .map(|(_, turn, words, _)| {
+                let (id, agent, turn_id) = (
+                    thread.id.clone(),
+                    items::whose_turn(model, turn).0,
+                    turn.id.clone(),
+                );
+                entry(
+                    format!("Fork after: {words}"),
+                    IconName::GitFork,
+                    None,
+                    move |v, _, cx| {
+                        let (id, agent, at) = (id.clone(), agent.clone(), Some(turn_id.clone()));
+                        v.store.update(cx, |s, cx| s.fork_thread(id, agent, at, cx));
+                    },
+                )
+            }),
+    );
+    all.extend((earlier.iter()).filter_map(|(_, _, words, reply)| {
+        let reply = reply.clone()?;
         Some(entry(
             format!("Copy the answer to: {words}"),
             IconName::Copy,
@@ -328,10 +365,10 @@ pub(super) fn messages(
             move |_, _, cx| copies(&reply, cx),
         ))
     }));
-    all.extend((earlier.iter()).filter_map(|(_, turn, words)| {
+    all.extend((earlier.iter()).filter_map(|(_, turn, words, _)| {
         changed(model, turn, format!("Files changed after: {words}"))
     }));
-    all.extend((earlier.iter()).filter_map(|(later, turn, words)| {
+    all.extend((earlier.iter()).filter_map(|(later, turn, words, _)| {
         undo(
             entity,
             model,

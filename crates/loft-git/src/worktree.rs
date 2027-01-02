@@ -174,8 +174,8 @@ pub fn branches(repo: &Path) -> Result<BranchList> {
             list.remote.push((remote.to_owned(), name.to_owned()));
         }
     }
-    list.default = default_branch(repo);
     list.current = current_branch(repo);
+    list.default = default_branch_with(repo, &list.local, list.current.as_deref());
     Ok(list)
 }
 
@@ -200,6 +200,28 @@ pub fn default_branch(repo: &Path) -> Option<String> {
         .and_then(trimmed)
         .filter(|b| branch_exists(repo, b))
         .or_else(|| current_branch(repo))
+}
+
+fn default_branch_with(repo: &Path, local: &[String], current: Option<&str>) -> Option<String> {
+    let trimmed = |s: String| Some(s.trim().to_owned()).filter(|s| !s.is_empty());
+    if let Some(head) = run(git(repo).args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]))
+        .ok()
+        .and_then(trimmed)
+        && let Some(name) = head.strip_prefix("refs/remotes/origin/")
+    {
+        return Some(name.to_owned());
+    }
+    let has_local = |name: &str| local.iter().any(|b| b == name);
+    for name in ["main", "master"] {
+        if has_local(name) {
+            return Some(name.to_owned());
+        }
+    }
+    run(git(repo).args(["config", "init.defaultBranch"]))
+        .ok()
+        .and_then(trimmed)
+        .filter(|b| has_local(b))
+        .or_else(|| current.map(str::to_owned))
 }
 
 /// A fetch failed, and git didn't connect as the repository's own settings say.
@@ -337,19 +359,39 @@ pub fn copy_env_files(from: &Path, to: &Path) -> Vec<String> {
     copy_untracked(from, to, &[".env*".to_owned()], None)
 }
 
-/// `*` and `?` glob match on one path component.
+/// `*` and `?` glob match on one path component (iterative, zero allocations).
 fn wildcard(pattern: &str, name: &str) -> bool {
-    fn go(p: &[char], n: &[char]) -> bool {
-        match (p.first(), n.first()) {
-            (None, None) => true,
-            (Some('*'), _) => go(&p[1..], n) || (!n.is_empty() && go(p, &n[1..])),
-            (Some('?'), Some(_)) => go(&p[1..], &n[1..]),
-            (Some(a), Some(b)) if a == b => go(&p[1..], &n[1..]),
-            _ => false,
+    let (mut p, mut n) = (pattern, name);
+    let mut star: Option<(&str, &str)> = None;
+    loop {
+        match (p.chars().next(), n.chars().next()) {
+            (Some('*'), _) => {
+                p = &p[1..];
+                star = Some((p, n));
+            }
+            (Some('?'), Some(nc)) => {
+                p = &p[1..];
+                n = &n[nc.len_utf8()..];
+            }
+            (Some(pc), Some(nc)) if pc == nc => {
+                p = &p[pc.len_utf8()..];
+                n = &n[nc.len_utf8()..];
+            }
+            (None, None) => return true,
+            _ => {
+                let Some((sp, sn)) = star else {
+                    return false;
+                };
+                let Some(nc) = sn.chars().next() else {
+                    return false;
+                };
+                let next_n = &sn[nc.len_utf8()..];
+                star = Some((sp, next_n));
+                p = sp;
+                n = next_n;
+            }
         }
     }
-    let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
-    go(&p, &n)
 }
 
 /// Tracked changes or untracked (non-ignored) files present.

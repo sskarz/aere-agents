@@ -796,6 +796,8 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         secret_asked: HashMap::new(),
         handovers: 0,
         dirty: HashSet::new(),
+        flush_at: None,
+        flush_retries: 0,
         resolves_after: false,
         is_persons: true,
         is_in_their_words: false,
@@ -1020,6 +1022,22 @@ struct ThreadActor {
     handovers: usize,
     /// Streaming items whose live text hasn't been snapshotted yet.
     dirty: HashSet<ItemId>,
+    /// Next coalesced checkpoint deadline for `dirty` items (`None` when clean).
+    ///
+    /// Checkpoint contract: during delta streaming, deltas are broadcast
+    /// immediately and live items are checkpointed in a single batched SQLite
+    /// transaction after `flush_interval` (default 250 ms under normal load;
+    /// exponential backoff up to 5 s on write failures or actor delay). Because
+    /// deltas publish before checkpoint commit (and SQLite uses WAL
+    /// `synchronous=NORMAL`), an abrupt crash or power loss can lose deltas
+    /// buffered since the last committed checkpoint. Semantic barriers
+    /// (`ItemStarted`, finalized `ToolInput`, `ToolOutput`, `ItemCompleted`,
+    /// `open_card`, `Interrupt`, `finish_turn`, `Settle`, `write_end`, and
+    /// `stop_session`/shutdown) flush dirty items synchronously without
+    /// discarding `self.dirty` on failure.
+    flush_at: Option<tokio::time::Instant>,
+    /// Consecutive failed `flush_dirty` attempts (drives bounded retry backoff).
+    flush_retries: u32,
     /// It was stopped to be resolved: that comes with the end of the turn.
     resolves_after: bool,
     /// The running turn's message is the person's own.
@@ -1128,8 +1146,6 @@ impl Core {
 
 impl ThreadActor {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<ThreadCmd>) {
-        let mut flush = tokio::time::interval(self.core.opts().flush_interval);
-        flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         self.begin_choosing_again();
         // The first command may be what ends the wait.
         self.free_the_line();
@@ -1149,6 +1165,16 @@ impl ThreadActor {
                         self.holds = false;
                         self.waits_for = None;
                         self.stop_session().await;
+                        if !self.dirty.is_empty()
+                            && let Err(err) = self.flush_dirty_before_stop().await
+                        {
+                            tracing::error!(
+                                thread = %self.thread.id,
+                                dirty = self.dirty.len(),
+                                err = %err.message,
+                                "shutdown could not persist dirty streaming items"
+                            );
+                        }
                         if let Err(err) = self.unsay_not_told() {
                             tracing::error!(?err, "keep what was allowed");
                         }
@@ -1285,6 +1311,16 @@ impl ThreadActor {
                     }
                     None => {
                         self.stop_session().await;
+                        if !self.dirty.is_empty()
+                            && let Err(err) = self.flush_dirty_before_stop().await
+                        {
+                            tracing::error!(
+                                thread = %self.thread.id,
+                                dirty = self.dirty.len(),
+                                err = %err.message,
+                                "actor exit could not persist dirty streaming items"
+                            );
+                        }
                         return;
                     }
                 },
@@ -1298,10 +1334,13 @@ impl ThreadActor {
                     }
                     None => self.on_session_lost(None, String::new()),
                 },
-                // Only while there is live text to save: an idle thread's
-                // actor sleeps until a command or an event, instead of
-                // waking four times a second for as long as the daemon runs.
-                _ = flush.tick(), if !self.dirty.is_empty() => self.flush_dirty(),
+                // Coalesce streaming delta writes into a single checkpoint
+                // after `flush_interval` from the first dirty delta, instead
+                // of firing an immediate SQLite write on every delta. On write
+                // failure, `flush_dirty` retains dirty IDs and re-arms backoff.
+                () = reached(self.flush_at), if !self.dirty.is_empty() => {
+                    let _ = self.flush_dirty();
+                }
                 () = reached(word_by) => {}
                 () = reached(look_at) => {
                     // What came at the same moment goes first.
@@ -1813,6 +1852,10 @@ impl ThreadActor {
                 background,
                 reply,
             } => {
+                // Persist streamed text up to the interrupt point; still send
+                // the interrupt even if the checkpoint fails, and surface any
+                // checkpoint error to the caller while retaining dirty retries.
+                let flush_err = self.flush_dirty().err();
                 let alone = background && self.works_on_alone() && !self.starts_again();
                 let mut answer = if by_person {
                     self.stopped_by_person()
@@ -1823,6 +1866,9 @@ impl ThreadActor {
                     self.core.project_work_stopped(&self.thread);
                     self.stop_background();
                     answer = Ok(Response::Ok);
+                }
+                if let (Ok(_), Some(err)) = (&answer, flush_err) {
+                    answer = Err(err);
                 }
                 let _ = reply.send(answer);
             }
@@ -2121,7 +2167,11 @@ impl ThreadActor {
                 let _ = reply.send(self.also_went(&to));
             }
             ThreadCmd::Settle { reply } => {
-                let _ = reply.send(self.write_end().map(|()| Response::Ok));
+                let settled = self
+                    .flush_dirty()
+                    .and_then(|()| self.write_end())
+                    .map(|()| Response::Ok);
+                let _ = reply.send(settled);
             }
             ThreadCmd::Go
             | ThreadCmd::Shutdown { .. }
@@ -4871,6 +4921,8 @@ impl ThreadActor {
 
     /// The person is asked, or nothing has changed.
     fn open_card(&mut self, request: RuntimeRequest, native: String) -> CoreResult<()> {
+        // Persist any streamed text before pausing on an approval/question prompt.
+        self.flush_dirty()?;
         let before = (self.thread.status, self.thread.updated_at_ms);
         let id = request.id.clone();
         self.requests.insert(id.clone(), native);
@@ -6253,7 +6305,14 @@ impl ThreadActor {
         self.rests_soon = false;
         self.folders_left = false;
         self.say_what_ends("The agent had to start again for its mode.");
-        self.flush_dirty();
+        if let Err(err) = self.flush_dirty_before_stop().await {
+            tracing::error!(
+                thread = %self.thread.id,
+                dirty = self.dirty.len(),
+                err = %err.message,
+                "failed to flush dirty streaming items before stopping session"
+            );
+        }
         let harness = self.session_harness.take();
         self.session_key = None;
         self.agent_there = None;
@@ -6515,6 +6574,10 @@ impl ThreadActor {
                 body,
                 parent,
             } => {
+                // Flush any earlier streaming items before crossing an item/tool boundary.
+                if !self.dirty.is_empty() {
+                    self.flush_dirty()?;
+                }
                 let mut item = self.new_item(self.turn_id(), body, ItemStatus::InProgress)?;
                 item.parent_id = parent.and_then(|p| {
                     self.items
@@ -6577,6 +6640,9 @@ impl ThreadActor {
                 // What is half-written stays in memory; the log gets the
                 // input once, whole.
                 if !partial {
+                    if !self.dirty.is_empty() {
+                        self.flush_dirty()?;
+                    }
                     self.core.commit(vec![Event::ItemUpserted { item }])?;
                 }
                 if view {
@@ -6607,6 +6673,9 @@ impl ThreadActor {
                 }
                 item.updated_at_ms = now_ms();
                 self.core.live().insert(item_id, item.clone());
+                if !self.dirty.is_empty() {
+                    self.flush_dirty()?;
+                }
                 self.core.commit(vec![Event::ItemUpserted { item }])?;
             }
             HarnessEvent::ItemReopened { native_id } => {
@@ -6642,6 +6711,12 @@ impl ThreadActor {
                 else {
                     return Ok(());
                 };
+                // Flush any *other* dirty streaming items BEFORE removing this
+                // completing item from live/dirty state, so a flush failure
+                // never drops this item's in-flight state or final upsert.
+                if self.dirty.iter().any(|id| id != &item_id) {
+                    self.flush_dirty()?;
+                }
                 let mut item = match self.core.live().remove(&item_id) {
                     Some(item) => item,
                     None => match self.load_item(&item_id)? {
@@ -6650,6 +6725,10 @@ impl ThreadActor {
                     },
                 };
                 self.dirty.remove(&item_id);
+                if self.dirty.is_empty() {
+                    self.flush_at = None;
+                    self.flush_retries = 0;
+                }
                 // Pictures an earlier answer (`ToolOutput`) brought stay
                 // unless this one has its own.
                 let unsaid = body.is_none();
@@ -6902,6 +6981,7 @@ impl ThreadActor {
             offset
         };
         self.dirty.insert(item_id.clone());
+        self.arm_flush();
         self.core.publish_delta(Delta {
             thread_id: self.thread.id.clone(),
             item_id,
@@ -7000,6 +7080,8 @@ impl ThreadActor {
             }
             self.items.clear();
             self.dirty.clear();
+            self.flush_at = None;
+            self.flush_retries = 0;
         }
         self.left_open.clear();
         self.subagents.clear();
@@ -7142,6 +7224,19 @@ impl ThreadActor {
             events.push(Event::ItemUpserted { item });
         }
         self.dirty.retain(|id| keep.values().any(|k| k == id));
+        if self.dirty.is_empty() {
+            self.flush_at = None;
+            self.flush_retries = 0;
+        } else if let Err(err) = self.flush_dirty() {
+            // Dirty IDs stay retained with retry backoff; do not abort turn
+            // finalization before recording the turn's terminal state.
+            tracing::error!(
+                thread = %self.thread.id,
+                dirty = self.dirty.len(),
+                err = %err.message,
+                "failed to flush retained background items at turn end; keeping retry armed"
+            );
+        }
         self.items = keep;
         for (native_id, item_id) in left_open {
             self.leave_open(native_id, item_id);
@@ -7434,6 +7529,9 @@ impl ThreadActor {
 
     /// The end of a turn that couldn't be written down at first.
     fn write_end(&mut self) -> CoreResult<()> {
+        if !self.dirty.is_empty() {
+            self.flush_dirty()?;
+        }
         let Some(end) = &self.unwritten_end else {
             return Ok(());
         };
@@ -7851,23 +7949,86 @@ impl ThreadActor {
         }
     }
 
-    fn flush_dirty(&mut self) {
-        if self.dirty.is_empty() {
-            return;
+    fn arm_flush(&mut self) {
+        if self.flush_at.is_none() && !self.dirty.is_empty() {
+            self.flush_at = Some(tokio::time::Instant::now() + self.core.opts().flush_interval);
         }
-        let items: Vec<Item> = {
-            let live = self.core.live();
-            self.dirty
-                .drain()
-                .filter_map(|id| live.get(&id).cloned())
-                .collect()
-        };
-        let _ = self.core.with_store(|s| {
-            for item in &items {
-                s.snapshot_item(item)?;
+    }
+
+    /// Bounded retry flush used when stopping a session or shutting down so a
+    /// transient SQLite busy/write error resolves before the actor exits.
+    async fn flush_dirty_before_stop(&mut self) -> CoreResult<()> {
+        let mut last_err = None;
+        for attempt in 0..3u8 {
+            match self.flush_dirty() {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt < 2 {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                }
             }
-            Ok(())
-        });
+        }
+        Err(last_err.unwrap_or_else(|| {
+            ErrorBody::new(ErrorCode::Internal, "failed to flush dirty streaming items")
+        }))
+    }
+
+    /// Persist all dirty streaming items in one SQLite transaction.
+    ///
+    /// Dirty IDs stay in `self.dirty` until SQLite commits. On error, they are
+    /// retained and `self.flush_at` is re-armed with bounded exponential backoff
+    /// so no streamed update is silently dropped.
+    fn flush_dirty(&mut self) -> CoreResult<()> {
+        self.flush_at = None;
+        if self.dirty.is_empty() {
+            self.flush_retries = 0;
+            return Ok(());
+        }
+        let (present, items): (Vec<ItemId>, Vec<Item>) = {
+            let live = self.core.live();
+            self.dirty.retain(|id| live.contains_key(id));
+            self.dirty
+                .iter()
+                .filter_map(|id| live.get(id).cloned().map(|item| (id.clone(), item)))
+                .unzip()
+        };
+        if items.is_empty() {
+            self.flush_retries = 0;
+            return Ok(());
+        }
+        match self.core.with_store(|s| s.snapshot_items(&items)) {
+            Ok(()) => {
+                for id in present {
+                    self.dirty.remove(&id);
+                }
+                self.flush_retries = 0;
+                self.arm_flush();
+                Ok(())
+            }
+            Err(err) => {
+                self.flush_retries = self.flush_retries.saturating_add(1);
+                let base = self
+                    .core
+                    .opts()
+                    .flush_interval
+                    .max(std::time::Duration::from_millis(50));
+                let shift = self.flush_retries.saturating_sub(1).min(4);
+                let backoff = base
+                    .saturating_mul(1u32 << shift)
+                    .min(std::time::Duration::from_secs(5));
+                self.flush_at = Some(tokio::time::Instant::now() + backoff);
+                tracing::warn!(
+                    thread = %self.thread.id,
+                    err = %err.message,
+                    dirty = self.dirty.len(),
+                    retry_ms = backoff.as_millis() as u64,
+                    "failed to checkpoint dirty streaming items; retaining for retry"
+                );
+                Err(err)
+            }
+        }
     }
 
     fn save_thread(&mut self) -> CoreResult<()> {
@@ -8239,6 +8400,41 @@ fn masked_reply(
     reply
 }
 
+impl Core {
+    /// Assemble a length-prefixed `ServerMsg::Snapshot` frame for `Topic::Thread`
+    /// straight from SQLite when the thread fits in a single page and has no
+    /// in-flight live streaming items. Falls back to [`Core::snapshot`] otherwise.
+    pub fn thread_snapshot_raw_frame(
+        &self,
+        sub_id: u64,
+        id: &loft_protocol::ThreadId,
+    ) -> CoreResult<loft_store::RawThreadSnapshot> {
+        let raw = self.with_store(|s| {
+            s.thread_snapshot_raw_frame(
+                sub_id,
+                id,
+                crate::item_pages::WHOLE_UP_TO,
+                loft_protocol::MAX_FRAME_LEN,
+            )
+        })?;
+        if matches!(raw, loft_store::RawThreadSnapshot::Ready { .. })
+            && self.live().values().any(|item| item.thread_id == *id)
+        {
+            return Ok(loft_store::RawThreadSnapshot::Fallback);
+        }
+        Ok(raw)
+    }
+
+    /// Release unused SQLite page-cache and scratch memory when the daemon settles
+    /// or goes idle.
+    pub fn shrink_store_memory(&self) {
+        let _ = self.with_store(|s| {
+            s.shrink_memory();
+            Ok(())
+        });
+    }
+}
+
 #[cfg(test)]
 mod reply_tests {
     use super::*;
@@ -8291,5 +8487,313 @@ mod reply_tests {
         );
         assert_eq!(kept.answers[0].answers, ["SQLite"]);
         assert_eq!(kept.answers[1].answers, ["•••"]);
+    }
+
+    #[test]
+    fn raw_thread_snapshot_falls_back_only_for_live_items_of_that_thread() {
+        let core = Core::new(
+            loft_store::Store::open_in_memory().unwrap(),
+            vec![],
+            crate::CoreOptions::default(),
+        );
+        let project = loft_protocol::Project {
+            id: loft_protocol::ProjectId::new(),
+            name: "p".into(),
+            root_path: "/tmp/p".into(),
+            created_at_ms: 1,
+            folders: Vec::new(),
+            stamp: Default::default(),
+            is_archived: false,
+            defaults: Default::default(),
+            icon: None,
+            is_muted: false,
+        };
+        let make_thread = || -> Thread {
+            serde_json::from_value(serde_json::json!({
+                "id": loft_protocol::ThreadId::new(),
+                "project_id": project.id,
+                "title": "t",
+                "harness": "fake",
+                "cwd": "/tmp/p",
+                "model": null,
+                "permission_mode": null,
+                "native_session_id": null,
+                "status": "idle",
+                "created_at_ms": 1,
+                "updated_at_ms": 1
+            }))
+            .unwrap()
+        };
+        let (t1, t2) = (make_thread(), make_thread());
+        let item1 = Item {
+            id: ItemId::new(),
+            thread_id: t1.id.clone(),
+            turn_id: None,
+            ordinal: 0,
+            status: ItemStatus::Completed,
+            body: ItemBody::AssistantMessage {
+                text: "done".into(),
+            },
+            updated_at_ms: 2,
+            parent_id: None,
+            started_at_ms: Some(1),
+        };
+        core.commit(vec![
+            Event::ProjectAdded { project },
+            Event::ThreadCreated { thread: t1.clone() },
+            Event::ThreadCreated { thread: t2.clone() },
+            Event::ItemUpserted {
+                item: item1.clone(),
+            },
+        ])
+        .unwrap();
+
+        // No live items -> Ready frame matches Core::snapshot exactly.
+        let loft_store::RawThreadSnapshot::Ready { seq, frame } =
+            core.thread_snapshot_raw_frame(7, &t1.id).unwrap()
+        else {
+            panic!("expected Ready");
+        };
+        let decoded: loft_protocol::ServerMsg = serde_json::from_slice(&frame[4..]).unwrap();
+        let expected = loft_protocol::ServerMsg::Snapshot {
+            sub_id: 7,
+            snapshot: core
+                .snapshot(&loft_protocol::Topic::Thread(t1.id.clone()))
+                .unwrap(),
+        };
+        assert_eq!(decoded, expected);
+        assert!(seq > 0);
+
+        // Live item on t2 does NOT block t1's fast path.
+        let live_t2 = Item {
+            id: ItemId::new(),
+            thread_id: t2.id.clone(),
+            turn_id: None,
+            ordinal: 0,
+            status: ItemStatus::InProgress,
+            body: ItemBody::AssistantMessage {
+                text: "streaming".into(),
+            },
+            updated_at_ms: 3,
+            parent_id: None,
+            started_at_ms: Some(3),
+        };
+        core.live().insert(live_t2.id.clone(), live_t2);
+        assert!(matches!(
+            core.thread_snapshot_raw_frame(7, &t1.id).unwrap(),
+            loft_store::RawThreadSnapshot::Ready { .. }
+        ));
+
+        // Live item on t1 forces Fallback so in-flight text is overlaid.
+        let mut live_t1 = item1;
+        live_t1.status = ItemStatus::InProgress;
+        core.live().insert(live_t1.id.clone(), live_t1);
+        assert_eq!(
+            core.thread_snapshot_raw_frame(7, &t1.id).unwrap(),
+            loft_store::RawThreadSnapshot::Fallback
+        );
+        core.shrink_store_memory();
+    }
+
+    #[tokio::test]
+    async fn flush_dirty_retains_ids_on_store_failure_and_persists_on_retry() {
+        let store = loft_store::Store::open_in_memory().unwrap();
+        let life = store.life.clone();
+        let core = Core::new(
+            store,
+            vec![],
+            crate::CoreOptions {
+                flush_interval: std::time::Duration::from_millis(50),
+                ..crate::CoreOptions::default()
+            },
+        );
+        let project = loft_protocol::Project {
+            id: loft_protocol::ProjectId::new(),
+            name: "p".into(),
+            root_path: "/tmp/p".into(),
+            created_at_ms: 1,
+            folders: Vec::new(),
+            stamp: Default::default(),
+            is_archived: false,
+            defaults: Default::default(),
+            icon: None,
+            is_muted: false,
+        };
+        let thread: Thread = serde_json::from_value(serde_json::json!({
+            "id": loft_protocol::ThreadId::new(),
+            "project_id": project.id,
+            "title": "t",
+            "harness": "fake",
+            "cwd": "/tmp/p",
+            "model": null,
+            "permission_mode": null,
+            "native_session_id": null,
+            "status": "idle",
+            "created_at_ms": 1,
+            "updated_at_ms": 1
+        }))
+        .unwrap();
+        let mut live_item = Item {
+            id: ItemId::new(),
+            thread_id: thread.id.clone(),
+            turn_id: None,
+            ordinal: 0,
+            status: ItemStatus::InProgress,
+            body: ItemBody::AssistantMessage {
+                text: "initial".into(),
+            },
+            updated_at_ms: 2,
+            parent_id: None,
+            started_at_ms: Some(1),
+        };
+        core.commit(vec![
+            Event::ProjectAdded { project },
+            Event::ThreadCreated {
+                thread: thread.clone(),
+            },
+            Event::ItemUpserted {
+                item: live_item.clone(),
+            },
+        ])
+        .unwrap();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut actor = ThreadActor {
+            queue: Vec::new(),
+            handoff_pending: false,
+            limit_hit: None,
+            is_signed_out: false,
+            resumed: false,
+            look: low_usage::Look::default(),
+            has_failed: false,
+            carries_on: false,
+            needs_mode: false,
+            send_next: false,
+            goes_after_stop: false,
+            goes_first: None,
+            is_stopped_by_person: false,
+            unread: Vec::new(),
+            back_in_line: Vec::new(),
+            for_the_turn: Vec::new(),
+            unwritten_end: None,
+            goes_back: false,
+            unread_at_stop: Vec::new(),
+            writers: Vec::new(),
+            limit_tries: 0,
+            suggest_after: None,
+            self_tx: tx.downgrade(),
+            pending_start: None,
+            after_compact: None,
+            machines_instructed: None,
+            machines_said: None,
+            is_stopped: false,
+            is_told_to_stop: false,
+            next_agent: None,
+            session_model: None,
+            pending_note: None,
+            unheard: None,
+            yes_on_its_way: Vec::new(),
+            yes_not_told: Vec::new(),
+            core: core.clone(),
+            thread: thread.clone(),
+            session: None,
+            session_key: None,
+            agent_there: None,
+            session_harness: None,
+            session_pid: None,
+            session_began: std::time::Instant::now(),
+            restart_session: false,
+            folders_left: false,
+            not_copied: Default::default(),
+            rests_soon: false,
+            waits_for: None,
+            reset_waits: false,
+            line_waits: false,
+            reset_again: None,
+            turn: None,
+            place: None,
+            held: None,
+            turn_started: false,
+            is_ready: false,
+            is_forking: false,
+            lost_chat: None,
+            lost: None,
+            turn_deferred_handoff: false,
+            active_handoff: None,
+            pending_handoff_ctx: None,
+            items: HashMap::new(),
+            left_open: HashMap::new(),
+            subagents: HashMap::new(),
+            requests: HashMap::new(),
+            setup_asked: None,
+            setup_runs: None,
+            files_found: None,
+            session_given: None,
+            none_out: None,
+            warned: Default::default(),
+            files_asked: None,
+            files_answered: Answers::default(),
+            files_by_mode: false,
+            agent_asked: HashMap::new(),
+            secret_asked: HashMap::new(),
+            handovers: 0,
+            dirty: HashSet::from([live_item.id.clone()]),
+            flush_at: None,
+            flush_retries: 0,
+            resolves_after: false,
+            is_persons: true,
+            is_in_their_words: false,
+            given_title: None,
+            named: false,
+            unprompted: false,
+            goes_ahead: false,
+            holds: false,
+            cannot_resume: false,
+            reported_done: false,
+            live_tool_order: Vec::new(),
+            rest_at: None,
+            rest_armed_at: None,
+            program: None,
+            free_since: None,
+            was_waiting: false,
+            looked: false,
+        };
+        live_item.body = ItemBody::AssistantMessage {
+            text: "initial + streamed".into(),
+        };
+        core.live().insert(live_item.id.clone(), live_item.clone());
+
+        // First flush fails -> dirty ID is retained and retry deadline is armed.
+        life.fails_once(0);
+        assert!(actor.flush_dirty().is_err());
+        assert!(actor.dirty.contains(&live_item.id));
+        assert_eq!(actor.flush_retries, 1);
+        assert!(actor.flush_at.is_some());
+
+        // Retry succeeds -> dirty set clears and SQLite holds the streamed text.
+        actor.flush_dirty().unwrap();
+        assert!(actor.dirty.is_empty());
+        assert_eq!(actor.flush_retries, 0);
+        assert!(actor.flush_at.is_none());
+        let stored = core
+            .with_store(|s| s.item(&thread.id, &live_item.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.body, live_item.body);
+
+        // Shutdown/stop retry helper recovers from a transient failure automatically.
+        live_item.body = ItemBody::AssistantMessage {
+            text: "initial + streamed + final".into(),
+        };
+        core.live().insert(live_item.id.clone(), live_item.clone());
+        actor.dirty.insert(live_item.id.clone());
+        life.fails_once(0);
+        actor.flush_dirty_before_stop().await.unwrap();
+        assert!(actor.dirty.is_empty());
+        let stored = core
+            .with_store(|s| s.item(&thread.id, &live_item.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.body, live_item.body);
     }
 }

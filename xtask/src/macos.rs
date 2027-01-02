@@ -1,5 +1,6 @@
 // Changed for Aere Agents.
-//! `cargo xtask dist-mac`: the release `.app`, `.dSYM` bundles, a UDZO `.dmg`
+//! `cargo xtask dist-mac`: the release `.app` (built with `--profile dist` and
+//! stripped after `.dSYM` extraction), `.dSYM` bundles, a ULMO (LZMA) `.dmg`
 //! with an `Applications` link and SHA-256 checksum, Developer ID signing
 //! (inside-out, hardened runtime, microphone entitlement) and optional
 //! `notarytool` + `stapler`.
@@ -89,17 +90,20 @@ environment: AERE_AGENTS_SIGN_IDENTITY, AERE_AGENTS_NOTARY_PROFILE";
         crate::build_web(true)?;
         let web = root.join("target/web");
         require_file(&web.join("index.html"), "release web client (index.html)")?;
-        require_file(
-            &web.join("loft_web_bg.wasm"),
-            "release web client (loft_web_bg.wasm)",
-        )?;
+        if !web.join("loft_web_bg.wasm.br").is_file() && !web.join("loft_web_bg.wasm").is_file() {
+            bail!(
+                "missing release web client (loft_web_bg.wasm.br): {}",
+                web.display()
+            );
+        }
 
         for triple in &targets {
             let mut build = crate::cargo();
             build.args([
                 "build",
                 "--locked",
-                "--release",
+                "--profile",
+                "dist",
                 "--target",
                 triple,
                 "-p",
@@ -107,8 +111,7 @@ environment: AERE_AGENTS_SIGN_IDENTITY, AERE_AGENTS_NOTARY_PROFILE";
                 "-p",
                 "loftd",
             ]);
-            crate::run(&mut build)
-                .with_context(|| format!("build release binaries for {triple}"))?;
+            crate::run(&mut build).with_context(|| format!("build dist binaries for {triple}"))?;
         }
 
         std::fs::create_dir_all(&out).with_context(|| format!("create {}", out.display()))?;
@@ -128,15 +131,15 @@ environment: AERE_AGENTS_SIGN_IDENTITY, AERE_AGENTS_NOTARY_PROFILE";
                 let mut lipo = Command::new("xcrun");
                 lipo.args(["lipo", "-create"]);
                 for triple in &targets {
-                    let input = root.join(format!("target/{triple}/release/{bin_name}"));
-                    require_file(&input, &format!("release binary {bin_name} for {triple}"))?;
+                    let input = root.join(format!("target/{triple}/dist/{bin_name}"));
+                    require_file(&input, &format!("dist binary {bin_name} for {triple}"))?;
                     lipo.arg(&input);
                 }
                 lipo.arg("-output").arg(&dest);
                 crate::run(&mut lipo).context("lipo the universal binary")?;
             } else {
-                let input = root.join(format!("target/{}/release/{bin_name}", targets[0]));
-                require_file(&input, &format!("release binary {bin_name}"))?;
+                let input = root.join(format!("target/{}/dist/{bin_name}", targets[0]));
+                require_file(&input, &format!("dist binary {bin_name}"))?;
                 std::fs::copy(&input, &dest)
                     .with_context(|| format!("copy {bin_name} into the bundle"))?;
             }
@@ -159,8 +162,9 @@ environment: AERE_AGENTS_SIGN_IDENTITY, AERE_AGENTS_NOTARY_PROFILE";
             .context("write Info.plist")?;
         std::fs::write(contents.join("PkgInfo"), "APPL????").context("write PkgInfo")?;
 
-        // Keep symbol bundles next to the package; they are not put inside
-        // the app the person downloads.
+        // Extract symbol bundles BEFORE stripping the shipped binaries: `strip`
+        // drops tens of megabytes of unstripped __LINKEDIT symbol tables while
+        // preserving LC_UUID so crash reports symbolicate against the `.dSYM`.
         for bin_name in [&app.executable, &app.daemon] {
             let bin = contents.join("MacOS").join(bin_name);
             let dsym = dsym_dir.join(format!("{bin_name}.dSYM"));
@@ -169,6 +173,9 @@ environment: AERE_AGENTS_SIGN_IDENTITY, AERE_AGENTS_NOTARY_PROFILE";
             crate::run(&mut dsymutil).with_context(|| format!("dsymutil {bin_name}"))?;
             let dwarf = dsym.join("Contents/Resources/DWARF").join(bin_name);
             require_file(&dwarf, &format!("DWARF file for {bin_name}"))?;
+            let mut strip = Command::new("xcrun");
+            strip.arg("strip").arg(&bin);
+            crate::run(&mut strip).with_context(|| format!("strip {bin_name}"))?;
             verify_uuids(&bin, &dwarf)?;
         }
 
@@ -197,24 +204,16 @@ environment: AERE_AGENTS_SIGN_IDENTITY, AERE_AGENTS_NOTARY_PROFILE";
 
         let dmg_name = format!("{}-{}-macos-{arch}.dmg", app.artifact_slug(), app.version);
         let dmg = out.join(&dmg_name);
-        let staging = out.join(".dmg-staging");
-        remove_dir_all_if_exists(&staging)?;
-        std::fs::create_dir_all(&staging)?;
-        let staged_app = staging.join(format!("{}.app", app.name));
-        let mut ditto = Command::new("ditto");
-        ditto.arg(&app_path).arg(&staged_app);
-        crate::run(&mut ditto).context("copy the signed app into the DMG staging folder")?;
-        std::os::unix::fs::symlink("/Applications", staging.join("Applications"))
-            .context("link /Applications in the DMG staging folder")?;
-        let mut hdiutil = Command::new("hdiutil");
-        hdiutil
-            .args(["create", "-volname", &app.name, "-srcfolder"])
-            .arg(&staging)
-            .args(["-ov", "-format", "UDZO", "-fs", "HFS+"])
-            .args(["-imagekey", "zlib-level=9"])
+        // Builds the custom A · Cue Guiding ULMO (LZMA) Finder disk image
+        // (natively supported since macOS 10.15; our minimum is 13.0).
+        let make_dmg = root.join("packaging/macos/make-dmg.sh");
+        require_file(&make_dmg, "macOS DMG builder")?;
+        let mut dmg_cmd = Command::new(&make_dmg);
+        dmg_cmd
+            .args(["--volname", &app.name])
+            .arg(&app_path)
             .arg(&dmg);
-        crate::run(&mut hdiutil).context("create the UDZO disk image")?;
-        remove_dir_all_if_exists(&staging)?;
+        crate::run(&mut dmg_cmd).context("create the ULMO disk image")?;
 
         if let Some(id) = &developer_id {
             let mut sign_dmg = Command::new("codesign");

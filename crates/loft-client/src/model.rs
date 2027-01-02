@@ -135,7 +135,9 @@ impl ThreadModel {
                 older,
                 outline,
             } => {
-                items.sort_by_key(|i| i.ordinal);
+                if !items.is_sorted_by_key(|i| i.ordinal) {
+                    items.sort_by_key(|i| i.ordinal);
+                }
                 Some(Self {
                     seq,
                     thread,
@@ -167,14 +169,14 @@ impl ThreadModel {
                 self.thread = thread.clone();
             }
             Event::TurnStarted { turn } | Event::TurnUpdated { turn } => {
-                match self.turns.iter_mut().find(|t| t.id == turn.id) {
+                match self.turns.iter_mut().rev().find(|t| t.id == turn.id) {
                     Some(t) => *t = turn.clone(),
                     None => self.turns.push(turn.clone()),
                 }
             }
             Event::ItemUpserted { item } => self.upsert_item(item.clone()),
             Event::RequestOpened { request } | Event::RequestUpdated { request } => {
-                match self.requests.iter_mut().find(|r| r.id == request.id) {
+                match self.requests.iter_mut().rev().find(|r| r.id == request.id) {
                     Some(r) => *r = request.clone(),
                     None => self.requests.push(request.clone()),
                 }
@@ -210,7 +212,7 @@ impl ThreadModel {
 
     /// Apply a streaming chunk, de-duplicating by byte offset.
     pub fn apply_delta(&mut self, delta: &Delta) -> bool {
-        let Some(item) = self.items.iter_mut().find(|i| i.id == delta.item_id) else {
+        let Some(item) = self.items.iter_mut().rev().find(|i| i.id == delta.item_id) else {
             return false;
         };
         let Some(buf) = item.body.stream_text_mut(delta.channel) else {
@@ -236,7 +238,7 @@ impl ThreadModel {
 
     fn upsert_item(&mut self, item: Item) {
         let first = self.first_ordinal();
-        match self.items.iter_mut().find(|i| i.id == item.id) {
+        match self.items.iter_mut().rev().find(|i| i.id == item.id) {
             Some(existing) => {
                 // Keep locally streamed text if the event snapshot is older.
                 *existing = item;
@@ -249,8 +251,16 @@ impl ThreadModel {
                 self.early.insert(item.id.clone(), item);
             }
             None => {
-                let pos = self.items.partition_point(|i| i.ordinal <= item.ordinal);
-                self.items.insert(pos, item);
+                if self
+                    .items
+                    .last()
+                    .is_none_or(|last| last.ordinal <= item.ordinal)
+                {
+                    self.items.push(item);
+                } else {
+                    let pos = self.items.partition_point(|i| i.ordinal <= item.ordinal);
+                    self.items.insert(pos, item);
+                }
             }
         }
     }
