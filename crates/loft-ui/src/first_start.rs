@@ -41,10 +41,10 @@ const LAUNCH_BEAT: Duration = Duration::from_millis(420);
 enum LaunchState {
     #[default]
     Idle,
-    /// Full-motion Step 4 launch beat before sending `CreateChat`.
-    Animating,
-    /// `CreateChat` is in flight; blocks duplicate clicks under both full and reduce motion.
-    Pending,
+    /// Full-motion Step 4 launch beat before sending `CreateChat` for this attempt.
+    Animating(u64),
+    /// `CreateChat` is in flight for this attempt; blocks duplicate clicks under both full and reduce motion.
+    Pending(u64),
     /// Launch failed (disconnect, stale folder, or missing agent); user retries on Step 3.
     Failed(String),
 }
@@ -89,6 +89,7 @@ pub(crate) struct FirstStart {
     cue: Entity<crate::cue::CueView>,
     step: OnboardingStep,
     launch: LaunchState,
+    launch_attempt: u64,
     chosen_agent: Option<HarnessId>,
     focused_agent: Option<HarnessId>,
     recent_folders: Vec<FolderOption>,
@@ -171,6 +172,7 @@ impl FirstStart {
             cue,
             step: OnboardingStep::Hello,
             launch: LaunchState::Idle,
+            launch_attempt: 0,
             chosen_agent: None,
             focused_agent: None,
             recent_folders: Vec::new(),
@@ -185,7 +187,15 @@ impl FirstStart {
     }
 
     fn is_launching(&self) -> bool {
-        matches!(self.launch, LaunchState::Animating | LaunchState::Pending)
+        matches!(
+            self.launch,
+            LaunchState::Animating(_) | LaunchState::Pending(_)
+        )
+    }
+
+    fn next_launch_attempt(&mut self) -> u64 {
+        self.launch_attempt = self.launch_attempt.wrapping_add(1);
+        self.launch_attempt
     }
 
     fn launch_error(&self) -> Option<&str> {
@@ -216,7 +226,7 @@ impl FirstStart {
             self.fail_launch("Connection lost. Try again once reconnected.".into(), cx);
             return;
         }
-        if self.launch == LaunchState::Animating
+        if matches!(self.launch, LaunchState::Animating(_))
             && self.selected_agent(self.store.read(cx)).is_none()
         {
             self.fail_launch("No agent is ready yet. Go back and pick one.".into(), cx);
@@ -486,12 +496,13 @@ impl FirstStart {
         if self.selected_agent(self.store.read(cx)).is_none() {
             return;
         }
+        let attempt = self.next_launch_attempt();
         if theme::reduce_motion(cx) {
-            self.launch_now(cx);
+            self.launch_now(attempt, cx);
             return;
         }
         self.step = OnboardingStep::Launch;
-        self.launch = LaunchState::Animating;
+        self.launch = LaunchState::Animating(attempt);
         let seq = self.bump_seq();
         self.cue_reaction = CueReaction::Launch(seq);
         #[cfg(all(test, feature = "test-support"))]
@@ -500,13 +511,20 @@ impl FirstStart {
             #[cfg(all(test, feature = "test-support"))]
             let _guard = guard;
             cx.background_executor().timer(LAUNCH_BEAT).await;
-            let _ = this.update(cx, |this, cx| this.launch_now(cx));
+            let _ = this.update(cx, |this, cx| {
+                if this.launch == LaunchState::Animating(attempt) {
+                    this.launch_now(attempt, cx);
+                }
+            });
         }));
         cx.notify();
     }
 
-    fn launch_now(&mut self, cx: &mut Context<Self>) {
+    fn launch_now(&mut self, attempt: u64, cx: &mut Context<Self>) {
         self.step_task = None;
+        if self.launch_attempt != attempt {
+            return;
+        }
         let (connected, agent, revision) = {
             let store = self.store.read(cx);
             (
@@ -528,7 +546,7 @@ impl FirstStart {
         };
         let folder =
             selected_folder_path(&self.folder_pick, &self.recent_folders).map(str::to_owned);
-        self.launch = LaunchState::Pending;
+        self.launch = LaunchState::Pending(attempt);
         self.store.update(cx, |store, _| {
             store.default_harness = agent.clone();
         });
@@ -537,11 +555,11 @@ impl FirstStart {
             folder,
             own_copy: false,
         };
-        request_in(
-            &self.store,
-            body,
-            cx,
-            move |this, result, cx| match result {
+        request_in(&self.store, body, cx, move |this, result, cx| {
+            if this.launch_attempt != attempt || this.launch != LaunchState::Pending(attempt) {
+                return;
+            }
+            match result {
                 Ok(Response::Thread { thread }) => {
                     this.launch = LaunchState::Idle;
                     this.step_task = None;
@@ -574,12 +592,13 @@ impl FirstStart {
                     };
                     this.fail_launch(message, cx);
                 }
-            },
-        );
+            }
+        });
         cx.notify();
     }
 
     fn fail_launch(&mut self, message: String, cx: &mut Context<Self>) {
+        let _ = self.next_launch_attempt();
         self.step_task = None;
         self.step = OnboardingStep::Folder;
         self.launch = LaunchState::Failed(message);
@@ -587,13 +606,16 @@ impl FirstStart {
         cx.notify();
     }
 
-    /// Quiets onboarding reactions on the shared `CueView` before handing off to the workspace.
+    /// Quiets onboarding reactions and cancels any armed wake timer on the shared
+    /// `CueView` before handing off to the workspace.
     fn quiet_cue_for_handoff(&mut self, cx: &mut Context<Self>) {
         self.cue_reaction = CueReaction::Calm;
         let p = Palette::of(cx);
         let news = quiet_onboarding_news();
-        self.cue
-            .update(cx, |cue, cx| cue.tell(&news, false, false, &p, cx));
+        self.cue.update(cx, |cue, cx| {
+            cue.clear_wake();
+            cue.tell(&news, false, false, &p, cx);
+        });
     }
 
     fn cue_news(&self, store: &AppStore) -> News {

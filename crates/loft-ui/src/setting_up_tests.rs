@@ -702,6 +702,90 @@ fn cue_onboarding_reduce_motion_shows_agent_drawers_immediately(cx: &mut TestApp
     assert_eq!(crate::first_start::pending_tasks(), 0);
 }
 
+/// A delayed completion from an earlier disconnected launch attempt is ignored
+/// after retry starts (even under the same selection revision).
+#[gpui::test]
+fn cue_onboarding_ignores_superseded_launch_after_disconnect_and_retry(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    let mut found = NONE;
+    found[0].1 = READY;
+    app.finds(&engine, found);
+
+    app.clicks("first-start-begin");
+    app.clicks("first-start-continue");
+    asked(&engine);
+
+    // Attempt 1 is held in flight when the daemon disconnects.
+    engine.borrow_mut().create_chat_thread = Some(thread("stale-attempt"));
+    crate::items::built::is_on_its_way();
+    app.clicks("first-start");
+
+    app.store.update(app.cx, |store, cx| {
+        store.conn = ConnState::Connecting;
+        cx.notify();
+    });
+    app.draws();
+    assert!(app.sees("first-start-launch-error"));
+
+    // Reconnect and start attempt 2 while attempt 1's detached callback is still pending.
+    app.store.update(app.cx, |store, cx| {
+        store.conn = ConnState::Connected;
+        cx.notify();
+    });
+    app.draws();
+    engine.borrow_mut().create_chat_thread = Some(thread("fresh-retry"));
+    app.clicks("first-start");
+
+    // Release both held responses in order: attempt 1 must be ignored, attempt 2 wins.
+    crate::items::built::arrives();
+    app.draws();
+    let selected = app
+        .store
+        .read_with(app.cx, |store, _| store.selected.clone());
+    assert_eq!(
+        selected,
+        Some(id("fresh-retry")),
+        "superseded attempt must neither clear the retry nor select an older chat"
+    );
+    assert_eq!(crate::first_start::pending_tasks(), 0);
+}
+
+/// Handoff explicitly cancels any armed `CueView::wake` timer before entering the workspace.
+#[gpui::test]
+fn cue_onboarding_clears_cue_wake_on_handoff(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    let mut found = NONE;
+    found[0].1 = READY;
+    app.finds(&engine, found);
+
+    app.cx.update(|_, cx| cx.set_reduce_motion(false));
+    app.waits(500);
+    app.clicks("first-start-begin");
+    app.waits(500);
+    app.clicks("first-start-continue");
+    app.waits(500);
+
+    engine.borrow_mut().create_chat_thread = Some(thread("launched"));
+    app.clicks("first-start");
+    assert!(app.sees("first-start-launch"));
+    assert!(
+        app.cx.read(|cx| app.view.read(cx).cue.read(cx).has_wake()),
+        "Cue wake is armed during Step 4 celebration"
+    );
+
+    // Advance past the 420 ms launch beat so `CreateChat` resolves and hands off.
+    app.waits(500);
+    let selected = app
+        .store
+        .read_with(app.cx, |store, _| store.selected.clone());
+    assert_eq!(selected, Some(id("launched")));
+    assert_eq!(crate::first_start::pending_tasks(), 0);
+    assert!(
+        !app.cx.read(|cx| app.view.read(cx).cue.read(cx).has_wake()),
+        "handoff must explicitly cancel CueView's armed wake timer"
+    );
+}
+
 /// What the engine says when it does nothing, or couldn't do it, is said to
 /// the person, and nothing goes on by itself later.
 #[gpui::test]
