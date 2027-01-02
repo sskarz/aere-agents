@@ -17,6 +17,10 @@ struct Engine {
     agents: HashMap<HarnessId, HarnessStatus>,
     /// Earlier chats returned for `Request::EarlierChats` during onboarding folder discovery.
     earlier: HashMap<HarnessId, Vec<loft_protocol::EarlierChat>>,
+    /// Optional error returned by `Request::CreateChat`.
+    create_chat_err: Option<&'static str>,
+    /// Optional thread returned by `Request::CreateChat` (otherwise `Response::Ok`).
+    create_chat_thread: Option<loft_protocol::Thread>,
     /// Why it does nothing with an agent.
     refuses: Option<&'static str>,
     /// Where agents may work.
@@ -92,6 +96,15 @@ impl Shown<'_> {
                         }
                         let work = work.clone();
                         Ok(Response::MachineWork { work })
+                    }
+                    Request::CreateChat { .. } => {
+                        if let Some(why) = engine.create_chat_err {
+                            Err(ErrorBody::new(loft_protocol::ErrorCode::BadRequest, why))
+                        } else if let Some(thread) = engine.create_chat_thread.clone() {
+                            Ok(Response::Thread { thread })
+                        } else {
+                            Ok(Response::Ok)
+                        }
                     }
                     Request::EarlierChats { harness, .. } => {
                         let chats = engine.earlier.get(harness).cloned().unwrap_or_default();
@@ -548,6 +561,11 @@ fn cue_onboarding_full_motion_plays_launch_beat(cx: &mut TestAppContext) {
         matches!(&begun[..], [Request::CreateChat { .. }]),
         "{begun:?}"
     );
+    assert_eq!(
+        crate::first_start::pending_tasks(),
+        0,
+        "no residual onboarding timers after launch"
+    );
 }
 
 /// Reduce Motion launches immediately with zero animation delay or idle timers.
@@ -559,6 +577,11 @@ fn cue_onboarding_reduce_motion_launches_immediately(cx: &mut TestAppContext) {
     app.finds(&engine, found);
 
     app.clicks("first-start-begin");
+    assert_eq!(
+        crate::first_start::pending_tasks(),
+        0,
+        "no spotlight timer under Reduce Motion"
+    );
     app.clicks("first-start-continue");
     asked(&engine);
     app.clicks("first-start");
@@ -567,6 +590,116 @@ fn cue_onboarding_reduce_motion_launches_immediately(cx: &mut TestAppContext) {
         matches!(&immediate[..], [Request::CreateChat { .. }]),
         "{immediate:?}"
     );
+    assert_eq!(
+        crate::first_start::pending_tasks(),
+        0,
+        "no launch timer under Reduce Motion"
+    );
+}
+
+/// Failed launch returns from Step 4 to Step 3 with an error so the user can retry.
+#[gpui::test]
+fn cue_onboarding_failed_launch_returns_to_folder_for_retry(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    let mut found = NONE;
+    found[0].1 = READY;
+    app.finds(&engine, found);
+
+    app.cx.update(|_, cx| cx.set_reduce_motion(false));
+    app.waits(500);
+    app.clicks("first-start-begin");
+    app.waits(500);
+    app.clicks("first-start-continue");
+    app.waits(500);
+
+    engine.borrow_mut().create_chat_err = Some("Folder no longer exists.");
+    asked(&engine);
+    app.clicks("first-start");
+    assert!(app.sees("first-start-launch"));
+    app.waits(500);
+    assert!(!app.sees("first-start-launch"));
+    assert!(app.sees("first-start") && app.sees("first-start-launch-error"));
+    assert_eq!(crate::first_start::pending_tasks(), 0);
+
+    // Retry succeeds once the error clears.
+    engine.borrow_mut().create_chat_err = None;
+    asked(&engine);
+    app.clicks("first-start");
+    app.waits(500);
+    let retried = asked(&engine);
+    assert!(
+        matches!(&retried[..], [Request::CreateChat { .. }]),
+        "{retried:?}"
+    );
+    assert_eq!(crate::first_start::pending_tasks(), 0);
+}
+
+/// Pending launch blocks duplicate clicks (including under Reduce Motion) and
+/// ignores stale `CreateChat` completions if a newer selection happened first.
+#[gpui::test]
+fn cue_onboarding_blocks_duplicate_launch_and_guards_selection_revision(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    let mut found = NONE;
+    found[0].1 = READY;
+    app.finds(&engine, found);
+
+    app.clicks("first-start-begin");
+    app.clicks("first-start-continue");
+    engine.borrow_mut().create_chat_thread = Some(thread("fresh"));
+    asked(&engine);
+
+    crate::items::built::is_on_its_way();
+    app.clicks("first-start");
+    app.clicks("first-start");
+    app.clicks("first-start-skip");
+    let sent = asked(&engine);
+    assert_eq!(sent.len(), 1, "at most one launch in flight: {sent:?}");
+
+    // Another selection advances `selection_revision` before the delayed onboarding response resolves.
+    app.store.update(app.cx, |store, _| {
+        store.selection_revision = store.selection_revision.wrapping_add(1);
+    });
+    crate::items::built::arrives();
+    app.draws();
+
+    let selected = app
+        .store
+        .read_with(app.cx, |store, _| store.selected.clone());
+    assert_eq!(
+        selected, None,
+        "delayed onboarding response must not clobber a newer selection revision"
+    );
+    assert!(
+        app.sees("first-start"),
+        "returns cleanly to folder controls"
+    );
+    assert_eq!(crate::first_start::pending_tasks(), 0);
+}
+
+/// Under Reduce Motion, real sign-in and API-key drawers appear immediately with zero animation wait.
+#[gpui::test]
+fn cue_onboarding_reduce_motion_shows_agent_drawers_immediately(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    let mut found = NONE;
+    found[0].1 = SIGNED_OUT;
+    found[1].1 = SIGNED_OUT;
+    app.finds(&engine, found);
+    app.clicks("first-start-begin");
+
+    // Sign-in drawer (page + pasted code field) appears immediately without waiting.
+    app.is_at(Some(AgentStep::SigningIn {
+        page: Some("https://example.com/".into()),
+        code: None,
+        takes_code: true,
+    }));
+    assert!(app.sees("agent-page-codex"));
+    app.clicks("agent-page-codex");
+    assert!(app.sees("agent-code-codex"));
+
+    // API-key drawer appears immediately on the next frame with zero animation wait.
+    app.clicks("agent-own-key-claude");
+    assert!(app.sees("keys-card"));
+    assert_eq!(crate::first_start::pending_tasks(), 0);
 }
 
 /// What the engine says when it does nothing, or couldn't do it, is said to

@@ -7,12 +7,18 @@
 
 mod body;
 mod fleck;
+mod onboarding;
 mod peek;
 mod perch;
 mod picture;
 mod play;
 
 pub use body::{Eyes, Face, HEIGHT, Mark, Point, WIDTH, at};
+pub use onboarding::{
+    CueReaction, FolderHistoryEntry, FolderOption, FolderPick, OnboardingStep,
+    insert_chosen_folder, leaf_name, merge_recent_folders, onboarding_news, quiet_onboarding_news,
+    selected_folder_path,
+};
 pub use peek::{Agents, Peek};
 pub use perch::{Doing, Ended, Job, News, Perch, Seen};
 pub use picture::{Inks, Picture, draw, draw_peek};

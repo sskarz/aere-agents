@@ -1,24 +1,25 @@
 // Changed for Aere Agents: new here.
-//! The four Direction C ("Drawn From Ink") onboarding views:
-//! Hello, Your agents, Your folder, and Launch. Pure ink, minimal words,
-//! zero red lines, and full screen-reader labels on every control.
+//! Thin GPUI view layer for the four onboarding steps, painting pure-ink
+//! pieces from `aere_ink::onboarding` with zero red lines and full
+//! screen-reader labels.
 
-use super::drawn::{self, RingLook};
-use super::folders;
-use super::{FirstStart, Step};
+use super::FirstStart;
 use crate::agent_setup::{self, AgentCard};
 use crate::buttons;
 use crate::ink;
 use crate::reader::{self, Says as _};
 use crate::theme::Palette;
+use aere_cue::{OnboardingStep, leaf_name, selected_folder_path};
+use aere_ink::{RingLook, onboarding_pocket, onboarding_ring};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    Animation, AnimationExt as _, AnyElement, Context, Entity, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window, div, ease_out_quint, prelude::FluentBuilder as _, px, relative,
 };
 use loft_protocol::{AgentAction, AgentStep, HarnessId, HarnessStatus};
+use web_time::Duration;
 
 struct NodeSpec {
     ix: usize,
@@ -28,6 +29,94 @@ struct NodeSpec {
     is_focused: bool,
     reduced: bool,
     action: AnyElement,
+}
+
+/// Dotted paper backdrop painted from `aere_ink::dots`.
+pub(super) fn dotted_paper(p: &Palette) -> AnyElement {
+    let dot = p.border.opacity(if p.dark { 0.72 } else { 0.9 });
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .overflow_hidden()
+        .child(ink::drawn(move |bounds, window, cx| {
+            let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+            for placed in aere_ink::dots(w, h) {
+                ink::place(bounds.origin, &placed, dot, window, cx);
+            }
+        }))
+        .into_any_element()
+}
+
+fn paint_ring(look: RingLook, p: &Palette) -> AnyElement {
+    let (paper, stroke) = (p.background, p.foreground);
+    ink::drawn(move |bounds, window, cx| {
+        let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        if let Some((fill, outline)) = onboarding_ring(w, h, look) {
+            if let Some(fill) = fill {
+                ink::place(bounds.origin, &fill, paper, window, cx);
+            }
+            ink::place(bounds.origin, &outline, stroke, window, cx);
+        }
+    })
+    .into_any_element()
+}
+
+fn paint_pocket(picked: bool, p: &Palette) -> AnyElement {
+    let (paper, stroke) = (p.background, p.foreground);
+    ink::drawn(move |bounds, window, cx| {
+        let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        if let Some((fill, outline)) = onboarding_pocket(w, h, picked) {
+            ink::place(bounds.origin, &fill, paper, window, cx);
+            ink::place(bounds.origin, &outline, stroke, window, cx);
+        }
+    })
+    .into_any_element()
+}
+
+fn progress_bar(share: f32, p: &Palette) -> AnyElement {
+    let fill = div()
+        .h_full()
+        .rounded_full()
+        .bg(p.foreground)
+        .w(relative(share.clamp(0.08, 1.0)));
+    div()
+        .w(px(62.))
+        .h(px(4.))
+        .rounded_full()
+        .bg(p.border)
+        .overflow_hidden()
+        .child(fill)
+        .into_any_element()
+}
+
+/// Smooth rise + fade entrance; instant and timer-free under Reduce Motion.
+fn enter(
+    id: SharedString,
+    delay_ms: u64,
+    rise: f32,
+    reduced: bool,
+    content: AnyElement,
+) -> AnyElement {
+    if reduced {
+        return content;
+    }
+    let total_ms = 300 + delay_ms;
+    let lead = (delay_ms as f32) / (total_ms as f32);
+    let anim = Animation::new(Duration::from_millis(total_ms)).with_easing(ease_out_quint());
+    div()
+        .relative()
+        .child(content)
+        .with_animation(id, anim, move |d, along| {
+            let progress = if lead <= 0. {
+                along
+            } else {
+                ((along - lead) / (1. - lead)).clamp(0., 1.)
+            };
+            d.opacity(progress).top(px(rise * (1. - progress)))
+        })
+        .into_any_element()
 }
 
 impl FirstStart {
@@ -41,11 +130,11 @@ impl FirstStart {
         let begin = buttons::main("first-start-begin")
             .label("Begin")
             .debug_selector(|| "first-start-begin".into())
-            .on_click(cx.listener(|this, _, _, cx| this.go_to(Step::Agents, cx)));
+            .on_click(cx.listener(|this, _, _, cx| this.go_to(OnboardingStep::Agents, cx)));
         let title = ink::title(52.)
             .text_color(p.foreground)
             .child(reader::title("Aere"));
-        let action = drawn::enter(
+        let action = enter(
             "first-start-hello-cta".into(),
             120,
             10.,
@@ -142,7 +231,7 @@ impl FirstStart {
                         .p_4()
                         .child(ink::sheet(p.foreground, p))
                         .child(content);
-                    agent_setup::opens(id, sheet.into_any_element())
+                    agent_setup::opens_with(id, reduced, sheet.into_any_element())
                 }))
         });
         let foot = h_flex().pt_6().gap_2().items_center().child(
@@ -150,7 +239,7 @@ impl FirstStart {
                 .label("Continue")
                 .disabled(!can_continue)
                 .debug_selector(|| "first-start-continue".into())
-                .on_click(cx.listener(|this, _, _, cx| this.go_to(Step::Folder, cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.go_to(OnboardingStep::Folder, cx))),
         );
         v_flex()
             .w_full()
@@ -204,7 +293,7 @@ impl FirstStart {
             .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                 this.hover_agent(&hover_id, *over, cx);
             }))
-            .child(drawn::ink_ring(look, p))
+            .child(paint_ring(look, p))
             .child(
                 div()
                     .when(!is_ready, |d| d.opacity(0.75))
@@ -248,7 +337,7 @@ impl FirstStart {
                     .justify_center()
                     .child(action),
             );
-        drawn::enter(
+        enter(
             SharedString::from(format!("first-start-node-{}", id.as_str())),
             60 + (ix as u64) * 70,
             12.,
@@ -264,8 +353,9 @@ impl FirstStart {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let store = self.store.read(cx);
-        let can_start = self.selected_agent(store).is_some();
-        let selected = folders::selected_path(&self.folder_pick, &self.recent_folders);
+        let launching = self.is_launching();
+        let can_start = self.selected_agent(store).is_some() && !launching;
+        let selected = selected_folder_path(&self.folder_pick, &self.recent_folders);
         let edge = self.cue.read(cx).edge();
         let has_machines = !crate::host::IS_WEB && store.remote().is_none();
 
@@ -287,14 +377,15 @@ impl FirstStart {
                 .rounded_full()
                 .border_1()
                 .border_color(p.foreground)
-                .cursor_pointer()
+                .when(!launching, |d| d.cursor_pointer())
+                .when(launching, |d| d.opacity(0.6))
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .when(is_selected, |d| d.bg(p.foreground).text_color(p.background))
                 .when(!is_selected, |d| {
                     d.bg(p.page)
                         .text_color(p.foreground)
-                        .hover(|d| d.bg(p.hover))
+                        .when(!launching, |d| d.hover(|d| d.bg(p.hover)))
                 })
                 .says(format!("Folder {}", folder.name))
                 .picked(is_selected)
@@ -332,8 +423,8 @@ impl FirstStart {
             .border_color(p.foreground)
             .bg(p.background)
             .text_color(p.foreground)
-            .hover(|d| d.bg(p.hover))
-            .cursor_pointer()
+            .when(!launching, |d| d.cursor_pointer().hover(|d| d.bg(p.hover)))
+            .when(launching, |d| d.opacity(0.6))
             .text_sm()
             .font_weight(FontWeight::SEMIBOLD)
             .says("Choose folder")
@@ -353,7 +444,7 @@ impl FirstStart {
             .items_center()
             .justify_center()
             .gap_2p5()
-            .child(drawn::ink_pocket(selected.is_some(), p))
+            .child(paint_pocket(selected.is_some(), p))
             .children(chips)
             .child(choose);
 
@@ -366,6 +457,7 @@ impl FirstStart {
             buttons::bare("first-start-machines")
                 .icon(IconName::MonitorSmartphone)
                 .label(label)
+                .disabled(launching)
                 .accessibility_label("Connect an iPhone or another computer")
                 .on_click(move |_, _, cx| {
                     crate::settings::open(
@@ -376,10 +468,22 @@ impl FirstStart {
                 })
         });
 
+        let error_line = self.launch_error().map(|message| {
+            div()
+                .pt_3()
+                .text_sm()
+                .text_color(p.danger)
+                .debug_selector(|| "first-start-launch-error".into())
+                .child(reader::line(
+                    "first-start-launch-error-text",
+                    message.to_owned(),
+                ))
+        });
+
         let title = ink::title(38.)
             .text_color(p.foreground)
             .child(reader::title("Your folder"));
-        let pocket = drawn::enter(
+        let pocket = enter(
             "first-start-folder-pocket".into(),
             60,
             10.,
@@ -393,17 +497,23 @@ impl FirstStart {
             .child(
                 buttons::bare("first-start-back")
                     .label("Back")
-                    .on_click(cx.listener(|this, _, _, cx| this.go_to(Step::Agents, cx))),
+                    .disabled(launching)
+                    .on_click(cx.listener(|this, _, _, cx| this.go_to(OnboardingStep::Agents, cx))),
             )
             .child(
                 buttons::bare("first-start-skip")
                     .label("Skip")
+                    .disabled(!can_start)
                     .debug_selector(|| "first-start-skip".into())
                     .on_click(cx.listener(|this, _, _, cx| this.skip_folder_and_launch(cx))),
             )
             .child(
                 buttons::main("first-start")
-                    .label("Start")
+                    .label(if launching {
+                        "Starting\u{2026}"
+                    } else {
+                        "Start"
+                    })
                     .disabled(!can_start)
                     .debug_selector(|| "first-start".into())
                     .on_click(cx.listener(|this, _, _, cx| this.begin_launch(cx))),
@@ -418,6 +528,7 @@ impl FirstStart {
             .child(edge)
             .child(div().pt_4().w_full().flex().justify_center().child(pocket))
             .children(machines.map(|btn| div().pt_3().child(btn)))
+            .children(error_line)
             .child(foot)
             .into_any_element()
     }
@@ -434,7 +545,7 @@ impl FirstStart {
             .unwrap_or_else(|| HarnessId(HarnessId::CLAUDE.into()));
         let agent_name = agent_setup::agent_name(&agent);
         let folder_name =
-            folders::selected_path(&self.folder_pick, &self.recent_folders).map(folders::leaf_name);
+            selected_folder_path(&self.folder_pick, &self.recent_folders).map(leaf_name);
         let heading = folder_name.clone().unwrap_or_else(|| "New chat".to_owned());
         let edge = self.cue.read(cx).edge();
 
@@ -497,7 +608,7 @@ impl FirstStart {
                             ),
                     ),
             );
-        let composer = drawn::enter(
+        let composer = enter(
             "first-start-launch-composer".into(),
             0,
             16.,
@@ -557,7 +668,7 @@ fn render_agent_action(
         (Some(step), _) if step.is_busy() => v_flex()
             .gap_1p5()
             .items_center()
-            .child(drawn::progress_bar(agent_setup::share(step), p))
+            .child(progress_bar(agent_setup::share(step), p))
             .child(card.cancel(cx))
             .into_any_element(),
         (_, None) => spinner().into_any_element(),

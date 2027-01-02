@@ -781,6 +781,18 @@ pub(crate) fn bar(share: f32, p: &Palette) -> impl IntoElement + use<> {
 
 /// Comes in under what is there already, instead of popping up.
 pub(crate) fn opens(id: impl Into<SharedString>, content: AnyElement) -> AnyElement {
+    opens_with(id, false, content)
+}
+
+/// Same as [`opens`], passing `content` straight through under Reduce Motion.
+pub(crate) fn opens_with(
+    id: impl Into<SharedString>,
+    reduced: bool,
+    content: AnyElement,
+) -> AnyElement {
+    if reduced {
+        return content;
+    }
     div()
         .w_full()
         .overflow_hidden()
@@ -824,7 +836,11 @@ impl Render for AgentCard {
             )
             .children(below.map(|(what, below)| {
                 let below = div().pl(px(32.)).pb_3().child(below);
-                opens(self.id(what), below.into_any_element())
+                opens_with(
+                    self.id(what),
+                    crate::theme::reduce_motion(cx),
+                    below.into_any_element(),
+                )
             }))
             .into_any_element()
     }

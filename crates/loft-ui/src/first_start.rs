@@ -1,17 +1,19 @@
 // Changed for Aere Agents: new here.
-//! Animated Cue onboarding: four quiet, show-don't-tell steps — Hello, Your
-//! agents, Your folder, and Launch — standing where the first chat will live
-//! until an agent is ready and the workspace opens.
+//! Thin GPUI integration for Aere's four-step animated Cue onboarding
+//! (`aere_cue::onboarding` + `aere_ink::onboarding`): Hello, Your agents,
+//! Your folder, and Launch. Stands where the first chat will live until an
+//! agent is ready and the workspace opens.
 
-mod drawn;
-mod folders;
 mod steps;
 
-use self::folders::{FolderOption, FolderPick};
 use crate::agent_setup::{self, AgentCard};
 use crate::store::{AppStore, ConnState, request_in};
 use crate::theme::{self, Palette};
-use aere_cue::{Doing, Ended, Job, News};
+use aere_cue::{
+    CueReaction, Doing, FolderHistoryEntry, FolderOption, FolderPick, Job, News, OnboardingStep,
+    insert_chosen_folder, merge_recent_folders, onboarding_news, quiet_onboarding_news,
+    selected_folder_path,
+};
 use gpui_kit::component::v_flex;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
@@ -31,33 +33,62 @@ const AGENTS: [&str; 4] = [
 
 /// Pause per detected agent during Step 2's one-shot Cue spotlight.
 const SPOTLIGHT_STEP: Duration = Duration::from_millis(420);
-/// Brief celebratory launch beat before opening the live workspace composer.
+/// Brief celebratory launch beat before sending `CreateChat` under full motion.
 const LAUNCH_BEAT: Duration = Duration::from_millis(420);
 
-/// Four-step onboarding progression.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Step {
-    Hello,
-    Agents,
-    Folder,
-    Launch,
+/// Lifecycle of the single in-flight onboarding launch request.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum LaunchState {
+    #[default]
+    Idle,
+    /// Full-motion Step 4 launch beat before sending `CreateChat`.
+    Animating,
+    /// `CreateChat` is in flight; blocks duplicate clicks under both full and reduce motion.
+    Pending,
+    /// Launch failed (disconnect, stale folder, or missing agent); user retries on Step 3.
+    Failed(String),
 }
 
-/// Discrete Cue animation reaction paired with a monotonic sequence id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum CueReaction {
-    #[default]
-    Calm,
-    Agree(u64),
-    Celebrate(u64),
-    Launch(u64),
+#[cfg(all(test, feature = "test-support"))]
+mod task_watch {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) struct Guard;
+
+    impl Guard {
+        pub(super) fn enter() -> Self {
+            ACTIVE.with(|count| count.set(count.get() + 1));
+            Self
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.with(|count| count.set(count.get().saturating_sub(1)));
+        }
+    }
+
+    pub(crate) fn active() -> usize {
+        ACTIVE.with(Cell::get)
+    }
+}
+
+/// Number of active onboarding timer tasks on this thread (tests only).
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) fn pending_tasks() -> usize {
+    task_watch::active()
 }
 
 pub(crate) struct FirstStart {
     store: Entity<AppStore>,
     cards: Vec<(Entity<AgentCard>, Subscription)>,
     cue: Entity<crate::cue::CueView>,
-    step: Step,
+    step: OnboardingStep,
+    launch: LaunchState,
     chosen_agent: Option<HarnessId>,
     focused_agent: Option<HarnessId>,
     recent_folders: Vec<FolderOption>,
@@ -138,7 +169,8 @@ impl FirstStart {
             store: store.clone(),
             cards: Vec::new(),
             cue,
-            step: Step::Hello,
+            step: OnboardingStep::Hello,
+            launch: LaunchState::Idle,
             chosen_agent: None,
             focused_agent: None,
             recent_folders: Vec::new(),
@@ -149,6 +181,17 @@ impl FirstStart {
             cue_reaction: CueReaction::Calm,
             step_task: None,
             _store: observe,
+        }
+    }
+
+    fn is_launching(&self) -> bool {
+        matches!(self.launch, LaunchState::Animating | LaunchState::Pending)
+    }
+
+    fn launch_error(&self) -> Option<&str> {
+        match &self.launch {
+            LaunchState::Failed(message) => Some(message.as_str()),
+            _ => None,
         }
     }
 
@@ -167,8 +210,18 @@ impl FirstStart {
         self.cue_reaction = CueReaction::Celebrate(seq);
     }
 
-    /// Synchronises onboarding cards, newly-ready reactions, and recent folders.
+    /// Synchronises onboarding cards, newly-ready reactions, disconnect recovery, and recent folders.
     fn on_store_changed(&mut self, cx: &mut Context<Self>) {
+        if self.is_launching() && self.store.read(cx).conn != ConnState::Connected {
+            self.fail_launch("Connection lost. Try again once reconnected.".into(), cx);
+            return;
+        }
+        if self.launch == LaunchState::Animating
+            && self.selected_agent(self.store.read(cx)).is_none()
+        {
+            self.fail_launch("No agent is ready yet. Go back and pick one.".into(), cx);
+            return;
+        }
         self.sync_cards(cx);
         let newly_ready: Vec<HarnessId> = {
             let store = self.store.read(cx);
@@ -188,10 +241,10 @@ impl FirstStart {
         for id in &newly_ready {
             self.known_ready.insert(id.clone());
         }
-        if had_known && self.step == Step::Agents && !newly_ready.is_empty() {
+        if had_known && self.step == OnboardingStep::Agents && !newly_ready.is_empty() {
             self.celebrate();
         }
-        if self.step == Step::Folder {
+        if self.step == OnboardingStep::Folder {
             self.query_recent_folders(cx);
         }
     }
@@ -231,25 +284,29 @@ impl FirstStart {
         starts_with(store)
     }
 
-    fn go_to(&mut self, next: Step, cx: &mut Context<Self>) {
+    fn go_to(&mut self, next: OnboardingStep, cx: &mut Context<Self>) {
+        if self.is_launching() {
+            return;
+        }
         self.step_task = None;
         self.focused_agent = None;
+        self.launch = LaunchState::Idle;
         self.step = next;
         match next {
-            Step::Hello => {
+            OnboardingStep::Hello => {
                 self.cue_reaction = CueReaction::Calm;
             }
-            Step::Agents => {
+            OnboardingStep::Agents => {
                 self.sync_cards(cx);
                 self.seed_known_ready(cx);
                 self.agree();
                 self.start_agent_spotlight(cx);
             }
-            Step::Folder => {
+            OnboardingStep::Folder => {
                 self.agree();
                 self.query_recent_folders(cx);
             }
-            Step::Launch => {
+            OnboardingStep::Launch => {
                 self.begin_launch(cx);
                 return;
             }
@@ -292,10 +349,14 @@ impl FirstStart {
         if detected.is_empty() {
             return;
         }
+        #[cfg(all(test, feature = "test-support"))]
+        let guard = task_watch::Guard::enter();
         self.step_task = Some(cx.spawn(async move |this, cx| {
+            #[cfg(all(test, feature = "test-support"))]
+            let _guard = guard;
             for id in detected {
                 let ok = this.update(cx, |this, cx| {
-                    if this.step != Step::Agents {
+                    if this.step != OnboardingStep::Agents {
                         return false;
                     }
                     this.focused_agent = Some(id.clone());
@@ -317,7 +378,9 @@ impl FirstStart {
         }));
     }
 
-    /// Queries each detected installed agent's existing session history once (no disk crawl).
+    /// Queries each detected installed agent's own existing session store once via
+    /// `Request::EarlierChats`. This reads only the agents' session stores and never
+    /// crawls user workspace directories or macOS TCC-protected folders.
     fn query_recent_folders(&mut self, cx: &mut Context<Self>) {
         let to_query: Vec<HarnessId> = {
             let store = self.store.read(cx);
@@ -331,14 +394,19 @@ impl FirstStart {
         };
         for harness in to_query {
             self.queried_agents.insert(harness.clone());
-            let from = harness.clone();
+            let from = harness.as_str().to_owned();
             let body = Request::EarlierChats {
                 harness,
                 after: None,
             };
             request_in(&self.store, body, cx, move |this, result, cx| {
                 if let Ok(Response::EarlierChats { page }) = result {
-                    folders::merge_from_history(&mut this.recent_folders, &from, &page.chats);
+                    let entries = page.chats.iter().map(|chat| FolderHistoryEntry {
+                        path: chat.folder.as_deref(),
+                        own_folder: chat.own_folder,
+                        updated_at_ms: chat.updated_at_ms,
+                    });
+                    merge_recent_folders(&mut this.recent_folders, &from, entries);
                     cx.notify();
                 }
             });
@@ -346,7 +414,7 @@ impl FirstStart {
     }
 
     fn hover_agent(&mut self, id: &HarnessId, over: bool, cx: &mut Context<Self>) {
-        if self.step != Step::Agents {
+        if self.step != OnboardingStep::Agents {
             return;
         }
         // User pointer takes over from the one-shot intro spotlight immediately.
@@ -367,6 +435,10 @@ impl FirstStart {
     }
 
     fn pick_recent_folder(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.is_launching() {
+            return;
+        }
+        self.launch = LaunchState::Idle;
         self.folder_pick = FolderPick::Picked(path);
         self.agree();
         self.cue.update(cx, |cue, cx| cue.swallowed(cx));
@@ -374,6 +446,10 @@ impl FirstStart {
     }
 
     fn open_folder_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_launching() {
+            return;
+        }
+        self.launch = LaunchState::Idle;
         let store = self.store.clone();
         let view = cx.entity().downgrade();
         crate::project::given::pick_folder(
@@ -383,7 +459,7 @@ impl FirstStart {
             cx,
             move |path, cx| {
                 let _ = view.update(cx, |this, cx| {
-                    if let Some(norm) = folders::insert_chosen(&mut this.recent_folders, path) {
+                    if let Some(norm) = insert_chosen_folder(&mut this.recent_folders, path) {
                         this.folder_pick = FolderPick::Picked(norm);
                         this.agree();
                         this.cue.update(cx, |cue, cx| cue.swallowed(cx));
@@ -395,11 +471,17 @@ impl FirstStart {
     }
 
     fn skip_folder_and_launch(&mut self, cx: &mut Context<Self>) {
+        if self.is_launching() {
+            return;
+        }
         self.folder_pick = FolderPick::Skipped;
         self.begin_launch(cx);
     }
 
     fn begin_launch(&mut self, cx: &mut Context<Self>) {
+        if self.is_launching() {
+            return;
+        }
         self.step_task = None;
         if self.selected_agent(self.store.read(cx)).is_none() {
             return;
@@ -408,10 +490,15 @@ impl FirstStart {
             self.launch_now(cx);
             return;
         }
-        self.step = Step::Launch;
+        self.step = OnboardingStep::Launch;
+        self.launch = LaunchState::Animating;
         let seq = self.bump_seq();
         self.cue_reaction = CueReaction::Launch(seq);
+        #[cfg(all(test, feature = "test-support"))]
+        let guard = task_watch::Guard::enter();
         self.step_task = Some(cx.spawn(async move |this, cx| {
+            #[cfg(all(test, feature = "test-support"))]
+            let _guard = guard;
             cx.background_executor().timer(LAUNCH_BEAT).await;
             let _ = this.update(cx, |this, cx| this.launch_now(cx));
         }));
@@ -420,30 +507,93 @@ impl FirstStart {
 
     fn launch_now(&mut self, cx: &mut Context<Self>) {
         self.step_task = None;
-        let folder =
-            folders::selected_path(&self.folder_pick, &self.recent_folders).map(str::to_owned);
-        let chosen = self.selected_agent(self.store.read(cx));
-        let Some(agent) = chosen else {
+        let (connected, agent, revision) = {
+            let store = self.store.read(cx);
+            (
+                store.conn == ConnState::Connected,
+                self.selected_agent(store),
+                store.selection_revision,
+            )
+        };
+        if !connected {
+            self.fail_launch(
+                "Couldn\u{2019}t reach Aere\u{2019}s engine. Try again.".into(),
+                cx,
+            );
+            return;
+        }
+        let Some(agent) = agent else {
+            self.fail_launch("No agent is ready yet. Go back and pick one.".into(), cx);
             return;
         };
-        self.store.update(cx, |store, cx| {
+        let folder =
+            selected_folder_path(&self.folder_pick, &self.recent_folders).map(str::to_owned);
+        self.launch = LaunchState::Pending;
+        self.store.update(cx, |store, _| {
             store.default_harness = agent.clone();
-            match folder {
-                None => store.new_chat(None, cx),
-                Some(folder) => {
-                    let body = Request::CreateChat {
-                        harness: agent,
-                        folder: Some(folder),
-                        own_copy: false,
-                    };
-                    store.request(body, cx, |store, resp, cx| {
-                        if let Response::Thread { thread } = resp {
+        });
+        let body = Request::CreateChat {
+            harness: agent,
+            folder,
+            own_copy: false,
+        };
+        request_in(
+            &self.store,
+            body,
+            cx,
+            move |this, result, cx| match result {
+                Ok(Response::Thread { thread }) => {
+                    this.launch = LaunchState::Idle;
+                    this.step_task = None;
+                    let selected = this.store.update(cx, |store, cx| {
+                        if store.selection_revision == revision {
                             store.select_thread(thread.id, cx);
+                            true
+                        } else {
+                            false
                         }
                     });
+                    if selected {
+                        this.quiet_cue_for_handoff(cx);
+                    } else {
+                        this.step = OnboardingStep::Folder;
+                        cx.notify();
+                    }
                 }
-            }
-        });
+                Ok(_) => {
+                    this.launch = LaunchState::Idle;
+                    this.step_task = None;
+                    this.step = OnboardingStep::Folder;
+                    cx.notify();
+                }
+                Err(err) => {
+                    let message = if err.message.trim().is_empty() {
+                        "Couldn\u{2019}t start the chat. Pick another folder or try again.".into()
+                    } else {
+                        err.message
+                    };
+                    this.fail_launch(message, cx);
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    fn fail_launch(&mut self, message: String, cx: &mut Context<Self>) {
+        self.step_task = None;
+        self.step = OnboardingStep::Folder;
+        self.launch = LaunchState::Failed(message);
+        self.cue_reaction = CueReaction::Calm;
+        cx.notify();
+    }
+
+    /// Quiets onboarding reactions on the shared `CueView` before handing off to the workspace.
+    fn quiet_cue_for_handoff(&mut self, cx: &mut Context<Self>) {
+        self.cue_reaction = CueReaction::Calm;
+        let p = Palette::of(cx);
+        let news = quiet_onboarding_news();
+        self.cue
+            .update(cx, |cue, cx| cue.tell(&news, false, false, &p, cx));
     }
 
     fn cue_news(&self, store: &AppStore) -> News {
@@ -466,26 +616,7 @@ impl FirstStart {
                 _ => {}
             }
         }
-        let (answer, ended) = match self.cue_reaction {
-            CueReaction::Calm => (None, None),
-            CueReaction::Agree(seq) => (Some((format!("first-start-agree-{seq}"), true)), None),
-            CueReaction::Celebrate(seq) => (
-                None,
-                Some((format!("first-start-ready-{seq}"), Ended::Well, 10.)),
-            ),
-            CueReaction::Launch(seq) => (
-                None,
-                Some((format!("first-start-launch-{seq}"), Ended::Well, 150.)),
-            ),
-        };
-        News {
-            chat: "first start".into(),
-            is_new: self.step != Step::Launch,
-            job,
-            ended,
-            answer,
-            ..Default::default()
-        }
+        onboarding_news(self.step, self.cue_reaction, job)
     }
 }
 
@@ -498,10 +629,10 @@ impl Render for FirstStart {
             .update(cx, |cue, cx| cue.tell(&news, true, false, &p, cx));
 
         let body = match self.step {
-            Step::Hello => self.render_hello(reduced, &p, cx),
-            Step::Agents => self.render_agents(reduced, &p, window, cx),
-            Step::Folder => self.render_folder(reduced, &p, cx),
-            Step::Launch => self.render_launch(reduced, &p, cx),
+            OnboardingStep::Hello => self.render_hello(reduced, &p, cx),
+            OnboardingStep::Agents => self.render_agents(reduced, &p, window, cx),
+            OnboardingStep::Folder => self.render_folder(reduced, &p, cx),
+            OnboardingStep::Launch => self.render_launch(reduced, &p, cx),
         };
 
         v_flex()
@@ -512,7 +643,7 @@ impl Render for FirstStart {
             .justify_center()
             .px_6()
             .debug_selector(|| "first-start-stage".into())
-            .child(drawn::dotted_paper(&p))
+            .child(steps::dotted_paper(&p))
             .child(body)
             .child(self.cue.clone())
     }
