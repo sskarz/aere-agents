@@ -320,7 +320,7 @@ fn parse_feed(xml: &str) -> Option<RawFeed> {
                 text.clear();
             }
             Event::Text(event) => append_text(&mut text, &event.xml10_content())?,
-            Event::CData(data) => append_text(&mut text, &String::from_utf8_lossy(&data))?,
+            Event::CData(data) => append_text(&mut text, &data)?,
             Event::GeneralRef(reference) => {
                 if let Ok(Some(ch)) = reference.resolve_char_ref() {
                     if text.len() + ch.len_utf8() > MAX_FIELD_CHARS {
