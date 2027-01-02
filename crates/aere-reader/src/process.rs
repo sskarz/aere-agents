@@ -115,14 +115,27 @@ fn receive<T: DeserializeOwned>(from: &mut impl Read, most: u32) -> io::Result<T
     postcard::from_bytes(&exactly(from, length)?).map_err(io::Error::other)
 }
 
-/// The next `length` bytes. Pre-allocates up to 16 MiB so large page bitmaps
-/// avoid repeated doubling reallocations without letting a hostile length OOM.
+/// The next `length` bytes, read incrementally in bounded chunks so an
+/// untrusted length header never reserves memory before bytes actually arrive.
 fn exactly(from: &mut impl Read, length: u32) -> io::Result<Vec<u8>> {
-    const INITIAL_CAP: usize = 16 * 1024 * 1024;
-    let mut bytes = Vec::with_capacity((length as usize).min(INITIAL_CAP));
-    from.take(length.into()).read_to_end(&mut bytes)?;
-    if bytes.len() != length as usize {
-        return Err(io::ErrorKind::UnexpectedEof.into());
+    const CHUNK: usize = 64 * 1024;
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; CHUNK];
+    let mut remaining = length as usize;
+    while remaining > 0 {
+        let want = remaining.min(CHUNK);
+        let got = match from.read(&mut buf[..want]) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            res => res?,
+        };
+        if got == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        bytes
+            .try_reserve(got)
+            .map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err))?;
+        bytes.extend_from_slice(&buf[..got]);
+        remaining -= got;
     }
     Ok(bytes)
 }
@@ -154,20 +167,26 @@ fn read_and_answer() -> io::Result<()> {
     output.write_all(HELLO.as_bytes())?;
     output.flush()?;
     let open: Open = receive(&mut input, MAX_QUESTION)?;
-    let document = match open.document {
-        None => None,
-        Some(kind) => {
-            let bytes = exactly(&mut input, kind.length)?;
-            Some((kind, bytes))
-        }
-    };
-    drop(input);
     if !memory::limit(open.memory) {
         return send(
             &mut output,
             &Answer::<Contents>::Err("this program can't limit its memory".into()),
         );
     }
+    let document = match open.document {
+        None => None,
+        Some(kind) => {
+            if u64::from(kind.length) > loft_docs::MAX_FILE_BYTES {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+            if (kind.length as usize) > open.memory {
+                std::process::exit(memory::TOO_MUCH);
+            }
+            let bytes = exactly(&mut input, kind.length)?;
+            Some((kind, bytes))
+        }
+    };
+    drop(input);
     // From here on something always listens: the app's end is this one's, however long the document takes.
     let (questions, asked) = mpsc::sync_channel(0);
     std::thread::spawn(move || {
@@ -286,6 +305,13 @@ impl Program {
 
     /// See [`crate::open`].
     pub async fn open(&self, kind: DocKind, ext: &str, bytes: Vec<u8>) -> anyhow::Result<Opened> {
+        if bytes.len() as u64 > loft_docs::MAX_FILE_BYTES {
+            bail!(
+                "the file is too large to preview ({:.1} MB; the limit is {} MB)",
+                bytes.len() as f64 / (1024.0 * 1024.0),
+                loft_docs::MAX_FILE_BYTES / (1024 * 1024)
+            );
+        }
         let document = Kind {
             kind,
             ext: ext.chars().take(16).collect(),
@@ -636,5 +662,19 @@ mod tests {
         go.send(()).unwrap();
         last.recv().unwrap();
         assert!(!*ran.lock().unwrap());
+    }
+
+    #[test]
+    fn truncated_input_with_huge_length_fails_without_reserving() {
+        let mut short = io::Cursor::new(b"short".as_slice());
+        let err = exactly(&mut short, u32::MAX).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        let mut header_only = io::Cursor::new(u32::MAX.to_le_bytes());
+        let err = receive::<Vec<u8>>(&mut header_only, u32::MAX).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        let mut exact = io::Cursor::new(b"hello world".as_slice());
+        assert_eq!(exactly(&mut exact, 11).unwrap(), b"hello world");
     }
 }

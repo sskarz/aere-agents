@@ -475,10 +475,16 @@ fn load_custom_one(dir: &Path, stem: &str) -> Option<Theme> {
 
 /// The theme `id` (falls back to Paper).
 pub fn find(home: &Path, id: &str) -> Theme {
-    if let Some(stem) = id.strip_prefix("custom:")
-        && let Some(theme) = load_custom_one(&themes_dir(home), stem)
-    {
-        return theme;
+    if let Some(stem) = id.strip_prefix("custom:") {
+        let dir = themes_dir(home);
+        if let Some(theme) = load_custom_one(&dir, stem) {
+            return theme;
+        }
+        // Fallback to directory discovery for non-UTF-8 or backslash-containing
+        // Unix filenames whose lossy ID doesn't round-trip through a path join.
+        if let Some(theme) = load_custom(&dir).into_iter().find(|t| t.id == id) {
+            return theme;
+        }
     }
     let mut built = builtins();
     let ix = built.iter().position(|t| t.id == id).unwrap_or(0);
@@ -640,5 +646,36 @@ mod tests {
         assert_eq!(mix(0x000000, 0xffffff, 0.5), 0x808080);
         assert_eq!(text_on(0xffffff), 0x111111);
         assert_eq!(text_on(0x1d4ed8), 0xffffff);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finds_custom_theme_with_non_canonical_unix_filename() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = find(dir.path(), "glacier").file;
+        let tdir = themes_dir(dir.path());
+        std::fs::create_dir_all(&tdir).unwrap();
+        std::fs::write(tdir.join(r"a\b.toml"), to_toml(&file)).unwrap();
+        let listed = load_custom(&tdir);
+        assert_eq!(listed.len(), 1);
+        let found = find(dir.path(), &listed[0].id);
+        assert_eq!(found.id, listed[0].id);
+        assert_eq!(found.file, file);
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt as _;
+            let dir2 = tempfile::tempdir().unwrap();
+            let tdir2 = themes_dir(dir2.path());
+            std::fs::create_dir_all(&tdir2).unwrap();
+            let raw = OsString::from_vec(b"bad-\xff.toml".to_vec());
+            std::fs::write(tdir2.join(raw), to_toml(&file)).unwrap();
+            let listed2 = load_custom(&tdir2);
+            assert_eq!(listed2.len(), 1);
+            let found2 = find(dir2.path(), &listed2[0].id);
+            assert_eq!(found2.id, listed2[0].id);
+            assert_eq!(found2.file, file);
+        }
     }
 }

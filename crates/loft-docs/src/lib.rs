@@ -25,6 +25,7 @@ mod dom;
 mod md;
 mod opc;
 pub mod pdf;
+mod pdf_marks;
 pub mod pictures;
 mod pptx;
 pub mod scene;

@@ -359,7 +359,7 @@ pub fn copy_env_files(from: &Path, to: &Path) -> Vec<String> {
     copy_untracked(from, to, &[".env*".to_owned()], None)
 }
 
-/// `*` and `?` glob match on one path component (O(N) iterative, zero allocations).
+/// `*` and `?` glob match on one path component (iterative, zero allocations).
 fn wildcard(pattern: &str, name: &str) -> bool {
     let (mut p, mut n) = (pattern, name);
     let mut star: Option<(&str, &str)> = None;

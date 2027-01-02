@@ -115,22 +115,24 @@ pub fn trigger(text: &str, cursor: usize) -> Option<(Kind, Range<usize>, String)
 
 /// The commands whose name starts with `query`, in the agent's order.
 pub fn match_commands(commands: &[SlashCommandInfo], query: &str) -> Vec<SlashCommandInfo> {
-    if query.is_ascii() {
-        let q = query.as_bytes();
-        return commands
-            .iter()
-            .filter(|c| {
-                c.name
+    let query_ascii = query.is_ascii();
+    let q_bytes = query.as_bytes();
+    let mut q_lower = (!query_ascii).then(|| query.to_lowercase());
+    commands
+        .iter()
+        .filter(|c| {
+            if query_ascii && c.name.is_ascii() {
+                return c
+                    .name
                     .as_bytes()
-                    .get(..q.len())
-                    .is_some_and(|head| head.eq_ignore_ascii_case(q))
-            })
-            .cloned()
-            .collect();
-    }
-    let q = query.to_lowercase();
-    let starts = |c: &&SlashCommandInfo| c.name.to_lowercase().starts_with(&q);
-    commands.iter().filter(starts).cloned().collect()
+                    .get(..q_bytes.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(q_bytes));
+            }
+            let q = q_lower.get_or_insert_with(|| query.to_lowercase());
+            c.name.to_lowercase().starts_with(q.as_str())
+        })
+        .cloned()
+        .collect()
 }
 
 /// Commands as names only (agents that don't describe them).
@@ -343,5 +345,14 @@ mod tests {
         assert_eq!(names("co"), ["Compact", "context"]);
         assert_eq!(names("").len(), 4);
         assert_eq!(names("over"), [""; 0]);
+
+        // Unicode names that lowercase to ASCII (Kelvin sign U+212A → 'k') still match
+        // ASCII queries in the agent's original order.
+        let unicode_cmds = bare_commands(&["\u{212A}ey", "keep", "Other"].map(String::from));
+        let found: Vec<String> = match_commands(&unicode_cmds, "k")
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(found, ["\u{212A}ey", "keep"]);
     }
 }
