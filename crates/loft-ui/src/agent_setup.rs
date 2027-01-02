@@ -368,12 +368,17 @@ impl AgentCard {
 
     /// Once a way to sign in was picked and its page is known. (The agents that are signed in to by their own program have that open it.)
     fn opens_page(&mut self, cx: &mut Context<Self>) {
+        let step = self.store.read(cx).agent_step(&self.agent).cloned();
+        if !matches!(step, Some(AgentStep::SigningIn { .. })) {
+            // The next one has a page and a code of its own.
+            (self.opened, self.code) = (false, None);
+        }
         if !self.picked {
             return;
         }
-        let page = match self.store.read(cx).agent_step(&self.agent) {
+        let page = match step {
             Some(AgentStep::Choosing { .. } | AgentStep::SigningIn { page: None, .. }) => return,
-            Some(AgentStep::SigningIn { page, .. }) => page.clone(),
+            Some(AgentStep::SigningIn { page, .. }) => page,
             _ => None,
         };
         self.picked = false;
@@ -794,10 +799,6 @@ impl Render for AgentCard {
         let store = self.store.read(cx);
         let status = store.harness_status.get(&self.agent).cloned();
         let step = store.agent_step(&self.agent).cloned();
-        if !matches!(step, Some(AgentStep::SigningIn { .. })) {
-            // The next one has a page and a code of its own.
-            (self.opened, self.code) = (false, None);
-        }
         if self.in_settings {
             return self.row_in_settings(status.as_ref(), step.as_ref(), &p, window, cx);
         }

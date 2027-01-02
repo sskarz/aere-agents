@@ -15,6 +15,8 @@ use std::rc::Rc;
 struct Engine {
     asked: Vec<Request>,
     agents: HashMap<HarnessId, HarnessStatus>,
+    /// Earlier chats returned for `Request::EarlierChats` during onboarding folder discovery.
+    earlier: HashMap<HarnessId, Vec<loft_protocol::EarlierChat>>,
     /// Why it does nothing with an agent.
     refuses: Option<&'static str>,
     /// Where agents may work.
@@ -90,6 +92,15 @@ impl Shown<'_> {
                         }
                         let work = work.clone();
                         Ok(Response::MachineWork { work })
+                    }
+                    Request::EarlierChats { harness, .. } => {
+                        let chats = engine.earlier.get(harness).cloned().unwrap_or_default();
+                        let page = loft_protocol::EarlierPage {
+                            chats,
+                            next: None,
+                            deletes_copies: false,
+                        };
+                        Ok(Response::EarlierChats { page })
                     }
                     _ => Ok(Response::Ok),
                 }
@@ -197,17 +208,23 @@ const NONE: [(&str, (bool, bool)); 3] = [
 fn the_first_start_waits_for_an_agent_and_leads_to_a_chat(cx: &mut TestAppContext) {
     let (mut app, engine) = new_app(cx);
     app.finds(&engine, NONE);
-    app.clicks("first-start");
-    assert_eq!(asked(&engine), [], "there is nobody to talk to");
+    assert!(app.sees("first-start-begin"));
+    app.clicks("first-start-begin");
+    app.clicks("first-start-continue");
+    assert!(!app.sees("first-start"), "there is nobody to talk to");
+    assert_eq!(asked(&engine), []);
 
     let mut found = NONE;
     found[1].1 = SIGNED_OUT;
     app.finds(&engine, found);
-    app.clicks("first-start");
-    assert_eq!(asked(&engine), [], "Codex would answer nothing");
+    app.clicks("first-start-continue");
+    assert!(!app.sees("first-start"), "Codex would answer nothing");
+    assert_eq!(asked(&engine), []);
 
     found[1].1 = READY;
     app.finds(&engine, found);
+    app.clicks("first-start-continue");
+    assert!(app.sees("first-start"));
     app.clicks("first-start");
     let begun = asked(&engine);
     assert!(
@@ -219,10 +236,10 @@ fn the_first_start_waits_for_an_agent_and_leads_to_a_chat(cx: &mut TestAppContex
 
     app.gets("chat", 3);
     app.opens("chat");
-    assert!(!app.sees("first-start"));
+    assert!(!app.sees("first-start-stage"));
 }
 
-/// Which agent a "Set up" is of, and how it stands with it.
+/// Which agent a "Set up" is of, and how it stands with it (never Copilot).
 #[gpui::test]
 fn a_reader_hears_each_agent_at_the_first_start(cx: &mut TestAppContext) {
     let mut app = Shown::listening(cx);
@@ -230,19 +247,29 @@ fn a_reader_hears_each_agent_at_the_first_start(cx: &mut TestAppContext) {
     let mut found = NONE;
     found[1].1 = READY;
     app.finds(&engine, found);
+    assert!(app.tree().has("Begin"));
+    app.reader_presses("Begin");
     let said = app.tree().of(gpui_kit::accesskit::Role::Group);
     // (A Mac says "Mac".)
     let missing = match crate::host::is_mac() {
         true => "Claude Code: Not on this Mac yet",
         false => "Claude Code: Not on this computer yet",
     };
+    let antigravity_missing = match crate::host::is_mac() {
+        true => "Antigravity: Not on this Mac yet",
+        false => "Antigravity: Not on this computer yet",
+    };
     for words in [
         missing,
         "Codex: ✓ Ready · your ChatGPT sign-in",
-        "GitHub Copilot: Not installed",
+        antigravity_missing,
     ] {
         assert!(said.iter().any(|it| it == words), "{words}: {said:#?}");
     }
+    assert!(
+        !said.iter().any(|it| it.contains("Copilot")),
+        "Copilot never appears in onboarding: {said:#?}"
+    );
 }
 
 /// Who pays with a key, and has no account, comes past it too.
@@ -252,6 +279,7 @@ fn the_first_start_takes_a_key_as_well(cx: &mut TestAppContext) {
     let mut found = NONE;
     found[0].1 = SIGNED_OUT;
     app.finds(&engine, found);
+    app.clicks("first-start-begin");
     assert!(app.sees("agent-own-key-claude") && !app.sees("agent-own-key-codex"));
     app.clicks("agent-own-key-claude");
     app.waits(400);
@@ -275,6 +303,7 @@ fn the_first_start_takes_a_key_as_well(cx: &mut TestAppContext) {
     app.draws();
     assert!(!app.sees("keys-card") && !app.sees("agent-own-key-claude"));
     asked(&engine);
+    app.clicks("first-start-continue");
     app.clicks("first-start");
     let begun = asked(&engine);
     let is_chat = matches!(&begun[..], [Request::CreateChat { .. }]);
@@ -288,7 +317,7 @@ fn the_first_start_comes_to_nobody_who_is_past_it(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.draws();
     assert!(
-        !app.sees("first-start"),
+        !app.sees("first-start-stage"),
         "which chats there are isn't known"
     );
     let engine = app.has_engine();
@@ -297,9 +326,9 @@ fn the_first_start_comes_to_nobody_who_is_past_it(cx: &mut TestAppContext) {
         app.draws();
     };
     conn(&mut app, ConnState::Connecting);
-    assert!(!app.sees("first-start"), "nor without the engine");
+    assert!(!app.sees("first-start-stage"), "nor without the engine");
     conn(&mut app, ConnState::Connected);
-    assert!(app.sees("first-start"));
+    assert!(app.sees("first-start-stage"));
 
     // The first chat is there, and then none is open.
     let closes = |app: &mut Shown| {
@@ -315,7 +344,7 @@ fn the_first_start_comes_to_nobody_who_is_past_it(cx: &mut TestAppContext) {
     app.gets("chat", 3);
     app.opens("chat");
     closes(&mut app);
-    assert!(!app.sees("first-start"));
+    assert!(!app.sees("first-start-stage"));
 
     // Nor when that chat is deleted: the project made for it stays.
     app.store.update(app.cx, |store, _| {
@@ -323,7 +352,7 @@ fn the_first_start_comes_to_nobody_who_is_past_it(cx: &mut TestAppContext) {
         store.workspace.projects.push(some_project());
     });
     closes(&mut app);
-    assert!(!app.sees("first-start"));
+    assert!(!app.sees("first-start-stage"));
 }
 
 fn some_project() -> loft_protocol::Project {
@@ -352,7 +381,7 @@ fn the_first_start_comes_again_once_no_agent_is_left(cx: &mut TestAppContext) {
         app.draws();
     };
     nobody_open(&mut app);
-    assert!(!app.sees("first-start"), "nobody has looked yet");
+    assert!(!app.sees("first-start-stage"), "nobody has looked yet");
     // (All that Aere knows, not only the three.)
     for (id, _) in crate::settings::agents() {
         let absent = status(false, false);
@@ -360,7 +389,7 @@ fn the_first_start_comes_again_once_no_agent_is_left(cx: &mut TestAppContext) {
     }
     app.finds(&engine, NONE);
     nobody_open(&mut app);
-    assert!(app.sees("first-start"));
+    assert!(app.sees("first-start-stage"));
 }
 
 #[gpui::test]
@@ -378,6 +407,8 @@ fn the_first_chat_is_with_the_usual_agent_if_it_can_answer(cx: &mut TestAppConte
     let mut found = NONE;
     found[2].1 = SIGNED_OUT;
     app.finds(&engine, found);
+    app.clicks("first-start-begin");
+    app.clicks("first-start-continue");
     assert_eq!(usual(&mut app), agent(HarnessId::OPENCODE));
     (found[0].1, found[1].1, found[2].1) = (READY, READY, READY);
     app.finds(&engine, found);
@@ -387,12 +418,164 @@ fn the_first_chat_is_with_the_usual_agent_if_it_can_answer(cx: &mut TestAppConte
     }
 }
 
+/// Direction C 4-step Cue onboarding: Hello -> Agents -> recent agent folders + Skip -> Launch.
+#[gpui::test]
+fn cue_onboarding_four_steps_recent_folders_and_skip(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    let earlier = |path: &str, own_folder: bool, updated_at_ms: i64| loft_protocol::EarlierChat {
+        id: path.into(),
+        folder: Some(path.into()),
+        own_folder,
+        updated_at_ms: Some(updated_at_ms),
+        ..Default::default()
+    };
+    {
+        let mut eng = engine.borrow_mut();
+        eng.earlier.insert(
+            agent(HarnessId::CLAUDE),
+            vec![
+                earlier("/tmp/aere-scratch", true, 900),
+                earlier("/tmp/code/my-app", false, 500),
+            ],
+        );
+        eng.earlier.insert(
+            agent(HarnessId::CODEX),
+            vec![earlier("/tmp/code/website", false, 400)],
+        );
+    }
+    let found = [
+        (HarnessId::CLAUDE, READY),
+        (HarnessId::CODEX, READY),
+        (HarnessId::OPENCODE, ABSENT),
+    ];
+    app.finds(&engine, found);
+
+    // Step 1: Hello
+    assert!(app.sees("first-start-begin"));
+    app.clicks("first-start-begin");
+
+    // Step 2: Your agents (pick Claude Code ring)
+    assert!(app.sees("first-start-ring-claude") && app.sees("first-start-ring-codex"));
+    app.clicks("first-start-ring-claude");
+    app.clicks("first-start-continue");
+    app.draws();
+
+    // Step 3: Your folder (only non-scratch recent agent folders + Choose… + Skip)
+    assert!(app.sees("first-start-folder-0") && app.sees("first-start-folder-1"));
+    assert!(!app.sees("first-start-folder-2"));
+    assert!(app.sees("first-start-choose-folder") && app.sees("first-start-skip"));
+
+    // Select second recent folder (`website`) and start.
+    app.clicks("first-start-folder-1");
+    asked(&engine);
+    app.clicks("first-start");
+    let begun = asked(&engine);
+    assert_eq!(
+        begun,
+        [Request::CreateChat {
+            harness: agent(HarnessId::CLAUDE),
+            folder: Some("/tmp/code/website".into()),
+            own_copy: false,
+        }]
+    );
+
+    // Skip clears folder and launches with None.
+    app.clicks("first-start-skip");
+    let skipped = asked(&engine);
+    assert_eq!(
+        skipped,
+        [Request::CreateChat {
+            harness: agent(HarnessId::CLAUDE),
+            folder: None,
+            own_copy: false,
+        }]
+    );
+}
+
+/// Clicking `Choose…` on Step 3 opens Aere's inline FolderPicker and passes the picked folder to launch.
+#[gpui::test]
+fn cue_onboarding_choose_opens_inline_folder_picker(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    let engine = app.has_engine();
+    let mut found = NONE;
+    found[0].1 = READY;
+    app.finds(&engine, found);
+
+    app.reader_presses("Begin");
+    app.reader_presses("Continue");
+    assert!(app.tree().has("Choose folder"));
+    app.reader_presses("Choose folder");
+
+    let tree = app.tree();
+    assert!(tree.has("Use this folder") && tree.has("The folder above"));
+    asked(&engine);
+    app.reader_presses("Use this folder");
+    app.reader_presses("Start");
+    let begun = asked(&engine);
+    assert!(
+        matches!(
+            &begun[..],
+            [Request::CreateChat {
+                folder: Some(_),
+                ..
+            }]
+        ),
+        "{begun:?}"
+    );
+}
+
+/// Full motion plays Step 4's brief Cue launch beat before creating the chat.
+#[gpui::test]
+fn cue_onboarding_full_motion_plays_launch_beat(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    let mut found = NONE;
+    found[0].1 = READY;
+    app.finds(&engine, found);
+
+    app.cx.update(|_, cx| cx.set_reduce_motion(false));
+    app.waits(500);
+    app.clicks("first-start-begin");
+    app.waits(500);
+    app.clicks("first-start-continue");
+    app.waits(500);
+    asked(&engine);
+    app.clicks("first-start");
+    assert!(app.sees("first-start-launch"));
+    assert_eq!(asked(&engine), [], "brief launch beat runs first");
+    app.waits(500);
+    let begun = asked(&engine);
+    assert!(
+        matches!(&begun[..], [Request::CreateChat { .. }]),
+        "{begun:?}"
+    );
+}
+
+/// Reduce Motion launches immediately with zero animation delay or idle timers.
+#[gpui::test]
+fn cue_onboarding_reduce_motion_launches_immediately(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    let mut found = NONE;
+    found[0].1 = READY;
+    app.finds(&engine, found);
+
+    app.clicks("first-start-begin");
+    app.clicks("first-start-continue");
+    asked(&engine);
+    app.clicks("first-start");
+    let immediate = asked(&engine);
+    assert!(
+        matches!(&immediate[..], [Request::CreateChat { .. }]),
+        "{immediate:?}"
+    );
+}
+
 /// What the engine says when it does nothing, or couldn't do it, is said to
 /// the person, and nothing goes on by itself later.
 #[gpui::test]
 fn what_does_not_work_is_said_and_over(cx: &mut TestAppContext) {
     let (mut app, engine) = new_app(cx);
     app.finds(&engine, NONE);
+    app.clicks("first-start-begin");
     let said = Rc::new(RefCell::new(Vec::new()));
     let hears = said.clone();
     let _heard = app.cx.update(|_, cx| {
@@ -492,6 +675,7 @@ fn a_page_that_asks_for_a_code_comes_with_it(cx: &mut TestAppContext) {
     let mut found = NONE;
     found[1].1 = SIGNED_OUT;
     app.finds(&engine, found);
+    app.clicks("first-start-begin");
     let signs_in = |page: &str, code: Option<&str>| {
         Some(AgentStep::SigningIn {
             page: Some(page.into()),
@@ -518,6 +702,7 @@ fn a_page_that_asks_for_a_code_comes_with_it(cx: &mut TestAppContext) {
 fn an_agent_that_was_set_up_is_signed_in_to_next(cx: &mut TestAppContext) {
     let (mut app, engine) = new_app(cx);
     app.finds(&engine, NONE);
+    app.clicks("first-start-begin");
     app.clicks("agent-set-up-codex");
     assert_eq!(asked(&engine), [codex(AgentAction::SetUp)]);
     app.is_at(Some(AgentStep::Downloading { done: 1, total: 2 }));
@@ -552,6 +737,7 @@ fn an_agent_that_was_set_up_is_signed_in_to_next(cx: &mut TestAppContext) {
 fn a_download_that_is_given_up_leads_to_no_sign_in(cx: &mut TestAppContext) {
     let (mut app, engine) = new_app(cx);
     app.finds(&engine, NONE);
+    app.clicks("first-start-begin");
     app.clicks("agent-set-up-codex");
     app.is_at(Some(AgentStep::Unpacking));
     app.clicks("agent-cancel-codex");
@@ -571,6 +757,7 @@ fn the_code_from_the_page_goes_to_the_agent_and_nowhere_else(cx: &mut TestAppCon
     let mut found = NONE;
     found[1].1 = SIGNED_OUT;
     app.finds(&engine, found);
+    app.clicks("first-start-begin");
     app.is_at(Some(AgentStep::SigningIn {
         page: Some("https://example.com/".into()),
         code: None,
