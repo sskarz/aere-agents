@@ -3,6 +3,8 @@
 //! is answered at all.
 
 use std::borrow::Cow;
+use std::io::Read as _;
+use std::sync::OnceLock;
 
 use percent_encoding::percent_decode_str;
 use serde_json::Value;
@@ -57,6 +59,26 @@ const OWN: [&str; 7] = [
     CANVAS_STYLE_FILE,
     DOC_FILE,
 ];
+
+/// Decompresses the embedded Mermaid bundle on first diagram request so the
+/// daemon keeps ~2.5 MiB off its binary and allocates nothing until needed.
+fn mermaid_js() -> &'static [u8] {
+    static MERMAID_JS: OnceLock<Vec<u8>> = OnceLock::new();
+    MERMAID_JS.get_or_init(|| {
+        const GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mermaid.min.js.gz"));
+        let mut out = Vec::with_capacity(3_600_000);
+        match flate2::read::GzDecoder::new(GZ).read_to_end(&mut out) {
+            Ok(_) => out,
+            Err(err) => {
+                debug_assert!(
+                    false,
+                    "embedded mermaid.min.js.gz failed to decompress: {err}"
+                );
+                Vec::new()
+            }
+        }
+    })
+}
 
 /// The sites a page may load libraries and fonts from.
 pub const LIBRARIES: [&str; 5] = [
@@ -520,10 +542,7 @@ impl Artifacts {
                 "text/javascript",
                 Cow::Borrowed(include_bytes!("../assets/view.js")),
             )),
-            MERMAID_FILE => Some((
-                "text/javascript",
-                Cow::Borrowed(include_bytes!("../assets/mermaid.min.js")),
-            )),
+            MERMAID_FILE => Some(("text/javascript", Cow::Borrowed(mermaid_js()))),
             CANVAS_FILE => Some(("text/javascript", Cow::Borrowed(CANVAS.as_bytes()))),
             DOC_FILE => Some((
                 "text/javascript",

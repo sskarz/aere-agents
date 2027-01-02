@@ -303,6 +303,16 @@ mod tests {
             .and_then(|rest| rest.split("\n[").next())
             .unwrap();
         assert!(release.contains("debug = \"line-tables-only\""));
+        let dist = cargo
+            .split("[profile.dist]")
+            .nth(1)
+            .and_then(|rest| rest.split("\n[").next())
+            .unwrap();
+        assert!(dist.contains("debug = \"line-tables-only\""));
+        assert!(dist.contains("lto = \"fat\""));
+        assert!(dist.contains("codegen-units = 1"));
+        // `loft-docs` and `aere-market` rely on `catch_unwind`.
+        assert!(!dist.contains("panic = \"abort\""));
         let web = cargo.split("[profile.web-release]").nth(1).unwrap();
         assert!(web.contains("debug = false"));
         assert!(web.contains("strip = \"debuginfo\""));

@@ -179,7 +179,13 @@ pub fn args(profile: &Path, sound: bool, kept_from: &[String], is_for: For) -> V
         "--disable-renderer-backgrounding".into(),
         "--disable-backgrounding-occluded-windows".into(),
         "--disable-background-timer-throttling".into(),
-        "--window-size=1280,800".into(),
+        // Artifacts set their own viewport via `Emulation.setDeviceMetricsOverride`,
+        // so the unused startup `about:blank` window needs only a tiny surface.
+        if is_for == For::Artifacts {
+            "--window-size=128,128".into()
+        } else {
+            "--window-size=1280,800".into()
+        },
         // Drawn at a dense screen's density. A page's own scale
         // (`Emulation.setDeviceMetricsOverride`) sets what it lays out and
         // screenshots at, but a headless screencast is drawn at the
@@ -197,8 +203,29 @@ pub fn args(profile: &Path, sound: bool, kept_from: &[String], is_for: For) -> V
         // put anything in it (ADR-0018, "What's left"). These pages come
         // from nowhere but here, so they need no process each; and with no
         // proxy that is there, WebRTC has no way out.
-        off += ",IsolateSandboxedIframes";
+        off += ",IsolateSandboxedIframes,\
+                SpareRendererForSitePerProcess,AutofillServerCommunication,\
+                CertificateTransparencyComponentUpdater,DialMediaRouteProvider,\
+                GlobalMediaControls,InterestFeedContentSuggestions,\
+                OptimizationGuideModelDownloading,OptimizationHintsFetching,\
+                OptimizationTargetPrediction,PaintHolding";
         args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
+        // Artifacts are served from SQLite and rendered into screenshots/screencasts:
+        // disable component/background subsystems and hardware GPU surfaces while
+        // keeping the OS process sandbox intact. Ordinary `For::Tabs` browsers are
+        // untouched.
+        args.push("--disable-component-extensions-with-background-pages".into());
+        args.push("--disable-domain-reliability".into());
+        args.push("--disable-client-side-phishing-detection".into());
+        args.push("--metrics-recording-only".into());
+        args.push("--no-pings".into());
+        args.push("--disable-gpu".into());
+        args.push("--disk-cache-size=1".into());
+        args.push("--media-cache-size=1".into());
+        args.push("--js-flags=--max-old-space-size=256".into());
+        if !sound {
+            args.push("--disable-extensions".into());
+        }
     }
     args.push(off);
     args.push(if sound {
@@ -299,7 +326,66 @@ mod tests {
             let first = off.next().unwrap();
             assert!(off.next().is_none(), "only the last one would count");
             assert!(first.contains("MediaRouter"));
+            assert_eq!(
+                first.contains("SpareRendererForSitePerProcess"),
+                is_for == For::Artifacts
+            );
+            assert_eq!(first.contains("PaintHolding"), is_for == For::Artifacts);
             assert_eq!(!first.contains("IsolateSandboxedIframes"), isolates);
+        }
+    }
+
+    #[test]
+    fn artifacts_browser_is_slim_and_tabs_stay_unchanged() {
+        let artifacts = args(Path::new("/tmp/profile"), false, &[], For::Artifacts);
+        for flag in [
+            "--disable-gpu",
+            "--disable-extensions",
+            "--disable-component-extensions-with-background-pages",
+            "--disable-domain-reliability",
+            "--disable-client-side-phishing-detection",
+            "--metrics-recording-only",
+            "--no-pings",
+            "--disk-cache-size=1",
+            "--media-cache-size=1",
+            "--js-flags=--max-old-space-size=256",
+            "--window-size=128,128",
+            "--mute-audio",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+        ] {
+            assert!(artifacts.iter().any(|a| a == flag), "missing {flag}");
+        }
+        for forbidden in [
+            "--no-sandbox",
+            "--disable-gpu-sandbox",
+            "--enable-unsafe-extension-debugging",
+        ] {
+            assert!(
+                !artifacts.iter().any(|a| a == forbidden),
+                "unexpected {forbidden}"
+            );
+        }
+
+        for sound in [true, false] {
+            let tabs = args(Path::new("/tmp/profile"), sound, &[], For::Tabs);
+            assert!(tabs.iter().any(|a| a == "--window-size=1280,800"));
+            for artifact_only in [
+                "--disable-gpu",
+                "--disable-extensions",
+                "--disable-component-extensions-with-background-pages",
+                "--disable-domain-reliability",
+                "--disable-client-side-phishing-detection",
+                "--metrics-recording-only",
+                "--no-pings",
+                "--disk-cache-size=1",
+                "--media-cache-size=1",
+                "--js-flags=--max-old-space-size=256",
+            ] {
+                assert!(
+                    !tabs.iter().any(|a| a == artifact_only),
+                    "ordinary tabs should not receive {artifact_only}"
+                );
+            }
         }
     }
 }

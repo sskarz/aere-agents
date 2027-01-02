@@ -23,6 +23,7 @@ arrayvec = { version = "0.7", default-features = false, features = ["std"] }
 base64 = { version = "0.23" }
 block-buffer = { version = "0.12", default-features = false, features = ["zeroize"] }
 brotli = { version = "8" }
+brotli-decompressor = { version = "5" }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd", "derive", "extern_crate_alloc", "min_const_generics", "wasm_simd"] }
 byteorder = { version = "1" }
 chacha20 = { version = "0.10", default-features = false, features = ["rng", "xchacha", "zeroize"] }
@@ -40,8 +41,6 @@ futures-core = { version = "0.3" }
 futures-io = { version = "0.3" }
 futures-sink = { version = "0.3" }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
-gpui-component = { version = "0.9", default-features = false, features = ["syntect"] }
-gpui-kit = { version = "0.9", features = ["syntect"] }
 half = { version = "2", features = ["bytemuck", "num-traits", "rand_distr", "use-intrinsics", "zerocopy"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17" }
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16", features = ["serde"] }

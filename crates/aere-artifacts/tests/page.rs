@@ -340,3 +340,17 @@ fn a_view_of_what_is_no_page_is_aeres_own() {
         None
     );
 }
+
+#[test]
+fn mermaid_bundle_decompresses_byte_for_byte() {
+    let s = Scratch::new();
+    let shown = s.store.show(PAGE, 2, Origin::Scheme).unwrap().unwrap();
+    let response = s.response(&shown, &format!("{}/.aere-mermaid.js", shown.origin()));
+    assert_eq!(response.status, 200);
+    let expected = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/assets/mermaid.min.js"
+    ))
+    .unwrap();
+    assert_eq!(*response.body, *expected);
+}

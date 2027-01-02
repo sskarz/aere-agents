@@ -14,7 +14,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{mpsc, oneshot};
 
 /// How long a command may take before the browser counts as stuck.
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+pub(super) const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 /// What a page can make a message of has no end: one that is longer isn't
 /// kept, and whoever asked for it hears so.
 /// The longest message that is taken.
@@ -326,6 +326,87 @@ impl Cdp {
         }
     }
 
+    /// Send `commands` together on the pipe and wait for every reply (no
+    /// short-circuiting). The pipe write runs in its own task so dropping this
+    /// future can never leave a half-written NUL-framed command on the pipe.
+    ///
+    /// Outer `Err` means the pipe write failed (the browser stopped).
+    /// Otherwise returns each command's individual result in order once every
+    /// command has replied or `timeout` has elapsed.
+    pub async fn send_batch(
+        self: &Arc<Self>,
+        commands: Vec<(&str, Value, Option<&str>)>,
+        timeout: Duration,
+    ) -> Result<Vec<Result<Value, String>>, String> {
+        if commands.is_empty() {
+            return Ok(Vec::new());
+        }
+        let EncodedBatch { meta, bytes } = encode_batch(&self.next, commands)?;
+        let mut waiters = Vec::with_capacity(meta.len());
+        let mut ids = Vec::with_capacity(meta.len());
+        {
+            let mut pending = lock(&self.pending);
+            for (id, method) in meta {
+                let (tx, rx) = oneshot::channel();
+                pending.insert(id, tx);
+                ids.push(id);
+                waiters.push((method, rx));
+            }
+        }
+        let _cleanup = PendingIds {
+            pending: &self.pending,
+            ids,
+        };
+        // Own task so dropping this future never stops half-way through
+        // writing a NUL-framed message to the shared pipe.
+        let cdp = self.clone();
+        let written = tokio::spawn(async move {
+            let mut writer = cdp.writer.lock().await;
+            match writer.write_all(&bytes).await {
+                Ok(()) => writer.flush().await,
+                Err(e) => Err(e),
+            }
+        })
+        .await;
+        if !matches!(written, Ok(Ok(()))) {
+            return Err("the browser stopped".into());
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut results = Vec::with_capacity(waiters.len());
+        for (method, rx) in waiters {
+            let outcome = match tokio::time::timeout_at(deadline, rx).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err("the browser stopped".into()),
+                Err(_) => Err(format!("the browser didn't answer `{method}`")),
+            };
+            results.push(outcome);
+        }
+        Ok(results)
+    }
+
+    /// [`Cdp::send_batch`] requiring every command to succeed, still waiting
+    /// for every reply before returning the first error.
+    pub async fn send_batch_ok(
+        self: &Arc<Self>,
+        commands: Vec<(&str, Value, Option<&str>)>,
+        timeout: Duration,
+    ) -> Result<Vec<Value>, String> {
+        let outcomes = self.send_batch(commands, timeout).await?;
+        let mut values = Vec::with_capacity(outcomes.len());
+        let mut first_err = None;
+        for outcome in outcomes {
+            match outcome {
+                Ok(value) => values.push(value),
+                Err(err) if first_err.is_none() => first_err = Some(err),
+                Err(_) => {}
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(values),
+        }
+    }
+
     /// Stop the browser and wait until it has gone (and let go of its
     /// profile), also when somebody else has stopped it.
     pub async fn kill_and_wait(&self) {
@@ -337,6 +418,47 @@ impl Cdp {
         let child = self.child.clone();
         tokio::spawn(async move { end(&child).await });
     }
+}
+
+/// Removes any batch ids still registered in `pending` on drop (write error,
+/// timeout, or caller cancellation).
+struct PendingIds<'a> {
+    pending: &'a Mutex<Pending>,
+    ids: Vec<u64>,
+}
+
+impl Drop for PendingIds<'_> {
+    fn drop(&mut self) {
+        let mut pending = lock(self.pending);
+        for id in &self.ids {
+            pending.remove(id);
+        }
+    }
+}
+
+struct EncodedBatch {
+    meta: Vec<(u64, String)>,
+    bytes: Vec<u8>,
+}
+
+/// Encode a batch of CDP commands as contiguous NUL-terminated JSON frames.
+fn encode_batch(
+    next: &AtomicU64,
+    commands: Vec<(&str, Value, Option<&str>)>,
+) -> Result<EncodedBatch, String> {
+    let mut meta = Vec::with_capacity(commands.len());
+    let mut bytes = Vec::new();
+    for (method, params, session) in commands {
+        let id = next.fetch_add(1, Ordering::Relaxed);
+        let mut message = json!({ "id": id, "method": method, "params": params });
+        if let Some(session) = session {
+            message["sessionId"] = session.into();
+        }
+        serde_json::to_writer(&mut bytes, &message).map_err(|e| e.to_string())?;
+        bytes.push(0);
+        meta.push((id, method.to_owned()));
+    }
+    Ok(EncodedBatch { meta, bytes })
 }
 
 async fn end(child: &tokio::sync::Mutex<Option<tokio::process::Child>>) {
@@ -433,8 +555,13 @@ impl Messages {
                 Some(dropped) => dropped.event(),
                 None => parse(&self.begun),
             });
-            // (A long one's room isn't kept for the short ones.)
-            self.begun = Vec::new();
+            // Keep a modest buffer to avoid reallocating on every short CDP message,
+            // while releasing multi-MB screenshot buffers right away.
+            if self.begun.capacity() > 64 * 1024 {
+                self.begun = Vec::new();
+            } else {
+                self.begun.clear();
+            }
             written = &written[end + 1..];
         }
         whole.extend(self.keep(written));
@@ -519,6 +646,76 @@ fn parse(bytes: &[u8]) -> Option<Incoming> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_commands_encode_as_ordered_nul_frames() {
+        let next = AtomicU64::new(10);
+        let EncodedBatch { meta, bytes } = encode_batch(
+            &next,
+            vec![
+                ("Page.enable", json!({}), Some("s1")),
+                ("Browser.getVersion", json!({}), None),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            meta,
+            vec![
+                (10, "Page.enable".to_owned()),
+                (11, "Browser.getVersion".to_owned()),
+            ]
+        );
+        assert_eq!(bytes.last(), Some(&0));
+        let frames: Vec<&[u8]> = bytes.split(|b| *b == 0).filter(|f| !f.is_empty()).collect();
+        assert_eq!(frames.len(), 2);
+        let first: Value = serde_json::from_slice(frames[0]).unwrap();
+        let second: Value = serde_json::from_slice(frames[1]).unwrap();
+        assert_eq!(first["id"], 10);
+        assert_eq!(first["method"], "Page.enable");
+        assert_eq!(first["sessionId"], "s1");
+        assert_eq!(second["id"], 11);
+        assert_eq!(second["method"], "Browser.getVersion");
+        assert!(second.get("sessionId").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn send_batch_cleans_pending_on_timeout_and_cancel() {
+        let (cdp, _events) = Cdp::launch(Path::new("sleep"), &["120".into()]).unwrap();
+        assert!(
+            cdp.send_batch(Vec::new(), Duration::from_millis(50))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let outcomes = cdp
+            .send_batch(
+                vec![
+                    ("Page.enable", json!({}), Some("s1")),
+                    ("Runtime.enable", json!({}), Some("s1")),
+                ],
+                Duration::from_millis(40),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes[0].is_err() && outcomes[1].is_err());
+        assert!(lock(&cdp.pending).is_empty());
+
+        // Cancelling a batch mid-wait cleans up pending entries without
+        // aborting the spawned pipe write.
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(20),
+            cdp.send_batch_ok(
+                vec![("Page.enable", json!({}), Some("s1"))],
+                Duration::from_secs(5),
+            ),
+        )
+        .await;
+        assert!(cancelled.is_err());
+        assert!(lock(&cdp.pending).is_empty());
+        cdp.kill_and_wait().await;
+    }
 
     #[test]
     fn replies_and_events_parse() {
