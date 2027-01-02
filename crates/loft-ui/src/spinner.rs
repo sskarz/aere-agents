@@ -20,6 +20,7 @@ use gpui_kit::{
     AnyElement, App, EntityId, Global, Hsla, IntoElement, ParentElement as _, RenderOnce,
     Styled as _, Transformation, Window, div, percentage, prelude::FluentBuilder as _,
 };
+use std::collections::HashMap;
 use web_time::Duration;
 
 /// The spinner's drawing (see `assets.rs`).
@@ -39,9 +40,9 @@ const STEPS: u64 = 8;
 
 #[derive(Default)]
 struct Clock {
-    /// Ticks so far (only advances while active, visible, and motion is on, so
-    /// fades freeze cleanly when inactive and resume without a phase jump).
-    ticks: u64,
+    /// Per-view ticks so an active window advancing its own animations never
+    /// advances or jumps a frozen inactive window's fade or spinner phase.
+    view_ticks: HashMap<EntityId, u64>,
     /// The views drawn since they were last told to draw, with something
     /// looping in them.
     views: Vec<EntityId>,
@@ -94,10 +95,16 @@ pub(crate) fn keep_drawing(fading: bool, window: &Window, cx: &mut App) {
                     // is off screen, or the window is. The next one drawn
                     // starts the clock again.
                     clock.running = false;
+                    if cx.windows().is_empty() {
+                        clock.view_ticks.clear();
+                    }
                     return None;
                 }
-                clock.ticks += step;
+                if clock.view_ticks.len() > 64 {
+                    clock.view_ticks.retain(|id, _| views.contains(id));
+                }
                 for view in views {
+                    *clock.view_ticks.entry(view).or_insert(0) += step;
                     cx.notify(view);
                 }
                 Some(if was_fading { 1u64 } else { 2u64 })
@@ -117,26 +124,38 @@ pub(crate) fn is_running(cx: &App) -> bool {
     cx.try_global::<Clock>().is_some_and(|clock| clock.running)
 }
 
-/// Steps so far. All that moves in steps moves together.
+/// Steps so far for this view.
 fn step(window: &Window, cx: &mut App) -> u64 {
     keep_drawing(false, window, cx);
-    cx.default_global::<Clock>().ticks / 2
+    let view = window.current_view();
+    cx.default_global::<Clock>()
+        .view_ticks
+        .get(&view)
+        .copied()
+        .unwrap_or(0)
+        / 2
 }
 
 /// Where this moment is in a loop `period` long, from 0 to 1.
 /// Returns a static reduced phase when Reduce Motion is enabled, and derives
-/// active progress from `Clock::ticks` so inactive windows freeze cleanly
-/// without advancing on ordinary redraws or jumping on reactivation.
+/// active progress from this view's own ticks so inactive windows freeze
+/// cleanly even while another window animates, with zero jump on reactivation.
 fn phase(period: Duration, window: &Window, cx: &mut App) -> f32 {
+    let view = window.current_view();
     if crate::theme::reduce_motion(cx) || period.is_zero() {
-        let view = window.current_view();
         if cx.has_global::<Clock>() {
             cx.global_mut::<Clock>().views.retain(|v| *v != view);
         }
         return REDUCED_PHASE;
     }
     keep_drawing(true, window, cx);
-    let elapsed_ns = u128::from(cx.default_global::<Clock>().ticks) * TICK.as_nanos();
+    let ticks = cx
+        .default_global::<Clock>()
+        .view_ticks
+        .get(&view)
+        .copied()
+        .unwrap_or(0);
+    let elapsed_ns = u128::from(ticks) * TICK.as_nanos();
     (elapsed_ns % period.as_nanos()) as f32 / period.as_nanos() as f32
 }
 
@@ -221,7 +240,7 @@ impl RenderOnce for Spinner {
 #[cfg(all(test, feature = "test-support"))]
 mod tests {
     use super::*;
-    use gpui::{Context, Render, TestAppContext};
+    use gpui::{Context, Render, TestAppContext, VisualTestContext};
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -304,7 +323,7 @@ mod tests {
         assert!(active_phase > 0.0);
 
         // Deactivate: clock stops and ordinary redraws must NOT advance phase.
-        cx.update(|window, _| window.deactivate_window());
+        cx.deactivate_window();
         cx.run_until_parked();
         cx.executor().advance_clock(TICK);
         cx.run_until_parked();
@@ -356,5 +375,77 @@ mod tests {
         cx.executor().advance_clock(Duration::from_secs(60));
         cx.run_until_parked();
         assert_eq!(draws.get(), settled);
+    }
+
+    #[gpui::test]
+    fn inactive_window_phase_stays_frozen_while_second_window_ticks(cx: &mut TestAppContext) {
+        let phase_a = Rc::new(Cell::new(-1.0f32));
+        let phase_b = Rc::new(Cell::new(-1.0f32));
+        let win_a = cx.add_window(|window, cx| {
+            let _activation = cx.observe_window_activation(window, |_, _, cx| cx.notify());
+            Host {
+                spinning: true,
+                fading: true,
+                draws: Rc::new(Cell::new(0)),
+                last_phase: phase_a.clone(),
+                _activation,
+            }
+        });
+        let win_b = cx.add_window(|window, cx| {
+            let _activation = cx.observe_window_activation(window, |_, _, cx| cx.notify());
+            Host {
+                spinning: true,
+                fading: true,
+                draws: Rc::new(Cell::new(0)),
+                last_phase: phase_b.clone(),
+                _activation,
+            }
+        });
+        let view_b = win_b.root(cx).unwrap();
+        cx.run_until_parked();
+
+        // Advance window B while active, then switch activation to window A.
+        win_b
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        for _ in 0..3 {
+            cx.executor().advance_clock(TICK);
+            cx.run_until_parked();
+        }
+        let frozen_b = phase_b.get();
+        assert!(frozen_b > 0.0);
+
+        // Window A becomes active and ticks repeatedly; window B becomes inactive.
+        VisualTestContext::from_window(win_b.into(), cx).deactivate_window();
+        win_a
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        for _ in 0..6 {
+            cx.executor().advance_clock(TICK);
+            cx.run_until_parked();
+        }
+        assert!(phase_a.get() > 0.0);
+
+        // Redrawing inactive window B and then reactivating it must keep its
+        // exact frozen phase without jumping to window A's tick count.
+        view_b.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(
+            phase_b.get(),
+            frozen_b,
+            "inactive window B phase must not advance while window A ticks"
+        );
+        VisualTestContext::from_window(win_a.into(), cx).deactivate_window();
+        win_b
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            phase_b.get(),
+            frozen_b,
+            "reactivating window B must resume from its own frozen phase"
+        );
     }
 }

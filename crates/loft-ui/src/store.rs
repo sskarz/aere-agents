@@ -1531,24 +1531,44 @@ fn themes_stamp(paths: &Paths) -> ThemesStamp {
 }
 
 /// Whether a filesystem notification for `event_paths` may affect `config.toml`
-/// or any file in `themes/` (ignores unrelated DB/WAL writes in `private/`).
+/// or `themes/` (including creating or replacing the `themes/` directory itself),
+/// while ignoring unrelated DB/WAL writes in `private/` and other files in `home/`.
 #[cfg(not(target_arch = "wasm32"))]
 fn should_reload_for_paths(
     event_paths: &[std::path::PathBuf],
+    home_dir: &std::path::Path,
+    home_dir_canon: &std::path::Path,
     config_file: &std::path::Path,
     themes_dir: &std::path::Path,
     themes_dir_canon: &std::path::Path,
-) -> bool {
+) -> (bool, bool) {
     if event_paths.is_empty() {
-        return true;
+        return (true, true);
     }
     let config_name = config_file.file_name();
-    event_paths.iter().any(|path| {
-        path == config_file
-            || (config_name.is_some() && path.file_name() == config_name)
-            || path.starts_with(themes_dir)
-            || path.starts_with(themes_dir_canon)
-    })
+    let themes_name = themes_dir.file_name();
+    let mut reload = false;
+    let mut rewatch_themes = false;
+    for path in event_paths {
+        let p = path.as_path();
+        let is_themes_dir = p == themes_dir
+            || p == themes_dir_canon
+            || (themes_name.is_some()
+                && p.file_name() == themes_name
+                && p.parent()
+                    .is_some_and(|parent| parent == home_dir || parent == home_dir_canon));
+        if is_themes_dir {
+            reload = true;
+            rewatch_themes = true;
+        } else if p == config_file
+            || (config_name.is_some() && p.file_name() == config_name)
+            || p.starts_with(themes_dir)
+            || p.starts_with(themes_dir_canon)
+        {
+            reload = true;
+        }
+    }
+    (reload, rewatch_themes)
 }
 
 /// Whether a thread that changed from one status to another has come to an
@@ -1755,22 +1775,30 @@ impl AppStore {
         this
     }
 
-    /// Watch `config.toml` and `themes/` using the OS event-driven filesystem
-    /// watcher (FSEvents / inotify / ReadDirectoryChangesW) for live external
-    /// reloads with zero idle polling or timers.
+    /// Watch `config.toml` and `themes/` (plus `home/` so creating or replacing
+    /// `themes/` registers cleanly) using the OS event-driven filesystem watcher
+    /// (FSEvents / inotify / ReadDirectoryChangesW) with zero idle polling.
     #[cfg(not(target_arch = "wasm32"))]
     fn watch_settings(&mut self, cx: &mut Context<Self>) {
         use notify::{
             Config as NotifyConfig, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
         };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
         if self.is_behind || self.remote.is_some() {
             return;
         }
+        let home_dir = self.paths.home.clone();
+        let home_dir_canon =
+            loft_config::canonicalize(&home_dir).unwrap_or_else(|_| home_dir.clone());
         let config_file = self.paths.config_file();
         let themes_dir = self.paths.themes_dir();
         let themes_dir_canon =
             loft_config::canonicalize(&themes_dir).unwrap_or_else(|_| themes_dir.clone());
         let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+        let rewatch_themes = Arc::new(AtomicBool::new(false));
+        let rewatch_flag = rewatch_themes.clone();
+        let watched_home = home_dir.clone();
         let watched_config = config_file.clone();
         let watched_themes = themes_dir.clone();
         let mut watcher = match RecommendedWatcher::new(
@@ -1784,15 +1812,25 @@ impl AppStore {
                             | EventKind::Modify(_)
                             | EventKind::Remove(_)
                     );
-                if changed
-                    && (event.need_rescan()
-                        || should_reload_for_paths(
-                            &event.paths,
-                            &watched_config,
-                            &watched_themes,
-                            &themes_dir_canon,
-                        ))
-                {
+                if !changed {
+                    return;
+                }
+                let (reload, rewatch) = if event.need_rescan() {
+                    (true, true)
+                } else {
+                    should_reload_for_paths(
+                        &event.paths,
+                        &watched_home,
+                        &home_dir_canon,
+                        &watched_config,
+                        &watched_themes,
+                        &themes_dir_canon,
+                    )
+                };
+                if rewatch {
+                    rewatch_flag.store(true, Ordering::Release);
+                }
+                if reload {
                     let _ = tx.try_send(());
                 }
             },
@@ -1805,13 +1843,14 @@ impl AppStore {
             }
         };
         let mut watch_dirs = Vec::new();
+        if home_dir.exists() {
+            watch_dirs.push(home_dir);
+        }
         if let Some(dir) = config_file.parent()
             && dir.exists()
+            && !watch_dirs.iter().any(|d| d.as_path() == dir)
         {
             watch_dirs.push(dir.to_path_buf());
-        }
-        if themes_dir.exists() && !watch_dirs.iter().any(|d| d == &themes_dir) {
-            watch_dirs.push(themes_dir);
         }
         let mut watching_any = false;
         for dir in watch_dirs {
@@ -1822,14 +1861,38 @@ impl AppStore {
                 }
             }
         }
+        let mut themes_watched = false;
+        if themes_dir.exists() {
+            match watcher.watch(&themes_dir, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    watching_any = true;
+                    themes_watched = true;
+                }
+                Err(err) => {
+                    tracing::warn!(path = %themes_dir.display(), "couldn't watch themes dir: {err:#}")
+                }
+            }
+        }
         if !watching_any {
             return;
         }
         // Keep `watcher` alive inside the task; dropping `AppStore` drops the
         // task and immediately releases the OS watcher handle.
         self.settings_watcher = Some(cx.spawn(async move |this, cx| {
-            let _watcher = watcher;
+            let mut watcher = watcher;
             while rx.recv().await.is_some() {
+                if rewatch_themes.swap(false, Ordering::AcqRel)
+                    || (!themes_watched && themes_dir.exists())
+                {
+                    let _ = watcher.unwatch(&themes_dir);
+                    themes_watched = themes_dir.exists()
+                        && watcher
+                            .watch(&themes_dir, RecursiveMode::NonRecursive)
+                            .is_ok();
+                } else if themes_watched && !themes_dir.exists() {
+                    let _ = watcher.unwatch(&themes_dir);
+                    themes_watched = false;
+                }
                 crate::windows::until_open(cx).await;
                 let alive = this.update(cx, |store, cx| {
                     store.reload_settings_if_changed(cx);
@@ -8203,6 +8266,7 @@ mod idle_tests {
 
         // External theme addition followed by an unrelated in-app `reload_agent_prefs`
         // must NOT swallow the pending `themes_stamp` change.
+        std::fs::create_dir_all(paths.themes_dir()).unwrap();
         let theme_file = paths.themes_dir().join("custom.toml");
         std::fs::write(&theme_file, "name = \"Custom\"\n").unwrap();
         std::fs::write(paths.config_file(), "[harness.codex]\nenabled = false\n").unwrap();
@@ -8228,42 +8292,125 @@ mod idle_tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn live_watcher_reloads_config_and_newly_created_themes_dir_while_focused(
+        cx: &mut TestAppContext,
+    ) {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::new(home.path());
+        paths.ensure_dirs().unwrap();
+        assert!(
+            !paths.themes_dir().exists(),
+            "fresh home starts without themes/"
+        );
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let handle = runtime.handle().clone();
+        let store = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(paths.clone(), cx);
+            crate::windows::init(handle.clone(), paths.clone(), cx);
+            cx.new(|cx| AppStore::new(handle, paths.clone(), None, cx))
+        });
+        let _window = cx.add_window(|_, _| gpui_kit::EmptyView);
+        cx.run_until_parked();
+        assert!(store.read_with(cx, |s, _| s.settings_watcher.is_some()));
+
+        // Externally edit config.toml and create themes/ + a theme file while
+        // the window stays open (without calling note_front or reload manually).
+        std::fs::write(paths.config_file(), "[harness.codex]\nenabled = false\n").unwrap();
+        std::fs::create_dir_all(paths.themes_dir()).unwrap();
+        std::fs::write(paths.themes_dir().join("live.toml"), "name = \"Live\"\n").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            cx.run_until_parked();
+            let reloaded = store.read_with(cx, |s, _| {
+                s.disabled_agents.contains(HarnessId::CODEX) && s.themes_stamp.len() == 1
+            });
+            if reloaded {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            store.read_with(cx, |s, _| s.disabled_agents.contains(HarnessId::CODEX)),
+            "live watcher should reload external config.toml while focused"
+        );
+        assert_eq!(
+            store.read_with(cx, |s, _| s.themes_stamp.len()),
+            1,
+            "live watcher should register newly created themes/ directory and reload"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn settings_watcher_filters_db_noise_and_matches_config_and_themes() {
         let home = std::path::Path::new("/var/tmp/aere-home");
+        let home_canon = std::path::Path::new("/private/var/tmp/aere-home");
         let config = home.join("private/config.toml");
         let themes = home.join("themes");
-        let themes_canon = std::path::Path::new("/private/var/tmp/aere-home/themes");
+        let themes_canon = home_canon.join("themes");
 
-        assert!(should_reload_for_paths(
-            &[home.join("private/config.toml")],
-            &config,
-            &themes,
-            themes_canon,
-        ));
-        assert!(should_reload_for_paths(
-            &[std::path::PathBuf::from(
-                "/private/var/tmp/aere-home/private/config.toml"
-            )],
-            &config,
-            &themes,
-            themes_canon,
-        ));
-        assert!(should_reload_for_paths(
-            &[themes_canon.join("ink.toml")],
-            &config,
-            &themes,
-            themes_canon,
-        ));
-        assert!(!should_reload_for_paths(
-            &[
-                home.join("private/aere-agents.db-wal"),
-                home.join("private/aere-agents.db-shm"),
-            ],
-            &config,
-            &themes,
-            themes_canon,
-        ));
+        assert_eq!(
+            should_reload_for_paths(
+                &[home.join("private/config.toml")],
+                home,
+                home_canon,
+                &config,
+                &themes,
+                &themes_canon,
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            should_reload_for_paths(
+                &[home_canon.join("private/config.toml")],
+                home,
+                home_canon,
+                &config,
+                &themes,
+                &themes_canon,
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            should_reload_for_paths(
+                &[themes_canon.clone()],
+                home,
+                home_canon,
+                &config,
+                &themes,
+                &themes_canon,
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            should_reload_for_paths(
+                &[themes_canon.join("ink.toml")],
+                home,
+                home_canon,
+                &config,
+                &themes,
+                &themes_canon,
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            should_reload_for_paths(
+                &[
+                    home.join("private/aere-agents.db-wal"),
+                    home.join("private/aere-agents.db-shm"),
+                    home.join("ui-session.json"),
+                ],
+                home,
+                home_canon,
+                &config,
+                &themes,
+                &themes_canon,
+            ),
+            (false, false)
+        );
     }
 
     #[gpui::test]
