@@ -1691,7 +1691,7 @@ fn after_head(text: &[u8]) -> Option<&[u8]> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn has(text: &[u8], word: &[u8]) -> bool {
     text.windows(word.len()).any(|w| w == word)
 }
