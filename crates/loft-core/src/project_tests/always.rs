@@ -258,8 +258,8 @@ async fn what_is_always_allowed_isnt_asked_again() {
 async fn coordinator_and_subagent_turns_offer_and_honor_always_allow() {
     let room = Room::new().await;
     // Coordinator-driven turn offers ALLOW_HERE before it is granted.
-    let message = json!({ "thread": "t1", "text": ls().to_string() });
-    let sent = room.lead.call("message_thread", message.clone()).await;
+    let first = json!({ "thread": "t1", "text": format!("{} (1)", ls()) });
+    let sent = room.lead.call("message_thread", first).await;
     assert!(!sent.is_error, "{}", sent.text);
     let request = room.asked().await;
     assert!(request.detail.get(ALLOW_HERE).is_some(), "{request:?}");
@@ -269,7 +269,8 @@ async fn coordinator_and_subagent_turns_offer_and_honor_always_allow() {
 
     // Once granted, another coordinator-driven turn auto-approves without asking.
     let before = room.decisions().len();
-    let sent = room.lead.call("message_thread", message).await;
+    let second = json!({ "thread": "t1", "text": format!("{} (2)", ls()) });
+    let sent = room.lead.call("message_thread", second).await;
     assert!(!sent.is_error, "{}", sent.text);
     until("coordinator turn goes on", || {
         room.asks().is_some() || room.decisions().len() > before

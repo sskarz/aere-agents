@@ -895,9 +895,9 @@ impl WorkspaceView {
                     Some(existing) if existing == &reply => {
                         crate::reply::strip_prompt_prefix(&said, &reply).to_owned()
                     }
-                    Some(_) => said,
+                    Some(_) => said.into_owned(),
                 },
-                None => said,
+                None => said.into_owned(),
             };
             texts.push(text);
         }
