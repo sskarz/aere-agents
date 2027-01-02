@@ -242,8 +242,13 @@ impl EarlierChats {
                     self.chats.clear();
                     self.widths.clear();
                 }
-                let known: HashSet<String> = self.chats.iter().map(|c| c.id.clone()).collect();
-                let new = chats.into_iter().filter(|chat| !known.contains(&chat.id));
+                let new: Vec<EarlierChat> = {
+                    let known: HashSet<&str> = self.chats.iter().map(|c| c.id.as_str()).collect();
+                    chats
+                        .into_iter()
+                        .filter(|chat| !known.contains(chat.id.as_str()))
+                        .collect()
+                };
                 self.chats.extend(new);
                 // (The ones without a day last, in the agent's order.)
                 self.chats
@@ -291,15 +296,18 @@ impl EarlierChats {
 
     fn found(&self, cx: &App) -> Vec<usize> {
         let typed = self.typed(cx);
-        let has = |words: &str| words.to_lowercase().contains(&typed);
+        if typed.is_empty() {
+            return (0..self.chats.len()).collect();
+        }
+        let has = |words: &str| contains_ignore_case(words, &typed);
         let is_found = |chat: &EarlierChat| {
-            typed.is_empty()
-                || has(&chat.title)
+            has(&chat.title)
                 || place(chat).is_some_and(|place| has(&place))
                 || (chat.folder.as_deref()).is_some_and(|folder| !chat.own_folder && has(folder))
         };
-        let found = self.chats.iter().enumerate();
-        found
+        self.chats
+            .iter()
+            .enumerate()
             .filter(|(_, c)| is_found(c))
             .map(|(ix, _)| ix)
             .collect()
@@ -388,7 +396,7 @@ impl EarlierChats {
         let heights = self.rows.iter().map(|row| match row {
             Row::Margin => MARGIN,
             Row::Heading => 24.,
-            Row::Chat(ix) if detail(&self.chats[*ix], now).is_some() => 40.,
+            Row::Chat(ix) if has_detail(&self.chats[*ix]) => 40.,
             Row::Chat(_) | Row::Press(_) => 28.,
             Row::Note(note) => {
                 // (Its lines break at words, so they aren't quite full.)
@@ -1042,11 +1050,32 @@ fn place(chat: &EarlierChat) -> Option<String> {
     Some(tilde_path_str(folder))
 }
 
+fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let needle = needle_lower.as_bytes();
+        return haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+fn has_detail(chat: &EarlierChat) -> bool {
+    chat.updated_at_ms.is_some() || (chat.folder.is_some() && !chat.own_folder)
+}
+
 /// "2 hr. ago · ~/code/site"
 fn detail(chat: &EarlierChat, now_ms: i64) -> Option<String> {
-    let when = chat.updated_at_ms.map(|at| ago(at, now_ms));
-    let parts: Vec<String> = when.into_iter().chain(place(chat)).collect();
-    (!parts.is_empty()).then(|| parts.join(" · "))
+    match (chat.updated_at_ms.map(|at| ago(at, now_ms)), place(chat)) {
+        (Some(when), Some(place)) => Some(format!("{when} · {place}")),
+        (Some(when), None) => Some(when),
+        (None, Some(place)) => Some(place),
+        (None, None) => None,
+    }
 }
 
 fn now_ms() -> i64 {

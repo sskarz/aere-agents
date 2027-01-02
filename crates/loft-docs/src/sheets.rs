@@ -534,7 +534,7 @@ pub fn format_number(n: f64) -> String {
 // CSV / TSV
 
 fn parse_delimited(bytes: &[u8], delimiter: u8) -> Workbook {
-    let text = crate::opc::decode_text(bytes.to_vec());
+    let text = crate::opc::decode_text_cow(bytes);
     let mut reader = csv::ReaderBuilder::new()
         .delimiter(delimiter)
         .has_headers(false)
