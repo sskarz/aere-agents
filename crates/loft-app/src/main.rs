@@ -7,7 +7,6 @@
 
 use loft_config::Paths;
 use loft_ui::{theme, windows};
-use std::time::Duration;
 
 /// With no limit, except in the process that reads a document.
 #[global_allocator]
@@ -34,6 +33,24 @@ fn main() -> anyhow::Result<()> {
         .build()?;
     let handle = runtime.handle().clone();
 
+    // Warm up / start `aere-agentsd` at `t0` in parallel with AppKit/GPUI
+    // startup through `loft-client`'s shared per-socket spawn guard so the
+    // first window never races to spawn a second daemon.
+    if loft_config::env_string("DEV_REMOTE").is_none() {
+        let pre_handle = handle.clone();
+        let pre_paths = paths.clone();
+        handle.spawn(async move {
+            let _ = loft_ui::host::connect(
+                pre_handle,
+                pre_paths,
+                None,
+                env!("CARGO_PKG_VERSION"),
+                Some(loft_ui::host::Behind::Again),
+            )
+            .await;
+        });
+    }
+
     let app = gpui_kit::application().with_assets(loft_ui::assets::Assets);
     // Clicking the Dock icon with every window closed, or opening the app
     // while only its mark is in the menu bar, brings them back.
@@ -47,16 +64,6 @@ fn main() -> anyhow::Result<()> {
         theme::init(paths.clone(), cx);
         loft_ui::bind_keys(cx);
         dock_icon::set();
-
-        // Live-reload appearance settings from config.toml.
-        cx.spawn(async move |cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                windows::until_open(cx).await;
-                cx.update(theme::reload_if_changed);
-            }
-        })
-        .detach();
 
         windows::init(handle.clone(), paths.clone(), cx);
         windows::restore(cx);

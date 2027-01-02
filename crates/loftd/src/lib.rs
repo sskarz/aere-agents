@@ -132,6 +132,9 @@ impl Daemon {
         let lock = acquire_lock(&paths)?;
 
         let store = loft_store::Store::open(&paths.db_file())?;
+        // Run before accepting requests so newly spawned processes can never
+        // race with orphan reaping or `forget_process`. Returns immediately
+        // without spawning `ps` when no rows are recorded.
         reaper::reap_orphans(&store);
 
         let env_cache = paths.login_env_file();
@@ -235,20 +238,7 @@ impl Daemon {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let web = web::Web::new(&paths, core.clone(), shutdown_tx.clone(), opts.web_bundle);
-        let door = door::open(opts.door, &paths, &core).await;
-        let awake = Arc::new(if opts.check_agent_updates {
-            aere_door::awake::KeepAwake::system()
-        } else {
-            aere_door::awake::KeepAwake::noop()
-        });
-        let awake_core = core.clone();
-        let awake_task = aere_door::awake::spawn_watcher(
-            awake.clone(),
-            move || awake_core.config().threads.keep_awake,
-            core.config_changes(),
-            door.as_ref().ok().map(|door| door.status()),
-            shutdown_tx.subscribe(),
-        );
+        let (door, door_slot) = door::pending();
         let hub = conn::Hub {
             core: core.clone(),
             shutdown: shutdown_tx.clone(),
@@ -257,7 +247,8 @@ impl Daemon {
             apps: Default::default(),
         };
         // Accept local UI clients immediately so the window connects without
-        // waiting on web access setup or the interactive login shell.
+        // waiting on `scutil` / door setup, web access setup, or the
+        // interactive login shell.
         let task = tokio::spawn(accept_loop(
             listener,
             hub,
@@ -281,6 +272,23 @@ impl Daemon {
                 }
             });
         }
+        let door_res = door::open(opts.door, &paths, &core).await;
+        door_slot.resolve(door_res);
+        let awake = Arc::new(if opts.check_agent_updates {
+            aere_door::awake::KeepAwake::system()
+        } else {
+            aere_door::awake::KeepAwake::noop()
+        });
+        let awake_core = core.clone();
+        let awake_task = aere_door::awake::spawn_watcher(
+            awake.clone(),
+            move || awake_core.config().threads.keep_awake,
+            core.config_changes(),
+            door.get()
+                .and_then(|res| res.as_ref().ok())
+                .map(|door| door.status()),
+            shutdown_tx.subscribe(),
+        );
         // Up (or refused, with the reason recorded) before we return, so a
         // status asked at once is true; then it follows the config.
         web.follow().await;
@@ -329,7 +337,7 @@ impl Daemon {
         let _ = self.web_task.await;
         let _ = self.awake_task.await;
         self.awake.release();
-        if let Ok(door) = &self.door {
+        if let Some(Ok(door)) = self.door.get() {
             door.close().await;
         }
         self.core.shutdown().await;

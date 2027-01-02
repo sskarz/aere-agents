@@ -97,7 +97,8 @@ pub(crate) async fn serve_local(stream: ServerStream, hub: Hub, app_key: Arc<Sec
             return;
         };
         if let Ok(ClientMsg::Attach) = serde_json::from_slice(&said) {
-            crate::attach::serve(stream, crate::door::of(&hub).ok()).await;
+            let door = crate::door::of(&hub).await.ok();
+            crate::attach::serve(stream, door.as_deref()).await;
             return;
         }
         next = Some(Bytes::from(said));
@@ -740,7 +741,7 @@ where
                 }
                 // Typed in a terminal of another machine's: in this order.
                 if let Request::TerminalThere { view, act } = body {
-                    let result = match crate::door::of(&hub) {
+                    let result = match crate::door::of(&hub).await {
                         Ok(door) => Ok(door.use_terminal(view, act).await),
                         Err(error) => Err(error),
                     };
@@ -976,29 +977,32 @@ async fn handle_app(hub: &Hub, body: Request, app: Option<App>) -> Result<Respon
             })
         }
         Request::DoorShare { on } => {
-            let shared = crate::door::of(hub)?.share(on).await;
+            let shared = crate::door::of(hub).await?.share(on).await;
             shared.map(|()| Response::Ok).map_err(crate::door::unsaved)
         }
         Request::DoorAnswer { allow, code } => card_result(
-            crate::door::of(hub)?
+            crate::door::of(hub)
+                .await?
                 .answer(allow, code)
                 .await
                 .map_err(crate::door::unsaved)?,
             "It isn\u{2019}t asking any more.",
         ),
         Request::DoorRemove { id } => {
-            let removed = crate::door::of(hub)?.remove(id).await;
+            let removed = crate::door::of(hub).await?.remove(id).await;
             removed.map(|()| Response::Ok).map_err(crate::door::unsaved)
         }
         Request::DoorGrant { id, terminal } => card_result(
-            crate::door::of(hub)?
+            crate::door::of(hub)
+                .await?
                 .grant(id, terminal)
                 .await
                 .map_err(crate::door::unsaved)?,
             "It isn\u{2019}t connected any more.",
         ),
         Request::DoorWish { id, terminal } => card_result(
-            crate::door::of(hub)?
+            crate::door::of(hub)
+                .await?
                 .answer_wish(id, terminal)
                 .await
                 .map_err(crate::door::unsaved)?,
@@ -1011,7 +1015,8 @@ async fn handle_app(hub: &Hub, body: Request, app: Option<App>) -> Result<Respon
                 loft_protocol::DoorScreenGrant::Control => aere_wire::ScreenGrant::Control,
             };
             card_result(
-                crate::door::of(hub)?
+                crate::door::of(hub)
+                    .await?
                     .grant_screen(id, screen)
                     .await
                     .map_err(crate::door::unsaved)?,
@@ -1025,7 +1030,8 @@ async fn handle_app(hub: &Hub, body: Request, app: Option<App>) -> Result<Respon
                 loft_protocol::DoorScreenGrant::Control => aere_wire::ScreenGrant::Control,
             });
             card_result(
-                crate::door::of(hub)?
+                crate::door::of(hub)
+                    .await?
                     .answer_screen_wish(id, screen)
                     .await
                     .map_err(crate::door::unsaved)?,
@@ -1033,11 +1039,11 @@ async fn handle_app(hub: &Hub, body: Request, app: Option<App>) -> Result<Respon
             )
         }
         Request::DoorStopScreen { id } => {
-            crate::door::of(hub)?.stop_screen(id).await;
+            crate::door::of(hub).await?.stop_screen(id).await;
             Ok(Response::Ok)
         }
         Request::DoorConnect { to } => {
-            if crate::door::of(hub)?.connect(to).await {
+            if crate::door::of(hub).await?.connect(to).await {
                 Ok(Response::Ok)
             } else {
                 Err(ErrorBody::new(
@@ -1047,7 +1053,7 @@ async fn handle_app(hub: &Hub, body: Request, app: Option<App>) -> Result<Respon
             }
         }
         Request::DoorConnectSsh { address } => {
-            if crate::door::of(hub)?.connect_ssh(&address).await {
+            if crate::door::of(hub).await?.connect_ssh(&address).await {
                 Ok(Response::Ok)
             } else {
                 Err(ErrorBody::new(
@@ -1057,13 +1063,13 @@ async fn handle_app(hub: &Hub, body: Request, app: Option<App>) -> Result<Respon
             }
         }
         Request::DoorConfirm { allow, code } => {
-            match crate::door::of(hub)?.confirm(allow, code).await {
+            match crate::door::of(hub).await?.confirm(allow, code).await {
                 aere_door::CardResult::Gone => Ok(Response::Ok),
                 other => card_result(other, ""),
             }
         }
         Request::Machine { machine, act } => {
-            match crate::door::of(hub)?.act(machine, act).await {
+            match crate::door::of(hub).await?.act(machine, act).await {
                 Ok(aere_door::Came::Done) => Ok(Response::Ok),
                 Ok(aere_door::Came::Folders(folders)) => Ok(Response::MachineFolders { folders }),
                 Ok(aere_door::Came::Page { url, label }) => Ok(Response::Json {

@@ -277,7 +277,28 @@ impl Latest {
     }
 
     /// The latest release `source` publishes (blocking: it may fetch).
+    #[cfg(test)]
     pub fn get(&self, source: &Source, fetch: &Fetcher) -> Option<String> {
+        self.get_inner(source, fetch, None)
+    }
+
+    /// Like [`Self::get`], consulting and persisting answers in `cache` so
+    /// warm restarts avoid redundant upstream release fetches within `FRESH`.
+    pub(crate) fn get_with_cache(
+        &self,
+        source: &Source,
+        fetch: &Fetcher,
+        cache: &crate::cli_probe::CliProbeCache,
+    ) -> Option<String> {
+        self.get_inner(source, fetch, Some(cache))
+    }
+
+    fn get_inner(
+        &self,
+        source: &Source,
+        fetch: &Fetcher,
+        cache: Option<&crate::cli_probe::CliProbeCache>,
+    ) -> Option<String> {
         let url = source.url();
         let cached = crate::lock(&self.answers).get(&url).cloned();
         if let Some((at, answer)) = cached {
@@ -290,6 +311,16 @@ impl Latest {
                 return answer;
             }
         }
+        if let Some(disk) = cache
+            && let Some((answer, age_secs)) =
+                disk.get_release(&url, FRESH.as_secs(), FAILED_FRESH.as_secs())
+        {
+            let recorded = Instant::now()
+                .checked_sub(Duration::from_secs(age_secs))
+                .unwrap_or_else(Instant::now);
+            crate::lock(&self.answers).insert(url, (recorded, answer.clone()));
+            return answer;
+        }
         let answer = match fetch(&url) {
             Ok(body) => source.parse(&body),
             Err(err) => {
@@ -297,6 +328,9 @@ impl Latest {
                 None
             }
         };
+        if let Some(disk) = cache {
+            disk.put_release(&url, answer.clone());
+        }
         crate::lock(&self.answers).insert(url, (Instant::now(), answer.clone()));
         answer
     }

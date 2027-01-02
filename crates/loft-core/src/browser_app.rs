@@ -157,10 +157,11 @@ fn unix_now() -> u64 {
 
 impl Setup {
     pub fn new(parts: &BrowserParts, dir: Option<PathBuf>) -> Self {
+        let should_clear = dir.as_ref().is_some_and(|d| d.is_dir());
         let copies = dir
             .zip(parts.platform)
             .map(|(dir, platform)| Arc::new(Copies::new(dir, platform)));
-        if let Some(copies) = copies.clone() {
+        if should_clear && let Some(copies) = copies.clone() {
             // Usually a look at one folder.
             std::thread::spawn(move || copies.clear());
         }

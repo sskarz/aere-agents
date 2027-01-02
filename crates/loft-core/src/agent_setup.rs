@@ -113,9 +113,11 @@ impl Setups {
                 })
             })
             .collect();
-        let all: Vec<_> = copies.values().cloned().collect();
-        // Usually a look at four folders.
-        std::thread::spawn(move || all.iter().for_each(|copies| copies.tidy()));
+        // Only scan on-disk copies when the managed agents folder already exists.
+        if !copies.is_empty() && dir.as_ref().is_some_and(|d| d.is_dir()) {
+            let all: Vec<_> = copies.values().cloned().collect();
+            std::thread::spawn(move || all.iter().for_each(|copies| copies.tidy()));
+        }
         Self {
             source: parts.source.clone(),
             copies,
@@ -507,6 +509,7 @@ impl Core {
                 tracing::info!(agent = agent.as_str(), version = %copy.version, "an agent was set up");
                 // What npm said hours ago may be older than what it gave now.
                 self.latest_releases.forget();
+                self.cli_probes.forget_releases();
                 None
             }
             Err(Error::Stopped) => None,
