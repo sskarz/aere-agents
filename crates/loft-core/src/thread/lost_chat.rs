@@ -29,7 +29,7 @@ impl ThreadActor {
     /// The agent that runs said that it has nothing to go on with. The
     /// message that found that out goes to a new session.
     pub(super) async fn begin_anew(&mut self, said: Said) {
-        let agent = self.session_harness.clone();
+        let agent = self.session_state.harness().cloned();
         let agent = agent.unwrap_or_else(|| self.thread.harness.clone());
         self.stop_session().await;
         self.close_what_it_asked();
@@ -38,7 +38,7 @@ impl ThreadActor {
             return;
         }
         // (Some agents say that a turn has begun before they look.)
-        self.turn_started = false;
+        self.turn_started.set(false);
         // (A yes for a step of that conversation went with it.)
         let turn = self.turn_id();
         let mut events = self.drop_sent_yes(turn.as_ref());
@@ -63,7 +63,7 @@ impl ThreadActor {
         if self.turn.is_none() {
             return;
         }
-        let ended = if self.is_stopped || self.is_told_to_stop {
+        let ended = if self.stop.is_stopped() || self.stop.is_told() {
             self.finish_turn(TurnStatus::Interrupted, None, None)
         } else {
             match self.tell_what_was_said() {
@@ -71,7 +71,7 @@ impl ThreadActor {
                 Ok(None) if self.held.is_some() => return self.own_turn_is_over(),
                 Ok(None) => return,
                 Ok(prompt) => {
-                    self.pending_start = prompt;
+                    self.prompt.set_waiting(prompt);
                     self.find_files().await;
                     return self.send_pending();
                 }
@@ -84,7 +84,7 @@ impl ThreadActor {
     }
 
     fn forget_conversation(&mut self, agent: &HarnessId, is_gone: bool) {
-        let is_fork = std::mem::take(&mut self.is_forking);
+        let is_fork = self.is_forking.take();
         let entry = self.thread.harness_sessions.entry(agent.0.clone());
         let entry = entry.or_default();
         let id = entry.native_session_id.take();
@@ -160,8 +160,8 @@ impl ThreadActor {
             return;
         };
         // What was started in its place has nothing worth keeping.
-        self.unprompted = false;
-        self.restart_session = true;
+        self.unprompted.set(false);
+        self.restart_session.set(true);
         if agent == self.thread.harness {
             self.thread.native_session_id = Some(id.clone());
         }
@@ -174,17 +174,18 @@ impl ThreadActor {
     /// its message if that had gone out.
     fn tell_what_was_said(&mut self) -> CoreResult<Option<(String, Vec<AttachmentRef>)>> {
         // There is nothing to compact.
-        let waits = self.after_compact.take();
-        if let Some(prompt) = self.pending_start.as_mut() {
-            if let Some(message) = waits {
-                *prompt = message;
+        let waits = self.prompt.take_after_compact();
+        let has_start = self.prompt.has_start();
+        match waits {
+            Some(message) if has_start => self.prompt.set_waiting(message),
+            _ if !has_start => {
+                // All that was sent since is in the one message now.
+                self.unread.clear();
+                self.note_goes_again();
             }
-        } else {
-            // All that was sent since is in the one message now.
-            self.unread.clear();
-            self.note_goes_again();
+            _ => {}
         }
-        let prompt = match self.pending_start.clone() {
+        let prompt = match self.prompt.pending_clone() {
             Some(prompt) => prompt,
             None => {
                 let (mut texts, mut attachments) = (Vec::new(), Vec::new());
@@ -211,7 +212,7 @@ impl ThreadActor {
         } else {
             self.active_handoff = item.map(|item| (Some(item), false));
         }
-        Ok(self.pending_start.is_none().then_some(prompt))
+        Ok((!self.prompt.has_start()).then_some(prompt))
     }
 }
 

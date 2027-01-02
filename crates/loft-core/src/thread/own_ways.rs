@@ -3,7 +3,7 @@
 //! message for the turn goes in, whether what waits goes at once after a stop, and whether it goes as one message. An agent
 //! whose ways aren't known keeps to the queue's own rules.
 
-use super::ThreadActor;
+use super::{PersonStop, ThreadActor};
 use crate::CoreResult;
 use aere_box::Agent;
 use aere_box::queue::Style;
@@ -41,8 +41,7 @@ impl ThreadActor {
     /// nothing before, and the person can take it back until then.
     pub(super) fn waits_for_a_step(&self) -> bool {
         self.turn.is_some()
-            && self.pending_start.is_none()
-            && self.after_compact.is_none()
+            && !self.prompt.is_active()
             && !self.only_ends()
             && self.ways().is_some_and(|ways| ways.waits_for_a_step)
             && !self.runs_a_step()
@@ -181,9 +180,11 @@ impl ThreadActor {
             return;
         }
         let theirs = messages.iter().any(QueuedMessage::is_the_persons);
-        self.goes_after_stop |= theirs
-            && self.is_stopped_by_person
+        let after = theirs
+            && self.person_stop.is_by_person()
             && self.ways().is_some_and(|ways| ways.goes_after_stop);
+        self.person_stop
+            .set_after(self.person_stop.sends_after() || after);
         self.queue.splice(0..0, messages);
         events.push(self.queue_now());
     }
@@ -205,13 +206,13 @@ impl ThreadActor {
         let goes = self.turn.is_some()
             && self.ways().is_some_and(|ways| ways.goes_after_stop)
             && self.queue.iter().any(QueuedMessage::is_the_persons);
-        self.is_stopped_by_person = self.turn.is_some();
+        self.person_stop.set_by_person(self.turn.is_some());
         self.stop_then_send(goes)
     }
 
     /// The person writes into a turn they have stopped, which isn't over yet: it is for the next one.
     pub(super) fn is_ending(&self) -> bool {
-        self.turn.is_some() && self.is_stopped_by_person && self.ways().is_some()
+        self.turn.is_some() && self.person_stop.is_by_person() && self.ways().is_some()
     }
 
     pub(super) fn wait_for_the_end(&mut self, message: super::Outgoing) -> CoreResult<Response> {
@@ -221,7 +222,7 @@ impl ThreadActor {
             let last = self.queue.last().map(|m| m.id);
             self.goes_first = self.goes_first.or(last);
         }
-        self.goes_after_stop = true;
+        self.person_stop.set_after(true);
         Ok(answer)
     }
 
@@ -260,7 +261,7 @@ impl ThreadActor {
         if self.turn.is_none() {
             return self.send_first_queued();
         }
-        if self.pending_start.is_some() || self.after_compact.is_some() {
+        if self.prompt.is_active() {
             // A stop would drop the message before them, which hasn't gone out: they go right after its turn.
             self.is_wanted(true);
             self.for_the_turn.clear();
@@ -280,11 +281,10 @@ impl ThreadActor {
 
     fn stop_then_send(&mut self, goes: bool) -> CoreResult<Response> {
         // Before the stop, which can end the turn at once.
-        self.goes_after_stop = goes;
+        self.person_stop.set_after(goes);
         let stopped = self.interrupt();
         if stopped.is_err() {
-            self.goes_after_stop = false;
-            self.is_stopped_by_person = false;
+            self.person_stop = PersonStop::None;
         }
         stopped
     }
