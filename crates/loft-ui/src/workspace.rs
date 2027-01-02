@@ -709,7 +709,7 @@ impl WorkspaceView {
         ];
         let cue_button = {
             let (store, view) = (store.clone(), cx.weak_entity());
-            cx.new(|cx| cue_button::CueButton::new(store, view, cx))
+            cx.new(|cx| cue_button::CueButton::new(store, view, window, cx))
         };
         let place = std::rc::Rc::<deleting::Place>::default();
         // The app's keys work from the start, before anything is clicked.
@@ -830,7 +830,7 @@ impl WorkspaceView {
             details_inset: 0.,
             cue: {
                 let p = Palette::of(cx);
-                cx.new(|cx| crate::cue::CueView::new(&p, cx))
+                cx.new(|cx| crate::cue::CueView::new(&p, window, cx))
             },
             cue_button,
             details_float: false,

@@ -1,13 +1,15 @@
 // Changed for Aere Agents: new here.
-//! Bounded LRU cache of steady-state `CueView` loop frames so repeated
-//! thinking/working cycles avoid `tiny-skia` rasterization and Metal uploads.
+//! Bounded LRU caches of steady-state Cue loop frames (`CueView` and `CueButton`)
+//! so repeated working cycles avoid `tiny-skia` rasterization and Metal uploads.
 
 use aere_cue::{Inks, Job, Picture, Seat, Seen};
-use gpui_kit::{App, RenderImage, Window};
+use gpui_kit::{App, AsyncApp, RenderImage, Window};
 use std::sync::Arc;
 
 /// Maximum cached steady-state loop frames per `CueView`.
 const MAX_CACHED_FRAMES: usize = 32;
+/// Maximum cached steady-state loop frames per `CueButton`.
+const MAX_PEEK_CACHED_FRAMES: usize = 12;
 
 /// Stationary rig state under which `aere_cue::draw` depends only on `Perch::seen`.
 #[derive(Clone, Copy, PartialEq)]
@@ -50,24 +52,40 @@ pub(super) struct FrameKey {
     pub(super) mates: Option<[SeenKey; 2]>,
 }
 
-struct CachedFrame {
-    key: FrameKey,
+struct CachedFrame<K> {
+    key: K,
     origin: (i32, i32),
     image: Option<Arc<RenderImage>>,
 }
 
-#[derive(Default)]
-pub(super) struct LoopCache {
-    pub(super) scope: Option<LoopScope>,
-    entries: Vec<CachedFrame>,
+pub(crate) struct FrameCache<S, K, const MAX: usize> {
+    pub(crate) scope: Option<S>,
+    entries: Vec<CachedFrame<K>>,
 }
 
-impl LoopCache {
-    pub(super) fn is_empty(&self) -> bool {
+impl<S, K, const MAX: usize> Default for FrameCache<S, K, MAX> {
+    fn default() -> Self {
+        Self {
+            scope: None,
+            entries: Vec::new(),
+        }
+    }
+}
+
+pub(super) type LoopCache = FrameCache<LoopScope, FrameKey, MAX_CACHED_FRAMES>;
+pub(crate) type PeekCache = FrameCache<Inks, u8, MAX_PEEK_CACHED_FRAMES>;
+
+impl<S: PartialEq, K: PartialEq, const MAX: usize> FrameCache<S, K, MAX> {
+    pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    pub(super) fn clear(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn clear(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
         self.scope = None;
         for entry in self.entries.drain(..) {
             if let Some(image) = entry.image {
@@ -76,15 +94,15 @@ impl LoopCache {
         }
     }
 
-    pub(super) fn get_or_insert(
+    pub(crate) fn get_or_insert(
         &mut self,
-        scope: LoopScope,
-        key: FrameKey,
+        scope: S,
+        key: K,
         window: &mut Window,
         cx: &mut App,
         raster: impl FnOnce() -> Option<Picture>,
     ) -> ((i32, i32), Option<Arc<RenderImage>>) {
-        if self.scope != Some(scope) {
+        if self.scope.as_ref() != Some(&scope) {
             self.clear(Some(window), cx);
             self.scope = Some(scope);
         }
@@ -98,7 +116,7 @@ impl LoopCache {
             let picture = raster();
             let origin = picture.as_ref().map_or((0, 0), |p| (p.x, p.y));
             let image = picture.as_ref().and_then(super::image_of);
-            if self.entries.len() >= MAX_CACHED_FRAMES
+            if self.entries.len() >= MAX
                 && let Some(image) = self.entries.remove(0).image
             {
                 cx.drop_image(image, Some(window));
@@ -111,9 +129,34 @@ impl LoopCache {
     }
 }
 
+/// Evicts cached Metal atlas textures on the first frame a Cue view leaves the tree.
+pub(crate) struct DetachGuard {
+    on_detach: Option<Box<dyn FnOnce(&mut AsyncApp)>>,
+    cx: AsyncApp,
+}
+
+impl DetachGuard {
+    pub(crate) fn new(cx: AsyncApp, on_detach: impl FnOnce(&mut AsyncApp) + 'static) -> Self {
+        Self {
+            on_detach: Some(Box::new(on_detach)),
+            cx,
+        }
+    }
+}
+
+impl Drop for DetachGuard {
+    fn drop(&mut self) {
+        if let Some(on_detach) = self.on_detach.take() {
+            // Runs inside `Window::end_frame` while the window is borrowed; deferring onto
+            // the foreground executor runs right after so `drop_image(..., None)` visits every window.
+            self.cx.spawn(async move |cx| on_detach(cx)).detach();
+        }
+    }
+}
+
 /// Reconstructs a `Picture` from a cached `RenderImage` so Reduce Motion crossfades
 /// cleanly from cached loop frames without keeping duplicate BGRA buffers in RAM.
-pub(super) fn picture_of(origin: (i32, i32), image: &RenderImage) -> Option<Picture> {
+pub(crate) fn picture_of(origin: (i32, i32), image: &RenderImage) -> Option<Picture> {
     let bgra = image.as_bytes(0)?.to_vec();
     let size = image.size(0);
     Some(Picture {

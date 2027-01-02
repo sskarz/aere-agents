@@ -167,7 +167,7 @@ impl ThereView {
             }),
         ];
         Self {
-            cue: cx.new(|cx| crate::cue::CueView::new(&p, cx)),
+            cue: cx.new(|cx| crate::cue::CueView::new(&p, window, cx)),
             store,
             width: 0.,
             place: None,

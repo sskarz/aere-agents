@@ -164,7 +164,7 @@ impl Spring {
             return;
         }
         let (damping, omega) = self.feel.numbers();
-        let mut left = seconds.min(0.064);
+        let mut left = seconds.min(0.1);
         while left > 1e-6 {
             let part = left.min(0.004);
             let pull =
