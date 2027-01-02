@@ -6711,6 +6711,12 @@ impl ThreadActor {
                 else {
                     return Ok(());
                 };
+                // Flush any *other* dirty streaming items BEFORE removing this
+                // completing item from live/dirty state, so a flush failure
+                // never drops this item's in-flight state or final upsert.
+                if self.dirty.iter().any(|id| id != &item_id) {
+                    self.flush_dirty()?;
+                }
                 let mut item = match self.core.live().remove(&item_id) {
                     Some(item) => item,
                     None => match self.load_item(&item_id)? {
@@ -6722,8 +6728,6 @@ impl ThreadActor {
                 if self.dirty.is_empty() {
                     self.flush_at = None;
                     self.flush_retries = 0;
-                } else {
-                    self.flush_dirty()?;
                 }
                 // Pictures an earlier answer (`ToolOutput`) brought stay
                 // unless this one has its own.

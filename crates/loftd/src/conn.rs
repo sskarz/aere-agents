@@ -205,6 +205,7 @@ struct LocalOutbox {
 struct LocalQueue(mpsc::UnboundedReceiver<Option<LocalWaiting>>);
 
 /// The local client connection has closed or cannot accept more frames.
+#[derive(Debug)]
 struct LocalGone;
 
 impl LocalOutbox {

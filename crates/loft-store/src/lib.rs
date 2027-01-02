@@ -1879,12 +1879,13 @@ fn changes_aside(event: &Event) -> bool {
     )
 }
 
-/// Zero-allocation serde schema validators for raw SQLite JSON snapshots.
+/// Lightweight serde schema validators for raw SQLite JSON snapshots.
 ///
 /// Validates full JSON syntax, bounded nesting depth (staying well below
 /// `serde_json`'s 128-level limit after wrapping in `ServerMsg::Snapshot`), and
 /// exact protocol field types without allocating owned `Thread`, `Turn`, `Item`,
-/// `RuntimeRequest`, `QueuedMessage`, or `serde_json::Value` trees.
+/// `RuntimeRequest`, `QueuedMessage`, or `serde_json::Value` trees
+/// (`serde_json` still uses its internal scratch buffer for escaped strings).
 #[allow(dead_code, reason = "fields exist solely for serde schema validation")]
 mod raw_validate {
     use loft_protocol::{
@@ -2358,10 +2359,20 @@ mod raw_validate {
         Unknown,
     }
 
-    /// Validates `ItemBody` in a single pass with zero `serde` content buffering.
+    /// Validates `ItemBody` in a single pass without `serde` content buffering,
+    /// rejecting duplicate recognized fields to match derived `ItemBody`.
     /// Canonical rows emitted by `Store` always serialize `"kind"` first; rows
     /// with reordered keys fall back cleanly to the structured snapshot path.
     struct ValidItemBody;
+
+    fn mark_once<E: de::Error>(seen: &mut u16, bit: u8, name: &'static str) -> Result<(), E> {
+        let mask = 1u16 << bit;
+        if *seen & mask != 0 {
+            return Err(de::Error::duplicate_field(name));
+        }
+        *seen |= mask;
+        Ok(())
+    }
 
     impl<'de> Deserialize<'de> for ValidItemBody {
         fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -2378,60 +2389,69 @@ mod raw_validate {
                         return Err(de::Error::custom("kind must be first"));
                     };
                     let kind = map.next_value::<BodyKind>()?;
+                    let mut seen = 0u16;
                     match kind {
                         BodyKind::AssistantMessage
                         | BodyKind::Reasoning
                         | BodyKind::Error
                         | BodyKind::ContextSummary => {
-                            let mut has_text = false;
                             while let Some(field) = map.next_key::<BodyField>()? {
                                 match field {
+                                    BodyField::Kind => {
+                                        return Err(de::Error::duplicate_field("kind"));
+                                    }
                                     BodyField::Text => {
+                                        mark_once(&mut seen, 0, "text")?;
                                         let _ = map.next_value::<ValidStr>()?;
-                                        has_text = true;
                                     }
                                     _ => {
                                         let _ = map.next_value::<IgnoredAny>()?;
                                     }
                                 }
                             }
-                            if !has_text {
+                            if seen != 0b1 {
                                 return Err(de::Error::missing_field("text"));
                             }
                         }
                         BodyKind::Notice => {
-                            let (mut has_level, mut has_text) = (false, false);
                             while let Some(field) = map.next_key::<BodyField>()? {
                                 match field {
+                                    BodyField::Kind => {
+                                        return Err(de::Error::duplicate_field("kind"));
+                                    }
                                     BodyField::Level => {
+                                        mark_once(&mut seen, 0, "level")?;
                                         let _ = map.next_value::<NoticeLevel>()?;
-                                        has_level = true;
                                     }
                                     BodyField::Text => {
+                                        mark_once(&mut seen, 1, "text")?;
                                         let _ = map.next_value::<ValidStr>()?;
-                                        has_text = true;
                                     }
                                     _ => {
                                         let _ = map.next_value::<IgnoredAny>()?;
                                     }
                                 }
                             }
-                            if !(has_level && has_text) {
+                            if seen != 0b11 {
                                 return Err(de::Error::custom("missing notice field"));
                             }
                         }
                         BodyKind::UserMessage => {
-                            let mut has_text = false;
                             while let Some(field) = map.next_key::<BodyField>()? {
                                 match field {
+                                    BodyField::Kind => {
+                                        return Err(de::Error::duplicate_field("kind"));
+                                    }
                                     BodyField::Text => {
+                                        mark_once(&mut seen, 0, "text")?;
                                         let _ = map.next_value::<ValidStr>()?;
-                                        has_text = true;
                                     }
                                     BodyField::Attachments => {
+                                        mark_once(&mut seen, 1, "attachments")?;
                                         let _ = map.next_value::<ValidSeq<ValidAttachmentRef>>()?;
                                     }
                                     BodyField::From => {
+                                        mark_once(&mut seen, 2, "from")?;
                                         let _ = map.next_value::<Option<MessageFrom>>()?;
                                     }
                                     _ => {
@@ -2439,59 +2459,65 @@ mod raw_validate {
                                     }
                                 }
                             }
-                            if !has_text {
+                            if seen & 0b1 != 0b1 {
                                 return Err(de::Error::missing_field("text"));
                             }
                         }
                         BodyKind::Card => {
-                            let (mut has_card, mut has_words) = (false, false);
                             while let Some(field) = map.next_key::<BodyField>()? {
                                 match field {
+                                    BodyField::Kind => {
+                                        return Err(de::Error::duplicate_field("kind"));
+                                    }
                                     BodyField::Card => {
+                                        mark_once(&mut seen, 0, "card")?;
                                         let _ = map.next_value::<IgnoredAny>()?;
-                                        has_card = true;
                                     }
                                     BodyField::Words => {
+                                        mark_once(&mut seen, 1, "words")?;
                                         let _ = map.next_value::<ValidStr>()?;
-                                        has_words = true;
                                     }
                                     _ => {
                                         let _ = map.next_value::<IgnoredAny>()?;
                                     }
                                 }
                             }
-                            if !(has_card && has_words) {
+                            if seen != 0b11 {
                                 return Err(de::Error::custom("missing card field"));
                             }
                         }
                         BodyKind::ToolCall => {
-                            let mut seen = 0u8;
                             while let Some(field) = map.next_key::<BodyField>()? {
                                 match field {
+                                    BodyField::Kind => {
+                                        return Err(de::Error::duplicate_field("kind"));
+                                    }
                                     BodyField::Tool => {
+                                        mark_once(&mut seen, 0, "tool")?;
                                         let _ = map.next_value::<ValidStr>()?;
-                                        seen |= 1 << 0;
                                     }
                                     BodyField::ToolKind => {
+                                        mark_once(&mut seen, 1, "tool_kind")?;
                                         let _ = map.next_value::<ToolKind>()?;
-                                        seen |= 1 << 1;
                                     }
                                     BodyField::Title => {
+                                        mark_once(&mut seen, 2, "title")?;
                                         let _ = map.next_value::<ValidStr>()?;
-                                        seen |= 1 << 2;
                                     }
                                     BodyField::Input => {
+                                        mark_once(&mut seen, 3, "input")?;
                                         let _ = map.next_value::<IgnoredAny>()?;
-                                        seen |= 1 << 3;
-                                    }
-                                    BodyField::Output => {
-                                        let _ = map.next_value::<Option<ValidStr>>()?;
                                     }
                                     BodyField::IsError => {
+                                        mark_once(&mut seen, 4, "is_error")?;
                                         let _ = map.next_value::<ValidBool>()?;
-                                        seen |= 1 << 4;
+                                    }
+                                    BodyField::Output => {
+                                        mark_once(&mut seen, 5, "output")?;
+                                        let _ = map.next_value::<Option<ValidStr>>()?;
                                     }
                                     BodyField::Images => {
+                                        mark_once(&mut seen, 6, "images")?;
                                         let _ = map.next_value::<ValidSeq<ValidAttachmentRef>>()?;
                                     }
                                     _ => {
@@ -2499,48 +2525,66 @@ mod raw_validate {
                                     }
                                 }
                             }
-                            if seen != 0b1_1111 {
+                            if seen & 0b1_1111 != 0b1_1111 {
                                 return Err(de::Error::custom("missing tool_call field"));
                             }
                         }
                         BodyKind::Handoff => {
-                            let mut seen = 0u8;
                             while let Some(field) = map.next_key::<BodyField>()? {
                                 match field {
-                                    BodyField::FromHarness => {
-                                        let _ = map.next_value::<ValidStr>()?;
-                                        seen |= 1 << 0;
+                                    BodyField::Kind => {
+                                        return Err(de::Error::duplicate_field("kind"));
                                     }
-                                    BodyField::FromModel => {
-                                        let _ = map.next_value::<Option<ValidStr>>()?;
+                                    BodyField::FromHarness => {
+                                        mark_once(&mut seen, 0, "from_harness")?;
+                                        let _ = map.next_value::<ValidStr>()?;
                                     }
                                     BodyField::ToHarness => {
+                                        mark_once(&mut seen, 1, "to_harness")?;
                                         let _ = map.next_value::<ValidStr>()?;
-                                        seen |= 1 << 1;
-                                    }
-                                    BodyField::ToModel => {
-                                        let _ = map.next_value::<Option<ValidStr>>()?;
                                     }
                                     BodyField::Strategy => {
+                                        mark_once(&mut seen, 2, "strategy")?;
                                         let _ = map.next_value::<HandoffStrategy>()?;
-                                        seen |= 1 << 2;
                                     }
-                                    BodyField::SelectedItems | BodyField::OmittedItems => {
+                                    BodyField::Text => {
+                                        mark_once(&mut seen, 3, "text")?;
+                                        let _ = map.next_value::<ValidStr>()?;
+                                    }
+                                    BodyField::FromModel => {
+                                        mark_once(&mut seen, 4, "from_model")?;
+                                        let _ = map.next_value::<Option<ValidStr>>()?;
+                                    }
+                                    BodyField::ToModel => {
+                                        mark_once(&mut seen, 5, "to_model")?;
+                                        let _ = map.next_value::<Option<ValidStr>>()?;
+                                    }
+                                    BodyField::SelectedItems => {
+                                        mark_once(&mut seen, 6, "selected_items")?;
+                                        let _ = map.next_value::<u32>()?;
+                                    }
+                                    BodyField::OmittedItems => {
+                                        mark_once(&mut seen, 7, "omitted_items")?;
                                         let _ = map.next_value::<u32>()?;
                                     }
                                     BodyField::Delivery => {
+                                        mark_once(&mut seen, 8, "delivery")?;
                                         let _ = map.next_value::<Option<HandoffDelivery>>()?;
                                     }
-                                    BodyField::Text => {
-                                        let _ = map.next_value::<ValidStr>()?;
-                                        seen |= 1 << 3;
-                                    }
                                     BodyField::Told => {
+                                        mark_once(&mut seen, 9, "told")?;
                                         let _ = map.next_value::<Option<ValidTold>>()?;
                                     }
-                                    BodyField::RanLow
-                                    | BodyField::CarriesOn
-                                    | BodyField::AfterLimit => {
+                                    BodyField::RanLow => {
+                                        mark_once(&mut seen, 10, "ran_low")?;
+                                        let _ = map.next_value::<ValidBool>()?;
+                                    }
+                                    BodyField::CarriesOn => {
+                                        mark_once(&mut seen, 11, "carries_on")?;
+                                        let _ = map.next_value::<ValidBool>()?;
+                                    }
+                                    BodyField::AfterLimit => {
+                                        mark_once(&mut seen, 12, "after_limit")?;
                                         let _ = map.next_value::<ValidBool>()?;
                                     }
                                     _ => {
@@ -2548,7 +2592,7 @@ mod raw_validate {
                                     }
                                 }
                             }
-                            if seen != 0b1111 {
+                            if seen & 0b1111 != 0b1111 {
                                 return Err(de::Error::custom("missing handoff field"));
                             }
                         }
@@ -4550,7 +4594,14 @@ mod tests {
             r#"{"bad": }"#,
             r#"{"foo": 1}"#,
             r#"{"id":"x","thread_id":"t","turn_id":null,"ordinal":0,"status":"completed","updated_at_ms":1,"body":{"kind":"user_message","text":123}}"#,
+            r#"{"id":"x","thread_id":"t","turn_id":null,"ordinal":0,"status":"completed","updated_at_ms":1,"body":{"kind":"assistant_message","text":"a","text":"b"}}"#,
+            r#"{"id":"x","thread_id":"t","turn_id":null,"ordinal":0,"status":"completed","updated_at_ms":1,"body":{"kind":"notice","level":"info","level":"warning","text":"a"}}"#,
+            r#"{"id":"x","thread_id":"t","turn_id":null,"ordinal":0,"status":"completed","updated_at_ms":1,"body":{"kind":"tool_call","tool":"Bash","tool_kind":"command","title":"t","input":{},"output":null,"output":"dup","is_error":false}}"#,
         ] {
+            assert!(
+                serde_json::from_str::<Item>(bad_item).is_err(),
+                "fixture should also fail typed Item deserialization: {bad_item}"
+            );
             store
                 .conn
                 .execute(
@@ -4566,6 +4617,23 @@ mod tests {
                 "bad item row must trigger fallback: {bad_item}"
             );
         }
+        // Duplicate "kind" also falls back safely to typed deserialization.
+        store
+            .conn
+            .execute(
+                "UPDATE items SET data = ?2 WHERE thread_id = ?1 AND ordinal = 0",
+                params![
+                    t.id.as_str(),
+                    r#"{"id":"x","thread_id":"t","turn_id":null,"ordinal":0,"status":"completed","updated_at_ms":1,"body":{"kind":"user_message","kind":"user_message","text":"a"}}"#
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .thread_snapshot_raw_frame(sub_id, &t.id, 1500, MAX_FRAME_LEN)
+                .unwrap(),
+            RawThreadSnapshot::Fallback
+        );
         store
             .conn
             .execute(
