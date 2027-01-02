@@ -21,25 +21,33 @@ info() {
 usage() {
   cat <<EOF
 usage: packaging/linux/package.sh [options]
-  --dry-run             validate config, inputs and tools, print the plan
-  --strict              fail if dpkg-deb or appimagetool is missing
-  --bin-dir <dir>       release binaries directory (default: target/release)
-  --web-dir <dir>       release web client directory (default: target/web)
-  --out-dir <dir>       output directory (default: target/dist/linux)
-  --version <version>   override Cargo.toml version
-  --arch <x64|arm64>    target architecture (default: this machine)
-  --skip-tar            do not build the portable tarball
-  --skip-deb            do not build the .deb
-  --skip-appimage       do not build the AppImage
-  -h, --help            show this help
+  --dry-run                validate config, inputs and tools, print the plan
+  --strict                 fail if dpkg-deb or appimagetool is missing
+  --profile <dist|release> cargo profile under target/ (default: \$AERE_PROFILE or dist)
+  --bin-dir <dir>          explicit binaries directory (mutually exclusive with --profile)
+  --web-dir <dir>          release web client directory (default: target/web)
+  --out-dir <dir>          output directory (default: target/dist/linux)
+  --version <version>      override Cargo.toml version
+  --arch <x64|arm64>       target architecture (default: this machine)
+  --strip <cmd>            strip tool for staged ELF binaries (or set STRIP env var)
+  --no-strip               leave staged ELF binaries unstripped
+  --skip-tar               do not build the portable tarball
+  --skip-deb               do not build the .deb
+  --skip-appimage          do not build the AppImage
+  -h, --help               show this help
 EOF
 }
 
-bin_dir="$root/target/release"
+profile=""
+bin_dir=""
 web_dir="$root/target/web"
 out_dir="$root/target/dist/linux"
 arch=""
 version=""
+strip_cmd="${STRIP:-}"
+strip_explicit=0
+[ -n "$strip_cmd" ] && strip_explicit=1
+no_strip=0
 dry_run=0
 strict=0
 make_tar=1
@@ -50,6 +58,11 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) dry_run=1 ;;
     --strict) strict=1 ;;
+    --profile)
+      shift
+      [ $# -gt 0 ] || die "--profile needs dist or release"
+      profile=$1
+      ;;
     --bin-dir)
       shift
       [ $# -gt 0 ] || die "--bin-dir needs a directory"
@@ -75,6 +88,13 @@ while [ $# -gt 0 ]; do
       [ $# -gt 0 ] || die "--arch needs x64 or arm64"
       arch=$1
       ;;
+    --strip)
+      shift
+      [ $# -gt 0 ] || die "--strip needs a command"
+      strip_cmd=$1
+      strip_explicit=1
+      ;;
+    --no-strip) no_strip=1 ;;
     --skip-tar) make_tar=0 ;;
     --skip-deb) make_deb=0 ;;
     --skip-appimage) make_appimage=0 ;;
@@ -105,12 +125,15 @@ if [ -z "$version" ]; then
 fi
 [ -n "$version" ] || die "could not read version from Cargo.toml; pass --version"
 
+host_os=$(uname -s)
+host_arch=""
+case "$(uname -m)" in
+  x86_64 | amd64) host_arch=x64 ;;
+  arm64 | aarch64) host_arch=arm64 ;;
+esac
 if [ -z "$arch" ]; then
-  case "$(uname -m)" in
-    x86_64 | amd64) arch=x64 ;;
-    arm64 | aarch64) arch=arm64 ;;
-    *) die "unknown architecture $(uname -m); pass --arch x64 or arm64" ;;
-  esac
+  [ -n "$host_arch" ] || die "unknown architecture $(uname -m); pass --arch x64 or arm64"
+  arch=$host_arch
 fi
 case "$arch" in
   x64) deb_arch=amd64; appimage_arch=x86_64 ;;
@@ -122,6 +145,19 @@ slug=$(printf '%s' "$APP_NAME" | tr ' ' '-')
 pkg=$(printf '%s' "$slug" | tr '[:upper:]' '[:lower:]')
 [ -n "$pkg" ] || die "packaging/app.conf: APP_NAME is empty"
 
+if [ -n "$bin_dir" ] && [ -n "$profile" ]; then
+  die "pass either --profile or --bin-dir, not both"
+fi
+if [ -z "$bin_dir" ]; then
+  if [ -z "$profile" ]; then
+    profile="${AERE_PROFILE:-dist}"
+  fi
+  case "$profile" in
+    dist | release) bin_dir="$root/target/$profile" ;;
+    *) die "--profile must be dist or release (got: $profile)" ;;
+  esac
+fi
+
 require_file() {
   [ -f "$1" ] || die "missing $2: $1"
   [ -s "$1" ] || die "empty $2: $1"
@@ -131,7 +167,14 @@ require_file "$bin_dir/$APP_DAEMON" "release daemon binary"
 [ -x "$bin_dir/$APP_EXECUTABLE" ] || die "release binary is not executable: $bin_dir/$APP_EXECUTABLE"
 [ -x "$bin_dir/$APP_DAEMON" ] || die "release daemon is not executable: $bin_dir/$APP_DAEMON"
 require_file "$web_dir/index.html" "release web client (index.html)"
-ls "$web_dir"/*.wasm >/dev/null 2>&1 || die "missing wasm in release web client: $web_dir"
+has_wasm=0
+for candidate in "$web_dir"/*.wasm "$web_dir"/*.wasm.br; do
+  if [ -f "$candidate" ] && [ -s "$candidate" ]; then
+    has_wasm=1
+    break
+  fi
+done
+[ "$has_wasm" = 1 ] || die "missing wasm in release web client: $web_dir"
 for doc in LICENSE LICENSE-APACHE THIRD_PARTY_NOTICES.md; do
   require_file "$root/$doc" "$doc"
 done
@@ -177,10 +220,29 @@ if ! have sha256sum && ! have shasum; then
   die "sha256sum or shasum is required for SHA256SUMS.txt"
 fi
 
+if [ "$no_strip" = 1 ]; then
+  strip_cmd=""
+elif [ "$strip_explicit" = 1 ]; then
+  have "$strip_cmd" || die "strip tool not found: $strip_cmd"
+elif [ "$host_os" = "Linux" ] && [ -n "$host_arch" ] && [ "$arch" = "$host_arch" ] && have strip; then
+  strip_cmd="strip"
+else
+  strip_cmd=""
+fi
+
 info "$APP_NAME $version ($pkg, linux-$arch)"
 info "  binaries: $bin_dir"
 info "  web:      $web_dir"
 info "  output:   $out_dir"
+if [ -n "$strip_cmd" ]; then
+  info "  strip:    $strip_cmd"
+elif [ "$no_strip" = 1 ]; then
+  info "  strip:    disabled (--no-strip)"
+elif [ "$host_os" != "Linux" ] || [ -z "$host_arch" ] || [ "$arch" != "$host_arch" ]; then
+  info "  strip:    skipped for cross-built linux-$arch (set STRIP or --strip)"
+else
+  info "  strip:    skipped (strip not found)"
+fi
 if [ "$make_tar" = 1 ]; then
   info "  would build: $out_dir/$slug-linux-$arch.tar.gz"
 else
@@ -241,13 +303,25 @@ add_sum() {
   printf '%s  %s\n' "$(sha256 "$1")" "$(basename "$1")" >>"$sha_file"
 }
 
+stage_binaries() {
+  dest_dir=$1
+  mkdir -p "$dest_dir"
+  cp "$bin_dir/$APP_EXECUTABLE" "$dest_dir/"
+  cp "$bin_dir/$APP_DAEMON" "$dest_dir/"
+  chmod 755 "$dest_dir/$APP_EXECUTABLE" "$dest_dir/$APP_DAEMON"
+  # Strip the staged copies (never `$bin_dir`) when a compatible strip tool is
+  # selected, so shipped ELF packages drop debug/symbol tables while leaving
+  # build outputs intact and never running host strip on foreign-arch inputs.
+  if [ -n "$strip_cmd" ]; then
+    "$strip_cmd" "$dest_dir/$APP_EXECUTABLE" "$dest_dir/$APP_DAEMON"
+  fi
+}
+
 # Portable layout (the same one install.sh installs):
 #   <pkg>/bin/{executable,daemon}, <pkg>/web/, share/..., licences, install.sh
 app_stage="$stage/$pkg"
 mkdir -p "$app_stage/bin" "$app_stage/share/applications" "$app_stage/share/icons/hicolor"
-cp "$bin_dir/$APP_EXECUTABLE" "$app_stage/bin/"
-cp "$bin_dir/$APP_DAEMON" "$app_stage/bin/"
-chmod 755 "$app_stage/bin/$APP_EXECUTABLE" "$app_stage/bin/$APP_DAEMON"
+stage_binaries "$app_stage/bin"
 cp -RL "$web_dir" "$app_stage/web"
 for doc in LICENSE LICENSE-APACHE THIRD_PARTY_NOTICES.md; do
   cp "$root/$doc" "$app_stage/$doc"
@@ -259,7 +333,7 @@ copy_icons "$app_stage/share/icons/hicolor"
 render_desktop "$app_stage/share/applications/$APP_BUNDLE_ID.desktop"
 
 if [ "$make_tar" = 1 ]; then
-  tar -C "$stage" -czf "$out_dir/$slug-linux-$arch.tar.gz" "$pkg"
+  GZIP=-9 tar -C "$stage" -czf "$out_dir/$slug-linux-$arch.tar.gz" "$pkg"
   [ -s "$out_dir/$slug-linux-$arch.tar.gz" ] || die "tar wrote nothing"
   add_sum "$out_dir/$slug-linux-$arch.tar.gz"
   info "built $out_dir/$slug-linux-$arch.tar.gz"
@@ -274,8 +348,8 @@ if [ "$make_deb" = 1 ] && [ "$deb_ok" = 1 ]; then
     "$deb_root/usr/share/applications" \
     "$deb_root/usr/share/icons/hicolor" \
     "$deb_root/usr/share/doc/$pkg"
-  cp "$bin_dir/$APP_EXECUTABLE" "$deb_root/usr/lib/$pkg/bin/"
-  cp "$bin_dir/$APP_DAEMON" "$deb_root/usr/lib/$pkg/bin/"
+  cp "$app_stage/bin/$APP_EXECUTABLE" "$deb_root/usr/lib/$pkg/bin/"
+  cp "$app_stage/bin/$APP_DAEMON" "$deb_root/usr/lib/$pkg/bin/"
   chmod 755 "$deb_root/usr/lib/$pkg/bin/$APP_EXECUTABLE" "$deb_root/usr/lib/$pkg/bin/$APP_DAEMON"
   cp -RL "$web_dir" "$deb_root/usr/lib/$pkg/web"
   ln -s "../lib/$pkg/bin/$APP_EXECUTABLE" "$deb_root/usr/bin/$APP_EXECUTABLE"
@@ -315,8 +389,8 @@ if [ "$make_appimage" = 1 ] && [ "$appimage_ok" = 1 ]; then
     "$appdir/usr/share/applications" \
     "$appdir/usr/share/icons/hicolor" \
     "$appdir/usr/share/doc/$pkg"
-  cp "$bin_dir/$APP_EXECUTABLE" "$appdir/usr/lib/$pkg/bin/"
-  cp "$bin_dir/$APP_DAEMON" "$appdir/usr/lib/$pkg/bin/"
+  cp "$app_stage/bin/$APP_EXECUTABLE" "$appdir/usr/lib/$pkg/bin/"
+  cp "$app_stage/bin/$APP_DAEMON" "$appdir/usr/lib/$pkg/bin/"
   chmod 755 "$appdir/usr/lib/$pkg/bin/$APP_EXECUTABLE" "$appdir/usr/lib/$pkg/bin/$APP_DAEMON"
   cp -RL "$web_dir" "$appdir/usr/lib/$pkg/web"
   for doc in LICENSE LICENSE-APACHE THIRD_PARTY_NOTICES.md; do

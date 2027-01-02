@@ -243,6 +243,23 @@ pub struct InboxWrite {
     pub done: Option<u64>,
 }
 
+/// Result of assembling a length-prefixed `ServerMsg::Snapshot` wire frame for
+/// `Topic::Thread` directly from SQLite's stored JSON blobs.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RawThreadSnapshot {
+    /// The thread does not exist or is currently set aside.
+    Missing,
+    /// The thread exceeds `max_whole` items or contains a row that requires
+    /// full structured deserialization; fall back to `Core::snapshot`.
+    Fallback,
+    /// The assembled JSON payload would exceed `max_frame_bytes` (capped
+    /// before extending the buffer).
+    TooBig,
+    /// Complete `[u32 be len][JSON]` wire frame for `ServerMsg::Snapshot`,
+    /// paired with the consistent database sequence number `seq`.
+    Ready { seq: u64, frame: Vec<u8> },
+}
+
 /// How long the copy made before an upgrade is kept.
 const KEEP_COPY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// The most messages one search looks at.
@@ -454,14 +471,15 @@ impl Store {
     }
 
     fn init(conn: Connection, copy: Option<PathBuf>) -> Result<Self> {
+        conn.set_prepared_statement_cache_capacity(64);
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              PRAGMA foreign_keys=ON;
              PRAGMA busy_timeout=5000;
              PRAGMA temp_store=MEMORY;
-             PRAGMA cache_size=-64000;
-             PRAGMA mmap_size=268435456;
+             PRAGMA cache_size=-4000;
+             PRAGMA mmap_size=33554432;
              PRAGMA secure_delete=ON;",
         )?;
         let mut store = Self {
@@ -472,7 +490,14 @@ impl Store {
             life: Life::default(),
         };
         store.migrate()?;
+        store.shrink_memory();
         Ok(store)
+    }
+
+    /// Ask SQLite to release unused page-cache and scratch memory back to the
+    /// allocator (called after startup migrations/recovery and on idle).
+    pub fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
     }
 
     fn migrate(&mut self) -> Result<()> {
@@ -599,23 +624,24 @@ impl Store {
         self.life.check()?;
         let tx = self.conn.transaction()?;
         for write in inboxes {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO project_work(project_id, inbox, done) VALUES (?1, ?2, COALESCE(?3, 0))
                  ON CONFLICT(project_id) DO UPDATE SET
                      inbox = COALESCE(?2, inbox), done = MAX(done, COALESCE(?3, 0))",
-                params![
-                    write.project.as_str(),
-                    write.saved,
-                    write.done.map(|n| n as i64)
-                ],
-            )?;
+            )?
+            .execute(params![
+                write.project.as_str(),
+                write.saved,
+                write.done.map(|n| n as i64)
+            ])?;
         }
         let mut out = Vec::with_capacity(events.len());
         let (mut deleted, mut finished) = (false, Vec::new());
-        let mut aside = Aside {
+        let tracks_aside = !self.aside.is_empty() || events.iter().any(changes_aside);
+        let mut aside = tracks_aside.then(|| Aside {
             threads: self.aside.threads.clone(),
             projects: self.aside.projects.clone(),
-        };
+        });
         for event in events {
             let has_thread = match (&event, event.thread_id()) {
                 (Event::ThreadCreated { .. } | Event::ThreadDeleted { .. }, _) | (_, None) => true,
@@ -633,14 +659,21 @@ impl Store {
             );
             finished.extend(note_use(&tx, &event)?);
             apply(&tx, &event)?;
-            aside.hear(&event);
-            if !aside.hides(&tx, &event)? {
+            let hidden = if let Some(aside) = &mut aside {
+                aside.hear(&event);
+                aside.hides(&tx, &event)?
+            } else {
+                false
+            };
+            if !hidden {
                 out.push(numbered(&tx, event)?);
             }
         }
         say_how_they_stand(&tx, &mut out, &finished)?;
         tx.commit()?;
-        self.aside = aside;
+        if let Some(aside) = aside {
+            self.aside = aside;
+        }
         #[cfg(feature = "test-support")]
         self.life.wrote();
         if deleted {
@@ -710,13 +743,13 @@ impl Store {
     /// A project's inbox as it was last written, and the number of the last
     /// step that was done.
     pub fn inbox(&self, project: &ProjectId) -> Result<(Option<Vec<u8>>, u64)> {
-        let row = self
+        let mut stmt = self
             .conn
-            .query_row(
-                "SELECT inbox, done FROM project_work WHERE project_id = ?1",
-                [project.as_str()],
-                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)),
-            )
+            .prepare_cached("SELECT inbox, done FROM project_work WHERE project_id = ?1")?;
+        let row = stmt
+            .query_row([project.as_str()], |r| {
+                Ok((r.get(0)?, r.get::<_, i64>(1)? as u64))
+            })
             .optional()?;
         Ok(row.unwrap_or_default())
     }
@@ -726,10 +759,11 @@ impl Store {
     pub fn put_inbox_aside(&self, project: &ProjectId) -> Result<()> {
         #[cfg(feature = "test-support")]
         self.life.check()?;
-        self.conn.execute(
-            "UPDATE project_work SET unreadable = inbox, inbox = NULL WHERE project_id = ?1",
-            [project.as_str()],
-        )?;
+        self.conn
+            .prepare_cached(
+                "UPDATE project_work SET unreadable = inbox, inbox = NULL WHERE project_id = ?1",
+            )?
+            .execute([project.as_str()])?;
         Ok(())
     }
 
@@ -738,13 +772,14 @@ impl Store {
     pub fn new_thread_number(&self, project: &ProjectId) -> Result<u32> {
         #[cfg(feature = "test-support")]
         self.life.check()?;
-        Ok(self.conn.query_row(
-            "INSERT INTO project_work(project_id, threads) VALUES (?1, 1)
-             ON CONFLICT(project_id) DO UPDATE SET threads = threads + 1
-             RETURNING threads",
-            [project.as_str()],
-            |r| r.get(0),
-        )?)
+        Ok(self
+            .conn
+            .prepare_cached(
+                "INSERT INTO project_work(project_id, threads) VALUES (?1, 1)
+                 ON CONFLICT(project_id) DO UPDATE SET threads = threads + 1
+                 RETURNING threads",
+            )?
+            .query_row([project.as_str()], |r| r.get(0))?)
     }
 
     /// Projection-only update for a streaming item (it gets no number).
@@ -757,11 +792,43 @@ impl Store {
         upsert_item(&self.conn, item)
     }
 
+    /// Projection-only batch update for streaming items in a single transaction.
+    pub fn snapshot_items(&mut self, items: &[Item]) -> Result<()> {
+        match items {
+            [] => Ok(()),
+            [one] => self.snapshot_item(one),
+            many => {
+                let mut alive: HashSet<&ThreadId> = HashSet::new();
+                for item in many {
+                    if !alive.contains(&item.thread_id)
+                        && thread_exists(&self.conn, &item.thread_id)?
+                    {
+                        alive.insert(&item.thread_id);
+                    }
+                }
+                if alive.is_empty() {
+                    return Ok(());
+                }
+                #[cfg(feature = "test-support")]
+                self.life.check()?;
+                let tx = self.conn.transaction()?;
+                for item in many {
+                    if alive.contains(&item.thread_id) {
+                        upsert_item(&tx, item)?;
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            }
+        }
+    }
+
     pub fn record_process(&self, pid: u32, kind: &str, thread_id: Option<&ThreadId>) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO processes(pid, started_at_ms, kind, thread_id) VALUES (?1, ?2, ?3, ?4)",
-            params![pid, now_ms(), kind, thread_id.map(|t| t.as_str())],
-        )?;
+        self.conn
+            .prepare_cached(
+                "INSERT OR REPLACE INTO processes(pid, started_at_ms, kind, thread_id) VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![pid, now_ms(), kind, thread_id.map(|t| t.as_str())])?;
         Ok(())
     }
 
@@ -769,16 +836,18 @@ impl Store {
     /// the process now holding its pid).
     #[doc(hidden)]
     pub fn record_process_at(&self, pid: u32, kind: &str, at_ms: i64) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO processes(pid, started_at_ms, kind, thread_id) VALUES (?1, ?2, ?3, NULL)",
-            params![pid, at_ms, kind],
-        )?;
+        self.conn
+            .prepare_cached(
+                "INSERT OR REPLACE INTO processes(pid, started_at_ms, kind, thread_id) VALUES (?1, ?2, ?3, NULL)",
+            )?
+            .execute(params![pid, at_ms, kind])?;
         Ok(())
     }
 
     pub fn forget_process(&self, pid: u32) -> Result<()> {
         self.conn
-            .execute("DELETE FROM processes WHERE pid = ?1", params![pid])?;
+            .prepare_cached("DELETE FROM processes WHERE pid = ?1")?
+            .execute(params![pid])?;
         Ok(())
     }
 
@@ -788,24 +857,27 @@ impl Store {
         #[cfg(feature = "test-support")]
         self.life.check()?;
         match command {
-            Some(command) => self.conn.execute(
-                "INSERT INTO setups(thread_id, command) VALUES (?1, ?2)
-                 ON CONFLICT(thread_id) DO UPDATE SET command = excluded.command",
-                params![thread.as_str(), command],
-            )?,
-            None => self.conn.execute(
-                "DELETE FROM setups WHERE thread_id = ?1",
-                params![thread.as_str()],
-            )?,
+            Some(command) => self
+                .conn
+                .prepare_cached(
+                    "INSERT INTO setups(thread_id, command) VALUES (?1, ?2)
+                     ON CONFLICT(thread_id) DO UPDATE SET command = excluded.command",
+                )?
+                .execute(params![thread.as_str(), command])?,
+            None => self
+                .conn
+                .prepare_cached("DELETE FROM setups WHERE thread_id = ?1")?
+                .execute(params![thread.as_str()])?,
         };
         Ok(())
     }
 
     pub fn setup(&self, thread: &ThreadId) -> Result<Option<String>> {
-        let command = "SELECT command FROM setups WHERE thread_id = ?1";
-        Ok(self
+        let mut stmt = self
             .conn
-            .query_row(command, params![thread.as_str()], |r| r.get(0))
+            .prepare_cached("SELECT command FROM setups WHERE thread_id = ?1")?;
+        Ok(stmt
+            .query_row(params![thread.as_str()], |r| r.get(0))
             .optional()?)
     }
 
@@ -819,12 +891,13 @@ impl Store {
         if !thread_exists(&self.conn, thread)? {
             return Ok(());
         }
-        self.conn.execute(
-            "INSERT INTO view_state(thread_id, item_id, updated_at_ms, data) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(thread_id, item_id) DO UPDATE SET
-                 updated_at_ms = excluded.updated_at_ms, data = excluded.data",
-            params![thread.as_str(), item.as_str(), now_ms(), json(state)?],
-        )?;
+        self.conn
+            .prepare_cached(
+                "INSERT INTO view_state(thread_id, item_id, updated_at_ms, data) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(thread_id, item_id) DO UPDATE SET
+                     updated_at_ms = excluded.updated_at_ms, data = excluded.data",
+            )?
+            .execute(params![thread.as_str(), item.as_str(), now_ms(), json(state)?])?;
         Ok(())
     }
 
@@ -834,15 +907,16 @@ impl Store {
         thread: &ThreadId,
         item: &loft_protocol::ItemId,
     ) -> Result<Option<serde_json::Value>> {
-        let data: Option<String> = self
+        let mut stmt = self
             .conn
-            .query_row(
-                "SELECT data FROM view_state WHERE thread_id = ?1 AND item_id = ?2",
-                params![thread.as_str(), item.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(data.and_then(|d| serde_json::from_str(&d).ok()))
+            .prepare_cached("SELECT data FROM view_state WHERE thread_id = ?1 AND item_id = ?2")?;
+        let parsed = stmt
+            .query_row(params![thread.as_str(), item.as_str()], |r| {
+                Ok(serde_json::from_slice(r.get_ref(0)?.as_bytes().unwrap_or_default()).ok())
+            })
+            .optional()?
+            .flatten();
+        Ok(parsed)
     }
 
     /// Recorded agent processes: pid, kind, and when each was recorded.
@@ -865,8 +939,190 @@ impl Store {
     pub fn max_seq(&self) -> Result<u64> {
         let seq: i64 = self
             .conn
-            .query_row("SELECT seq FROM last_event", [], |r| r.get(0))?;
+            .prepare_cached("SELECT seq FROM last_event")?
+            .query_row([], |r| r.get(0))?;
         Ok(seq as u64)
+    }
+
+    /// Assemble a length-prefixed (`[u32 be len][JSON]`) `ServerMsg::Snapshot`
+    /// wire frame for `Topic::Thread` straight from SQLite's stored JSON blobs,
+    /// validating every row's JSON syntax and protocol schema and capping the
+    /// payload at `max_frame_bytes` before allocating.
+    pub fn thread_snapshot_raw_frame(
+        &mut self,
+        sub_id: u64,
+        id: &ThreadId,
+        max_whole: usize,
+        max_frame_bytes: usize,
+    ) -> Result<RawThreadSnapshot> {
+        use std::io::Write as _;
+
+        if self.aside.threads.contains(id) {
+            return Ok(RawThreadSnapshot::Missing);
+        }
+        let max_wire_bytes = max_frame_bytes.min(u32::MAX as usize).saturating_add(4);
+        // Deferred read transaction keeps `seq` and all projection tables on a
+        // single SQLite point-in-time snapshot even if another connection writes.
+        let tx = self.conn.transaction()?;
+        let seq: i64 = tx
+            .prepare_cached("SELECT seq FROM last_event")?
+            .query_row([], |r| r.get(0))?;
+        let seq = seq as u64;
+        let init_cap = (16 * 1024).min(max_wire_bytes);
+        let mut buf = Vec::with_capacity(init_cap);
+        let mut header = Vec::with_capacity(128);
+        header.extend_from_slice(&[0u8; 4]);
+        write!(
+            &mut header,
+            r#"{{"type":"snapshot","sub_id":{sub_id},"snapshot":{{"kind":"thread","seq":{seq},"thread":"#
+        )?;
+        if !try_extend(&mut buf, &header, max_wire_bytes) {
+            return Ok(RawThreadSnapshot::TooBig);
+        }
+        enum ThreadRow {
+            Aside,
+            Fallback,
+            TooBig,
+            Ok,
+        }
+        let thread_state = {
+            let mut thread_stmt =
+                tx.prepare_cached("SELECT project_id, data FROM threads WHERE id = ?1")?;
+            thread_stmt
+                .query_row([id.as_str()], |row| {
+                    if !self.aside.projects.is_empty() {
+                        let project = row.get_ref(0)?.as_str()?;
+                        if self.aside.projects.contains(&ProjectId(project.to_owned())) {
+                            return Ok(ThreadRow::Aside);
+                        }
+                    }
+                    let Some(bytes) = raw_json_bytes(row.get_ref(1)?) else {
+                        return Ok(ThreadRow::Fallback);
+                    };
+                    if buf.len().saturating_add(bytes.len()) > max_wire_bytes {
+                        return Ok(ThreadRow::TooBig);
+                    }
+                    if !raw_validate::is_valid_thread(bytes) {
+                        return Ok(ThreadRow::Fallback);
+                    }
+                    if !try_extend(&mut buf, bytes, max_wire_bytes) {
+                        return Ok(ThreadRow::TooBig);
+                    }
+                    Ok(ThreadRow::Ok)
+                })
+                .optional()?
+        };
+        match thread_state {
+            None | Some(ThreadRow::Aside) => return Ok(RawThreadSnapshot::Missing),
+            Some(ThreadRow::Fallback) => return Ok(RawThreadSnapshot::Fallback),
+            Some(ThreadRow::TooBig) => return Ok(RawThreadSnapshot::TooBig),
+            Some(ThreadRow::Ok) => {}
+        }
+
+        if !try_extend(&mut buf, br#","turns":["#, max_wire_bytes) {
+            return Ok(RawThreadSnapshot::TooBig);
+        }
+        match append_raw_json_rows(
+            &tx,
+            "SELECT data FROM turns WHERE thread_id = ?1 ORDER BY ordinal",
+            id.as_str(),
+            None,
+            max_wire_bytes,
+            raw_validate::is_valid_turn,
+            &mut buf,
+        )? {
+            RawAppend::Ok => {}
+            RawAppend::Fallback => return Ok(RawThreadSnapshot::Fallback),
+            RawAppend::TooBig => return Ok(RawThreadSnapshot::TooBig),
+        }
+
+        if !try_extend(&mut buf, br#"],"items":["#, max_wire_bytes) {
+            return Ok(RawThreadSnapshot::TooBig);
+        }
+        match append_raw_json_rows(
+            &tx,
+            "SELECT data FROM items WHERE thread_id = ?1 ORDER BY ordinal",
+            id.as_str(),
+            Some(max_whole),
+            max_wire_bytes,
+            raw_validate::is_valid_item,
+            &mut buf,
+        )? {
+            RawAppend::Ok => {}
+            RawAppend::Fallback => return Ok(RawThreadSnapshot::Fallback),
+            RawAppend::TooBig => return Ok(RawThreadSnapshot::TooBig),
+        }
+
+        if !try_extend(&mut buf, br#"],"requests":["#, max_wire_bytes) {
+            return Ok(RawThreadSnapshot::TooBig);
+        }
+        match append_raw_json_rows(
+            &tx,
+            "SELECT data FROM requests WHERE thread_id = ?1",
+            id.as_str(),
+            None,
+            max_wire_bytes,
+            raw_validate::is_valid_request,
+            &mut buf,
+        )? {
+            RawAppend::Ok => {}
+            RawAppend::Fallback => return Ok(RawThreadSnapshot::Fallback),
+            RawAppend::TooBig => return Ok(RawThreadSnapshot::TooBig),
+        }
+        if !try_extend(&mut buf, b"]", max_wire_bytes) {
+            return Ok(RawThreadSnapshot::TooBig);
+        }
+
+        enum QueueRow {
+            Ok,
+            Fallback,
+            TooBig,
+        }
+        let queue_state = {
+            let mut queue_stmt =
+                tx.prepare_cached("SELECT data FROM queues WHERE thread_id = ?1")?;
+            queue_stmt
+                .query_row([id.as_str()], |row| {
+                    let Some(bytes) = raw_json_bytes(row.get_ref(0)?) else {
+                        return Ok(QueueRow::Fallback);
+                    };
+                    if bytes.len() > max_wire_bytes {
+                        return Ok(QueueRow::TooBig);
+                    }
+                    let Some(non_empty) = raw_validate::validate_queue(bytes) else {
+                        return Ok(QueueRow::Fallback);
+                    };
+                    if non_empty {
+                        if buf
+                            .len()
+                            .saturating_add(br#","queue":"#.len())
+                            .saturating_add(bytes.len())
+                            > max_wire_bytes
+                        {
+                            return Ok(QueueRow::TooBig);
+                        }
+                        if !try_extend(&mut buf, br#","queue":"#, max_wire_bytes)
+                            || !try_extend(&mut buf, bytes, max_wire_bytes)
+                        {
+                            return Ok(QueueRow::TooBig);
+                        }
+                    }
+                    Ok(QueueRow::Ok)
+                })
+                .optional()?
+        };
+        match queue_state {
+            None | Some(QueueRow::Ok) => {}
+            Some(QueueRow::Fallback) => return Ok(RawThreadSnapshot::Fallback),
+            Some(QueueRow::TooBig) => return Ok(RawThreadSnapshot::TooBig),
+        }
+
+        if !try_extend(&mut buf, b"}}", max_wire_bytes) {
+            return Ok(RawThreadSnapshot::TooBig);
+        }
+        let payload_len = u32::try_from(buf.len() - 4).context("thread snapshot exceeds u32")?;
+        buf[..4].copy_from_slice(&payload_len.to_be_bytes());
+        Ok(RawThreadSnapshot::Ready { seq, frame: buf })
     }
 
     /// All but those set aside, as in everything here that doesn't say
@@ -1138,14 +1394,10 @@ impl Store {
 
     /// One item of a thread, by id.
     pub fn item(&self, thread: &ThreadId, id: &ItemId) -> Result<Option<Item>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT data FROM items WHERE id = ?1 AND thread_id = ?2")?;
-        let data: Option<String> = stmt
-            .query_row([id.as_str(), thread.as_str()], |r| r.get(0))
-            .optional()?;
-        data.map(|d| serde_json::from_str(&d).map_err(Into::into))
-            .transpose()
+        self.query_one(
+            "SELECT data FROM items WHERE id = ?1 AND thread_id = ?2",
+            [id.as_str(), thread.as_str()],
+        )
     }
 
     /// A thread's items from the newest back, one at a time, until `pick`
@@ -1223,10 +1475,11 @@ impl Store {
     pub fn shell_left(&mut self, thread: &ThreadId) -> Result<()> {
         #[cfg(feature = "test-support")]
         self.life.check()?;
-        self.conn.execute(
-            "INSERT OR IGNORE INTO shells_left SELECT id FROM threads WHERE id = ?1",
-            [thread.as_str()],
-        )?;
+        self.conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO shells_left SELECT id FROM threads WHERE id = ?1",
+            )?
+            .execute([thread.as_str()])?;
         #[cfg(feature = "test-support")]
         self.life.wrote();
         Ok(())
@@ -1319,20 +1572,18 @@ impl Store {
     }
 
     pub fn next_item_ordinal(&self, thread: &ThreadId) -> Result<u64> {
-        let max: Option<i64> = self.conn.query_row(
-            "SELECT MAX(ordinal) FROM items WHERE thread_id = ?1",
-            [thread.as_str()],
-            |r| r.get(0),
-        )?;
+        let max: Option<i64> = self
+            .conn
+            .prepare_cached("SELECT MAX(ordinal) FROM items WHERE thread_id = ?1")?
+            .query_row([thread.as_str()], |r| r.get(0))?;
         Ok(max.map(|m| m as u64 + 1).unwrap_or(0))
     }
 
     pub fn next_turn_ordinal(&self, thread: &ThreadId) -> Result<u32> {
-        let max: Option<i64> = self.conn.query_row(
-            "SELECT MAX(ordinal) FROM turns WHERE thread_id = ?1",
-            [thread.as_str()],
-            |r| r.get(0),
-        )?;
+        let max: Option<i64> = self
+            .conn
+            .prepare_cached("SELECT MAX(ordinal) FROM turns WHERE thread_id = ?1")?
+            .query_row([thread.as_str()], |r| r.get(0))?;
         Ok(max.map(|m| m as u32 + 1).unwrap_or(1))
     }
 
@@ -1357,9 +1608,13 @@ impl Store {
         p: P,
     ) -> Result<Option<T>> {
         let mut stmt = self.conn.prepare_cached(sql)?;
-        let data: Option<String> = stmt.query_row(p, |r| r.get(0)).optional()?;
-        data.map(|d| serde_json::from_str(&d).map_err(Into::into))
-            .transpose()
+        stmt.query_row(p, |r| {
+            let bytes = r.get_ref(0)?.as_bytes().unwrap_or_default();
+            Ok(serde_json::from_slice(bytes))
+        })
+        .optional()?
+        .transpose()
+        .map_err(Into::into)
     }
 }
 
@@ -1483,12 +1738,14 @@ fn say_how_they_stand(
                 _ => None,
             })
             .collect();
-        let stored = match own.last() {
-            Some(thread) => Some((**thread).clone()),
-            None => stored_thread(conn, &id)?,
+        let (stored, check_exists) = match own.last() {
+            Some(thread) => (Some((**thread).clone()), true),
+            None => (stored_thread(conn, &id)?, false),
         };
         // (Or deleted in the same stroke.)
-        let Some(mut thread) = stored.filter(|_| thread_exists(conn, &id).unwrap_or(false)) else {
+        let Some(mut thread) =
+            stored.filter(|_| !check_exists || thread_exists(conn, &id).unwrap_or(false))
+        else {
             continue;
         };
         let waits = waits_for_person(conn, &thread)?;
@@ -1610,54 +1867,982 @@ fn json<T: Serialize>(v: &T) -> rusqlite::Result<String> {
     serde_json::to_string(v).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
 }
 
+fn changes_aside(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::ThreadAside { .. }
+            | Event::ThreadBack { .. }
+            | Event::ThreadDeleted { .. }
+            | Event::ProjectAside { .. }
+            | Event::ProjectBack { .. }
+            | Event::ProjectRemoved { .. }
+    )
+}
+
+/// Lightweight serde schema validators for raw SQLite JSON snapshots.
+///
+/// Validates full JSON syntax, bounded nesting depth (staying well below
+/// `serde_json`'s 128-level limit after wrapping in `ServerMsg::Snapshot`), and
+/// exact protocol field types without allocating owned `Thread`, `Turn`, `Item`,
+/// `RuntimeRequest`, `QueuedMessage`, or `serde_json::Value` trees
+/// (`serde_json` still uses its internal scratch buffer for escaped strings).
+#[allow(dead_code, reason = "fields exist solely for serde schema validation")]
+mod raw_validate {
+    use loft_protocol::{
+        AddedFolder, ContextUse, DecisionKind, HandoffDelivery, HandoffStrategy, ItemStatus,
+        LeftAgent, LimitStop, LowUsage, MessageFrom, NoticeLevel, PermissionMode, PullRequest,
+        RequestKind, RequestStatus, ResolvedBy, ThreadParent, ThreadRole, ThreadStatus,
+        ThreadWorkspace, ToolKind, TurnStatus,
+    };
+    use serde::Deserialize;
+    use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+    use std::marker::PhantomData;
+
+    /// Maximum JSON container depth allowed in a single row so wrapping it
+    /// inside `ServerMsg::Snapshot { snapshot: Snapshot::Thread { ... } }`
+    /// stays safely below `serde_json`'s 128-level recursion limit.
+    const MAX_ROW_JSON_DEPTH: usize = 100;
+
+    fn exceeds_json_depth(bytes: &[u8], max_depth: usize) -> bool {
+        let (mut depth, mut in_str, mut escaped) = (0usize, false, false);
+        for &b in bytes {
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'{' | b'[' => {
+                    depth += 1;
+                    if depth > max_depth {
+                        return true;
+                    }
+                }
+                b'}' | b']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Validates a JSON string without heap-allocating a `String`.
+    #[derive(Default)]
+    struct ValidStr;
+
+    impl<'de> Deserialize<'de> for ValidStr {
+        fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct StrVisitor;
+            impl Visitor<'_> for StrVisitor {
+                type Value = ValidStr;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a JSON string")
+                }
+
+                fn visit_str<E: de::Error>(self, _v: &str) -> Result<Self::Value, E> {
+                    Ok(ValidStr)
+                }
+            }
+            d.deserialize_str(StrVisitor)
+        }
+    }
+
+    /// Validates a JSON boolean without storing a `bool` field.
+    #[derive(Default)]
+    struct ValidBool;
+
+    impl<'de> Deserialize<'de> for ValidBool {
+        fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct BoolVisitor;
+            impl Visitor<'_> for BoolVisitor {
+                type Value = ValidBool;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a JSON boolean")
+                }
+
+                fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+                    Ok(ValidBool)
+                }
+            }
+            d.deserialize_bool(BoolVisitor)
+        }
+    }
+
+    /// Validates every element of a JSON array without allocating a `Vec`.
+    struct ValidSeq<T>(PhantomData<fn() -> T>);
+
+    impl<T> Default for ValidSeq<T> {
+        fn default() -> Self {
+            Self(PhantomData)
+        }
+    }
+
+    impl<'de, T: Deserialize<'de>> Deserialize<'de> for ValidSeq<T> {
+        fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct SeqVisitor<T>(PhantomData<fn() -> T>);
+            impl<'de, T: Deserialize<'de>> Visitor<'de> for SeqVisitor<T> {
+                type Value = ValidSeq<T>;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a JSON array")
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<T>()?.is_some() {}
+                    Ok(ValidSeq(PhantomData))
+                }
+            }
+            d.deserialize_seq(SeqVisitor(PhantomData))
+        }
+    }
+
+    /// Validates every key/value pair of a JSON object without allocating a map.
+    struct ValidMap<V>(PhantomData<fn() -> V>);
+
+    impl<V> Default for ValidMap<V> {
+        fn default() -> Self {
+            Self(PhantomData)
+        }
+    }
+
+    impl<'de, V: Deserialize<'de>> Deserialize<'de> for ValidMap<V> {
+        fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct MapVisitor<V>(PhantomData<fn() -> V>);
+            impl<'de, V: Deserialize<'de>> Visitor<'de> for MapVisitor<V> {
+                type Value = ValidMap<V>;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a JSON object")
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    while map.next_entry::<ValidStr, V>()?.is_some() {}
+                    Ok(ValidMap(PhantomData))
+                }
+            }
+            d.deserialize_map(MapVisitor(PhantomData))
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct ValidSlashCommandInfo {
+        name: ValidStr,
+        #[serde(default)]
+        description: ValidStr,
+        #[serde(default)]
+        argument_hint: ValidStr,
+        #[serde(default)]
+        builtin: ValidBool,
+        #[serde(default)]
+        insert: ValidStr,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidModeInfo {
+        #[serde(default)]
+        id: Option<ValidStr>,
+        name: ValidStr,
+        #[serde(default)]
+        description: Option<ValidStr>,
+        #[serde(default)]
+        level: Option<PermissionMode>,
+        #[serde(default)]
+        at_least: ValidBool,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidHarnessSessionState {
+        #[serde(default)]
+        own_model: ValidBool,
+        #[serde(default)]
+        effort_inherited: ValidBool,
+        #[serde(default)]
+        native_session_id: Option<ValidStr>,
+        #[serde(default)]
+        last_seen_ordinal: u32,
+        #[serde(default)]
+        model: Option<ValidStr>,
+        #[serde(default)]
+        effort: Option<ValidStr>,
+        #[serde(default)]
+        left_mode: ValidBool,
+        #[serde(default)]
+        own_mode: Option<ValidStr>,
+        #[serde(default)]
+        modes: ValidSeq<ValidModeInfo>,
+        #[serde(default)]
+        instructions: Option<ValidStr>,
+        #[serde(default)]
+        machines: Option<ValidStr>,
+        #[serde(default)]
+        is_lost: ValidBool,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidDoing {
+        text: ValidStr,
+        since_ms: i64,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidOnMachine {
+        id: ValidStr,
+        name: ValidStr,
+    }
+
+    #[derive(Deserialize, Default)]
+    struct ValidGlance {
+        #[serde(default)]
+        reported: Option<ValidStr>,
+        #[serde(default)]
+        said: Option<ValidStr>,
+        #[serde(default)]
+        resolved_by: Option<ResolvedBy>,
+        #[serde(default)]
+        turn_began_ms: Option<i64>,
+        #[serde(default)]
+        has_work: ValidBool,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidThread {
+        id: ValidStr,
+        project_id: ValidStr,
+        title: ValidStr,
+        harness: ValidStr,
+        cwd: ValidStr,
+        #[serde(default)]
+        folder: Option<ValidStr>,
+        #[serde(default)]
+        added: ValidSeq<AddedFolder>,
+        model: Option<ValidStr>,
+        #[serde(default)]
+        own_model: ValidBool,
+        #[serde(default)]
+        effort_inherited: ValidBool,
+        permission_mode: Option<PermissionMode>,
+        #[serde(default)]
+        mode_id: Option<ValidStr>,
+        #[serde(default)]
+        mode_open: ValidBool,
+        #[serde(default)]
+        mode_unsure: ValidBool,
+        #[serde(default)]
+        effort: Option<ValidStr>,
+        native_session_id: Option<ValidStr>,
+        status: ThreadStatus,
+        created_at_ms: i64,
+        updated_at_ms: i64,
+        #[serde(default)]
+        workspace: ThreadWorkspace,
+        #[serde(default)]
+        parent: Option<ThreadParent>,
+        #[serde(default)]
+        slash_commands: ValidSeq<ValidStr>,
+        #[serde(default)]
+        command_info: ValidSeq<ValidSlashCommandInfo>,
+        #[serde(default)]
+        started_at_ms: Option<i64>,
+        #[serde(default)]
+        draft: Option<ValidStr>,
+        #[serde(default)]
+        waiting_on: ValidSeq<ValidStr>,
+        #[serde(default)]
+        starts_again: ValidBool,
+        #[serde(default)]
+        waits_for_person: ValidBool,
+        #[serde(default)]
+        used_at_ms: Option<i64>,
+        #[serde(default)]
+        is_unread: ValidBool,
+        #[serde(default)]
+        limit: Option<LimitStop>,
+        #[serde(default)]
+        low: Option<LowUsage>,
+        #[serde(default)]
+        ran_low: ValidBool,
+        #[serde(default)]
+        left: Option<LeftAgent>,
+        #[serde(default)]
+        automation_id: Option<ValidStr>,
+        #[serde(default)]
+        pull_request: Option<PullRequest>,
+        #[serde(default)]
+        landed: ValidBool,
+        #[serde(default)]
+        suggestion: Option<ValidStr>,
+        #[serde(default)]
+        handover: Option<ValidStr>,
+        #[serde(default)]
+        harness_sessions: ValidMap<ValidHarnessSessionState>,
+        #[serde(default)]
+        role: Option<ThreadRole>,
+        #[serde(default)]
+        doing: Option<ValidDoing>,
+        #[serde(default)]
+        stopped_at_ms: Option<i64>,
+        #[serde(default)]
+        on_machines: ValidSeq<ValidOnMachine>,
+        #[serde(default)]
+        glance: ValidGlance,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidModelTokens {
+        name: ValidStr,
+        total: u64,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidTokens {
+        total: u64,
+        #[serde(default)]
+        cache_read: Option<u64>,
+        #[serde(default)]
+        cache_write: Option<u64>,
+        #[serde(default)]
+        new_input: Option<u64>,
+        #[serde(default)]
+        input: Option<u64>,
+        #[serde(default)]
+        answer: Option<u64>,
+        #[serde(default)]
+        thinking: Option<u64>,
+        #[serde(default)]
+        models: ValidSeq<ValidModelTokens>,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidChatCount {
+        #[serde(default)]
+        tokens: Option<ValidTokens>,
+        #[serde(default)]
+        cost_usd: Option<f64>,
+        #[serde(default)]
+        at_rates: ValidBool,
+        #[serde(default)]
+        conversation: Option<ValidStr>,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidUsage {
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        cost_usd: Option<f64>,
+        duration_ms: Option<u64>,
+        #[serde(default)]
+        reply: Option<ValidTokens>,
+        #[serde(default)]
+        whole: Option<ValidChatCount>,
+        #[serde(default)]
+        at_rates: ValidBool,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidDiffFileStat {
+        path: ValidStr,
+        added: u32,
+        removed: u32,
+        binary: ValidBool,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidWriter {
+        agent: ValidStr,
+        #[serde(default)]
+        mode: Option<PermissionMode>,
+        #[serde(default)]
+        mode_id: Option<ValidStr>,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidTurn {
+        id: ValidStr,
+        thread_id: ValidStr,
+        ordinal: u32,
+        status: TurnStatus,
+        started_at_ms: i64,
+        ended_at_ms: Option<i64>,
+        usage: Option<ValidUsage>,
+        error: Option<ValidStr>,
+        #[serde(default)]
+        checkpoint_before: Option<ValidStr>,
+        #[serde(default)]
+        checkpoint_after: Option<ValidStr>,
+        #[serde(default)]
+        native_turn: Option<ValidStr>,
+        #[serde(default)]
+        changes: Option<ValidSeq<ValidDiffFileStat>>,
+        #[serde(default)]
+        acted: ValidBool,
+        #[serde(default)]
+        most: Option<ValidWriter>,
+        #[serde(default)]
+        context: Option<ContextUse>,
+        #[serde(default)]
+        model: Option<ValidStr>,
+        #[serde(default)]
+        harness: Option<ValidStr>,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidAttachmentRef {
+        name: ValidStr,
+        mime: ValidStr,
+        path: ValidStr,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidTold {
+        #[serde(default)]
+        asked: ValidStr,
+        #[serde(default)]
+        last: ValidStr,
+        #[serde(default)]
+        got_to: ValidStr,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum BodyKind {
+        ContextSummary,
+        Handoff,
+        UserMessage,
+        Card,
+        AssistantMessage,
+        Reasoning,
+        ToolCall,
+        Notice,
+        Error,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum BodyField {
+        Kind,
+        Text,
+        Attachments,
+        From,
+        Card,
+        Words,
+        Tool,
+        ToolKind,
+        Title,
+        Input,
+        Output,
+        IsError,
+        Images,
+        Level,
+        FromHarness,
+        FromModel,
+        ToHarness,
+        ToModel,
+        Strategy,
+        SelectedItems,
+        OmittedItems,
+        Delivery,
+        Told,
+        RanLow,
+        CarriesOn,
+        AfterLimit,
+        #[serde(other)]
+        Unknown,
+    }
+
+    /// Validates `ItemBody` in a single pass without `serde` content buffering,
+    /// rejecting duplicate recognized fields to match derived `ItemBody`.
+    /// Canonical rows emitted by `Store` always serialize `"kind"` first; rows
+    /// with reordered keys fall back cleanly to the structured snapshot path.
+    struct ValidItemBody;
+
+    fn mark_once<E: de::Error>(seen: &mut u16, bit: u8, name: &'static str) -> Result<(), E> {
+        let mask = 1u16 << bit;
+        if *seen & mask != 0 {
+            return Err(de::Error::duplicate_field(name));
+        }
+        *seen |= mask;
+        Ok(())
+    }
+
+    impl<'de> Deserialize<'de> for ValidItemBody {
+        fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct BodyVisitor;
+            impl<'de> Visitor<'de> for BodyVisitor {
+                type Value = ValidItemBody;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a canonical ItemBody JSON object with \"kind\" first")
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let Some(BodyField::Kind) = map.next_key::<BodyField>()? else {
+                        return Err(de::Error::custom("kind must be first"));
+                    };
+                    let kind = map.next_value::<BodyKind>()?;
+                    let mut seen = 0u16;
+                    match kind {
+                        BodyKind::AssistantMessage
+                        | BodyKind::Reasoning
+                        | BodyKind::Error
+                        | BodyKind::ContextSummary => {
+                            while let Some(field) = map.next_key::<BodyField>()? {
+                                match field {
+                                    BodyField::Kind => {
+                                        return Err(de::Error::duplicate_field("kind"));
+                                    }
+                                    BodyField::Text => {
+                                        mark_once(&mut seen, 0, "text")?;
+                                        let _ = map.next_value::<ValidStr>()?;
+                                    }
+                                    _ => {
+                                        let _ = map.next_value::<IgnoredAny>()?;
+                                    }
+                                }
+                            }
+                            if seen != 0b1 {
+                                return Err(de::Error::missing_field("text"));
+                            }
+                        }
+                        BodyKind::Notice => {
+                            while let Some(field) = map.next_key::<BodyField>()? {
+                                match field {
+                                    BodyField::Kind => {
+                                        return Err(de::Error::duplicate_field("kind"));
+                                    }
+                                    BodyField::Level => {
+                                        mark_once(&mut seen, 0, "level")?;
+                                        let _ = map.next_value::<NoticeLevel>()?;
+                                    }
+                                    BodyField::Text => {
+                                        mark_once(&mut seen, 1, "text")?;
+                                        let _ = map.next_value::<ValidStr>()?;
+                                    }
+                                    _ => {
+                                        let _ = map.next_value::<IgnoredAny>()?;
+                                    }
+                                }
+                            }
+                            if seen != 0b11 {
+                                return Err(de::Error::custom("missing notice field"));
+                            }
+                        }
+                        BodyKind::UserMessage => {
+                            while let Some(field) = map.next_key::<BodyField>()? {
+                                match field {
+                                    BodyField::Kind => {
+                                        return Err(de::Error::duplicate_field("kind"));
+                                    }
+                                    BodyField::Text => {
+                                        mark_once(&mut seen, 0, "text")?;
+                                        let _ = map.next_value::<ValidStr>()?;
+                                    }
+                                    BodyField::Attachments => {
+                                        mark_once(&mut seen, 1, "attachments")?;
+                                        let _ = map.next_value::<ValidSeq<ValidAttachmentRef>>()?;
+                                    }
+                                    BodyField::From => {
+                                        mark_once(&mut seen, 2, "from")?;
+                                        let _ = map.next_value::<Option<MessageFrom>>()?;
+                                    }
+                                    _ => {
+                                        let _ = map.next_value::<IgnoredAny>()?;
+                                    }
+                                }
+                            }
+                            if seen & 0b1 != 0b1 {
+                                return Err(de::Error::missing_field("text"));
+                            }
+                        }
+                        BodyKind::Card => {
+                            while let Some(field) = map.next_key::<BodyField>()? {
+                                match field {
+                                    BodyField::Kind => {
+                                        return Err(de::Error::duplicate_field("kind"));
+                                    }
+                                    BodyField::Card => {
+                                        mark_once(&mut seen, 0, "card")?;
+                                        let _ = map.next_value::<IgnoredAny>()?;
+                                    }
+                                    BodyField::Words => {
+                                        mark_once(&mut seen, 1, "words")?;
+                                        let _ = map.next_value::<ValidStr>()?;
+                                    }
+                                    _ => {
+                                        let _ = map.next_value::<IgnoredAny>()?;
+                                    }
+                                }
+                            }
+                            if seen != 0b11 {
+                                return Err(de::Error::custom("missing card field"));
+                            }
+                        }
+                        BodyKind::ToolCall => {
+                            while let Some(field) = map.next_key::<BodyField>()? {
+                                match field {
+                                    BodyField::Kind => {
+                                        return Err(de::Error::duplicate_field("kind"));
+                                    }
+                                    BodyField::Tool => {
+                                        mark_once(&mut seen, 0, "tool")?;
+                                        let _ = map.next_value::<ValidStr>()?;
+                                    }
+                                    BodyField::ToolKind => {
+                                        mark_once(&mut seen, 1, "tool_kind")?;
+                                        let _ = map.next_value::<ToolKind>()?;
+                                    }
+                                    BodyField::Title => {
+                                        mark_once(&mut seen, 2, "title")?;
+                                        let _ = map.next_value::<ValidStr>()?;
+                                    }
+                                    BodyField::Input => {
+                                        mark_once(&mut seen, 3, "input")?;
+                                        let _ = map.next_value::<IgnoredAny>()?;
+                                    }
+                                    BodyField::IsError => {
+                                        mark_once(&mut seen, 4, "is_error")?;
+                                        let _ = map.next_value::<ValidBool>()?;
+                                    }
+                                    BodyField::Output => {
+                                        mark_once(&mut seen, 5, "output")?;
+                                        let _ = map.next_value::<Option<ValidStr>>()?;
+                                    }
+                                    BodyField::Images => {
+                                        mark_once(&mut seen, 6, "images")?;
+                                        let _ = map.next_value::<ValidSeq<ValidAttachmentRef>>()?;
+                                    }
+                                    _ => {
+                                        let _ = map.next_value::<IgnoredAny>()?;
+                                    }
+                                }
+                            }
+                            if seen & 0b1_1111 != 0b1_1111 {
+                                return Err(de::Error::custom("missing tool_call field"));
+                            }
+                        }
+                        BodyKind::Handoff => {
+                            while let Some(field) = map.next_key::<BodyField>()? {
+                                match field {
+                                    BodyField::Kind => {
+                                        return Err(de::Error::duplicate_field("kind"));
+                                    }
+                                    BodyField::FromHarness => {
+                                        mark_once(&mut seen, 0, "from_harness")?;
+                                        let _ = map.next_value::<ValidStr>()?;
+                                    }
+                                    BodyField::ToHarness => {
+                                        mark_once(&mut seen, 1, "to_harness")?;
+                                        let _ = map.next_value::<ValidStr>()?;
+                                    }
+                                    BodyField::Strategy => {
+                                        mark_once(&mut seen, 2, "strategy")?;
+                                        let _ = map.next_value::<HandoffStrategy>()?;
+                                    }
+                                    BodyField::Text => {
+                                        mark_once(&mut seen, 3, "text")?;
+                                        let _ = map.next_value::<ValidStr>()?;
+                                    }
+                                    BodyField::FromModel => {
+                                        mark_once(&mut seen, 4, "from_model")?;
+                                        let _ = map.next_value::<Option<ValidStr>>()?;
+                                    }
+                                    BodyField::ToModel => {
+                                        mark_once(&mut seen, 5, "to_model")?;
+                                        let _ = map.next_value::<Option<ValidStr>>()?;
+                                    }
+                                    BodyField::SelectedItems => {
+                                        mark_once(&mut seen, 6, "selected_items")?;
+                                        let _ = map.next_value::<u32>()?;
+                                    }
+                                    BodyField::OmittedItems => {
+                                        mark_once(&mut seen, 7, "omitted_items")?;
+                                        let _ = map.next_value::<u32>()?;
+                                    }
+                                    BodyField::Delivery => {
+                                        mark_once(&mut seen, 8, "delivery")?;
+                                        let _ = map.next_value::<Option<HandoffDelivery>>()?;
+                                    }
+                                    BodyField::Told => {
+                                        mark_once(&mut seen, 9, "told")?;
+                                        let _ = map.next_value::<Option<ValidTold>>()?;
+                                    }
+                                    BodyField::RanLow => {
+                                        mark_once(&mut seen, 10, "ran_low")?;
+                                        let _ = map.next_value::<ValidBool>()?;
+                                    }
+                                    BodyField::CarriesOn => {
+                                        mark_once(&mut seen, 11, "carries_on")?;
+                                        let _ = map.next_value::<ValidBool>()?;
+                                    }
+                                    BodyField::AfterLimit => {
+                                        mark_once(&mut seen, 12, "after_limit")?;
+                                        let _ = map.next_value::<ValidBool>()?;
+                                    }
+                                    _ => {
+                                        let _ = map.next_value::<IgnoredAny>()?;
+                                    }
+                                }
+                            }
+                            if seen & 0b1111 != 0b1111 {
+                                return Err(de::Error::custom("missing handoff field"));
+                            }
+                        }
+                    }
+                    Ok(ValidItemBody)
+                }
+            }
+            d.deserialize_map(BodyVisitor)
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct ValidItem {
+        id: ValidStr,
+        thread_id: ValidStr,
+        turn_id: Option<ValidStr>,
+        ordinal: u64,
+        status: ItemStatus,
+        body: ValidItemBody,
+        updated_at_ms: i64,
+        #[serde(default)]
+        parent_id: Option<ValidStr>,
+        #[serde(default)]
+        started_at_ms: Option<i64>,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidQuestionAnswer {
+        id: ValidStr,
+        answers: ValidSeq<ValidStr>,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidRequestReply {
+        #[serde(default)]
+        answers: ValidSeq<ValidQuestionAnswer>,
+        #[serde(default)]
+        message: Option<ValidStr>,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidRuntimeRequest {
+        id: ValidStr,
+        thread_id: ValidStr,
+        turn_id: Option<ValidStr>,
+        item_id: Option<ValidStr>,
+        kind: RequestKind,
+        title: ValidStr,
+        detail: IgnoredAny,
+        options: ValidSeq<DecisionKind>,
+        status: RequestStatus,
+        decision: Option<DecisionKind>,
+        opened_at_ms: i64,
+        #[serde(default)]
+        reply: Option<ValidRequestReply>,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidQueuedMessage {
+        id: u64,
+        text: ValidStr,
+        #[serde(default)]
+        attachments: ValidSeq<ValidAttachmentRef>,
+        queued_at_ms: i64,
+        #[serde(default)]
+        from: Option<MessageFrom>,
+        #[serde(default)]
+        most: Option<ValidWriter>,
+        #[serde(default)]
+        is_held: ValidBool,
+    }
+
+    struct QueueCount(usize);
+
+    impl<'de> Deserialize<'de> for QueueCount {
+        fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct CountVisitor;
+            impl<'de> Visitor<'de> for CountVisitor {
+                type Value = QueueCount;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a JSON array of QueuedMessage")
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut count = 0usize;
+                    while seq.next_element::<ValidQueuedMessage>()?.is_some() {
+                        count += 1;
+                    }
+                    Ok(QueueCount(count))
+                }
+            }
+            d.deserialize_seq(CountVisitor)
+        }
+    }
+
+    pub(super) fn is_valid_thread(bytes: &[u8]) -> bool {
+        !exceeds_json_depth(bytes, MAX_ROW_JSON_DEPTH)
+            && serde_json::from_slice::<ValidThread>(bytes).is_ok()
+    }
+
+    pub(super) fn is_valid_turn(bytes: &[u8]) -> bool {
+        !exceeds_json_depth(bytes, MAX_ROW_JSON_DEPTH)
+            && serde_json::from_slice::<ValidTurn>(bytes).is_ok()
+    }
+
+    pub(super) fn is_valid_item(bytes: &[u8]) -> bool {
+        !exceeds_json_depth(bytes, MAX_ROW_JSON_DEPTH)
+            && serde_json::from_slice::<ValidItem>(bytes).is_ok()
+    }
+
+    pub(super) fn is_valid_request(bytes: &[u8]) -> bool {
+        !exceeds_json_depth(bytes, MAX_ROW_JSON_DEPTH)
+            && serde_json::from_slice::<ValidRuntimeRequest>(bytes).is_ok()
+    }
+
+    /// Returns `Some(true)` for a non-empty valid queue, `Some(false)` for an
+    /// empty valid queue, or `None` if malformed / wrong schema / too deep.
+    pub(super) fn validate_queue(bytes: &[u8]) -> Option<bool> {
+        if exceeds_json_depth(bytes, MAX_ROW_JSON_DEPTH) {
+            return None;
+        }
+        serde_json::from_slice::<QueueCount>(bytes)
+            .ok()
+            .map(|QueueCount(n)| n > 0)
+    }
+}
+
+enum RawAppend {
+    Ok,
+    Fallback,
+    TooBig,
+}
+
+fn raw_json_bytes(data: ValueRef<'_>) -> Option<&[u8]> {
+    match data {
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => Some(bytes.trim_ascii()),
+        _ => None,
+    }
+}
+
+/// Extend `buf` with `bytes`, reserving geometrically up to `max_wire_bytes`
+/// without ever over-reserving past `max_wire_bytes`.
+fn try_extend(buf: &mut Vec<u8>, bytes: &[u8], max_wire_bytes: usize) -> bool {
+    let Some(new_len) = buf.len().checked_add(bytes.len()) else {
+        return false;
+    };
+    if new_len > max_wire_bytes {
+        return false;
+    }
+    if new_len > buf.capacity() {
+        let target = buf
+            .capacity()
+            .saturating_mul(2)
+            .max(new_len)
+            .min(max_wire_bytes);
+        buf.reserve_exact(target - buf.len());
+    }
+    buf.extend_from_slice(bytes);
+    true
+}
+
+fn append_raw_json_rows(
+    conn: &Connection,
+    sql: &str,
+    thread_id: &str,
+    limit: Option<usize>,
+    max_wire_bytes: usize,
+    validate: fn(&[u8]) -> bool,
+    buf: &mut Vec<u8>,
+) -> Result<RawAppend> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut rows = stmt.query([thread_id])?;
+    let mut count = 0usize;
+    while let Some(row) = rows.next()? {
+        count += 1;
+        if limit.is_some_and(|max| count > max) {
+            return Ok(RawAppend::Fallback);
+        }
+        let Some(bytes) = raw_json_bytes(row.get_ref(0)?) else {
+            return Ok(RawAppend::Fallback);
+        };
+        let extra = bytes.len().saturating_add(usize::from(count > 1));
+        if buf.len().saturating_add(extra) > max_wire_bytes {
+            return Ok(RawAppend::TooBig);
+        }
+        if !validate(bytes) {
+            return Ok(RawAppend::Fallback);
+        }
+        if count > 1 && !try_extend(buf, b",", max_wire_bytes) {
+            return Ok(RawAppend::TooBig);
+        }
+        if !try_extend(buf, bytes, max_wire_bytes) {
+            return Ok(RawAppend::TooBig);
+        }
+    }
+    Ok(RawAppend::Ok)
+}
+
 /// Apply one event to the projection tables.
 fn apply(conn: &Connection, event: &Event) -> Result<()> {
     match event {
         Event::ProjectAdded { project } => {
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT INTO projects(id, root_path, created_at_ms, data) VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    project.id.as_str(),
-                    project.root_path,
-                    project.created_at_ms,
-                    json(project)?
-                ],
-            )?;
+            )?
+            .execute(params![
+                project.id.as_str(),
+                project.root_path,
+                project.created_at_ms,
+                json(project)?
+            ])?;
         }
         Event::ProjectUpdated { project } => {
-            conn.execute(
-                "UPDATE projects SET data = ?2, root_path = ?3 WHERE id = ?1",
-                params![project.id.as_str(), json(project)?, project.root_path],
-            )?;
+            conn.prepare_cached("UPDATE projects SET data = ?2, root_path = ?3 WHERE id = ?1")?
+                .execute(params![
+                    project.id.as_str(),
+                    json(project)?,
+                    project.root_path
+                ])?;
         }
         Event::ProjectRemoved { project_id } => {
-            conn.execute(
-                "DELETE FROM projects WHERE id = ?1",
-                params![project_id.as_str()],
-            )?;
-            conn.execute(
-                "DELETE FROM project_work WHERE project_id = ?1",
-                params![project_id.as_str()],
-            )?;
+            conn.prepare_cached("DELETE FROM projects WHERE id = ?1")?
+                .execute(params![project_id.as_str()])?;
+            conn.prepare_cached("DELETE FROM project_work WHERE project_id = ?1")?
+                .execute(params![project_id.as_str()])?;
         }
         Event::ThreadCreated { thread } | Event::ThreadUpdated { thread } => {
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT INTO threads(id, project_id, updated_at_ms, data) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(id) DO UPDATE SET updated_at_ms = excluded.updated_at_ms, data = excluded.data",
-                params![thread.id.as_str(), thread.project_id.as_str(), thread.updated_at_ms, json(thread)?],
-            )?;
+            )?
+            .execute(params![
+                thread.id.as_str(),
+                thread.project_id.as_str(),
+                thread.updated_at_ms,
+                json(thread)?
+            ])?;
         }
         Event::TurnStarted { turn } | Event::TurnUpdated { turn } => {
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT INTO turns(id, thread_id, ordinal, data) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(id) DO UPDATE SET data = excluded.data",
-                params![
-                    turn.id.as_str(),
-                    turn.thread_id.as_str(),
-                    turn.ordinal,
-                    json(turn)?
-                ],
-            )?;
+            )?
+            .execute(params![
+                turn.id.as_str(),
+                turn.thread_id.as_str(),
+                turn.ordinal,
+                json(turn)?
+            ])?;
         }
         Event::ItemUpserted { item } => upsert_item(conn, item)?,
         Event::ThreadDeleted { thread_id } => {
@@ -1673,50 +2858,46 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
                 "DELETE FROM shells_left WHERE thread_id = ?1",
                 "DELETE FROM threads WHERE id = ?1",
             ] {
-                conn.execute(sql, params![id])?;
+                conn.prepare_cached(sql)?.execute(params![id])?;
             }
         }
         Event::RequestOpened { request } | Event::RequestUpdated { request } => {
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT INTO requests(id, thread_id, data) VALUES (?1, ?2, ?3)
                  ON CONFLICT(id) DO UPDATE SET data = excluded.data",
-                params![
-                    request.id.as_str(),
-                    request.thread_id.as_str(),
-                    json(request)?
-                ],
-            )?;
+            )?
+            .execute(params![
+                request.id.as_str(),
+                request.thread_id.as_str(),
+                json(request)?
+            ])?;
         }
         Event::QueueUpdated { thread_id, queue } => {
             if queue.is_empty() {
-                conn.execute(
-                    "DELETE FROM queues WHERE thread_id = ?1",
-                    params![thread_id.as_str()],
-                )?;
+                conn.prepare_cached("DELETE FROM queues WHERE thread_id = ?1")?
+                    .execute(params![thread_id.as_str()])?;
             } else {
-                conn.execute(
+                conn.prepare_cached(
                     "INSERT INTO queues(thread_id, data) VALUES (?1, ?2)
                      ON CONFLICT(thread_id) DO UPDATE SET data = excluded.data",
-                    params![thread_id.as_str(), json(queue)?],
-                )?;
+                )?
+                .execute(params![thread_id.as_str(), json(queue)?])?;
             }
         }
         Event::AutomationUpdated { automation } => {
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT INTO automations(id, created_at_ms, data) VALUES (?1, ?2, ?3)
                  ON CONFLICT(id) DO UPDATE SET data = excluded.data",
-                params![
-                    automation.id.as_str(),
-                    automation.created_at_ms,
-                    json(automation)?
-                ],
-            )?;
+            )?
+            .execute(params![
+                automation.id.as_str(),
+                automation.created_at_ms,
+                json(automation)?
+            ])?;
         }
         Event::AutomationDeleted { automation_id } => {
-            conn.execute(
-                "DELETE FROM automations WHERE id = ?1",
-                params![automation_id.as_str()],
-            )?;
+            conn.prepare_cached("DELETE FROM automations WHERE id = ?1")?
+                .execute(params![automation_id.as_str()])?;
         }
         // Only in memory ([`Aside`]).
         Event::ThreadAside { .. }
@@ -1740,16 +2921,16 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
 }
 
 fn upsert_item(conn: &Connection, item: &Item) -> Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO items(id, thread_id, ordinal, data) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(id) DO UPDATE SET data = excluded.data",
-        params![
-            item.id.as_str(),
-            item.thread_id.as_str(),
-            item.ordinal as i64,
-            json(item)?
-        ],
-    )?;
+    )?
+    .execute(params![
+        item.id.as_str(),
+        item.thread_id.as_str(),
+        item.ordinal as i64,
+        json(item)?
+    ])?;
     Ok(())
 }
 
@@ -3272,5 +4453,338 @@ mod tests {
             }])
             .unwrap();
         assert!(store.queue(&t.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn raw_thread_snapshot_matches_structured_500_rows() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = project();
+        let t = thread(&p);
+        let mut events = vec![
+            Event::ProjectAdded { project: p.clone() },
+            Event::ThreadCreated { thread: t.clone() },
+        ];
+        for turn_ord in 1..=250u32 {
+            let mut trn = turn(&t, turn_ord);
+            trn.status = TurnStatus::Completed;
+            trn.ended_at_ms = Some(trn.started_at_ms + 50);
+            let turn_id = trn.id.clone();
+            events.push(Event::TurnStarted { turn: trn });
+            let base_ord = u64::from(turn_ord - 1) * 2;
+            let mut user = item(&t, base_ord, "");
+            user.turn_id = Some(turn_id.clone());
+            user.body = ItemBody::UserMessage {
+                text: format!("Prompt {turn_ord}: \"quoted\" & `code`\n- line 2"),
+                attachments: vec![],
+                from: None,
+            };
+            let mut reply = item(
+                &t,
+                base_ord + 1,
+                &format!("## Turn {turn_ord}\n```rust\nfn f_{turn_ord}() {{}}\n```\n"),
+            );
+            reply.turn_id = Some(turn_id);
+            events.push(Event::ItemUpserted { item: user });
+            events.push(Event::ItemUpserted { item: reply });
+        }
+        let req = RuntimeRequest {
+            id: RequestId("req-1".into()),
+            thread_id: t.id.clone(),
+            turn_id: None,
+            item_id: None,
+            kind: RequestKind::Question,
+            title: "Continue?".into(),
+            detail: serde_json::json!({"ok": true}),
+            options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
+            status: RequestStatus::Open,
+            decision: None,
+            opened_at_ms: 99,
+            reply: None,
+        };
+        events.push(Event::RequestOpened { request: req });
+        events.push(Event::QueueUpdated {
+            thread_id: t.id.clone(),
+            queue: vec![QueuedMessage {
+                id: 7,
+                text: "next up".into(),
+                attachments: vec![],
+                queued_at_ms: 100,
+                from: None,
+                most: None,
+                is_held: false,
+            }],
+        });
+        store.commit(events).unwrap();
+
+        let sub_id = 42u64;
+        let RawThreadSnapshot::Ready { seq, frame } = store
+            .thread_snapshot_raw_frame(sub_id, &t.id, 1500, MAX_FRAME_LEN)
+            .unwrap()
+        else {
+            panic!("expected RawThreadSnapshot::Ready");
+        };
+        let expected_len = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+        assert_eq!(expected_len, frame.len() - 4);
+        let decoded: ServerMsg = serde_json::from_slice(&frame[4..]).unwrap();
+        let expected = ServerMsg::Snapshot {
+            sub_id,
+            snapshot: Snapshot::Thread {
+                seq: store.max_seq().unwrap(),
+                thread: store.thread(&t.id).unwrap().unwrap(),
+                turns: store.turns(&t.id).unwrap(),
+                items: store.items(&t.id).unwrap(),
+                requests: store.requests(&t.id).unwrap(),
+                queue: store.queue(&t.id).unwrap(),
+                older: false,
+                outline: Vec::new(),
+            },
+        };
+        assert_eq!(seq, store.max_seq().unwrap());
+        assert_eq!(decoded, expected);
+
+        // Incremental frame-size cap stops assembly before oversized allocation.
+        assert_eq!(
+            store
+                .thread_snapshot_raw_frame(sub_id, &t.id, 1500, 1024)
+                .unwrap(),
+            RawThreadSnapshot::TooBig
+        );
+        // Over max_whole falls back cleanly for paging.
+        assert_eq!(
+            store
+                .thread_snapshot_raw_frame(sub_id, &t.id, 499, MAX_FRAME_LEN)
+                .unwrap(),
+            RawThreadSnapshot::Fallback
+        );
+        // Unknown and aside threads return Missing.
+        assert_eq!(
+            store
+                .thread_snapshot_raw_frame(sub_id, &ThreadId::new(), 1500, MAX_FRAME_LEN)
+                .unwrap(),
+            RawThreadSnapshot::Missing
+        );
+        store
+            .commit(vec![Event::ThreadAside {
+                thread_id: t.id.clone(),
+            }])
+            .unwrap();
+        assert_eq!(
+            store
+                .thread_snapshot_raw_frame(sub_id, &t.id, 1500, MAX_FRAME_LEN)
+                .unwrap(),
+            RawThreadSnapshot::Missing
+        );
+        store
+            .commit(vec![Event::ThreadBack {
+                thread: store.thread_even_aside(&t.id).unwrap().unwrap(),
+            }])
+            .unwrap();
+        // Valid-JSON wrong-schema and duplicate-key rows trigger Fallback cleanly.
+        let orig_item: String = store
+            .conn
+            .query_row(
+                "SELECT data FROM items WHERE thread_id = ?1 AND ordinal = 0",
+                [t.id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        for bad_item in [
+            r#"{"foo": 1}"#,
+            r#"{"id":"x","thread_id":"t","turn_id":null,"ordinal":0,"status":"completed","updated_at_ms":1,"body":{"kind":"user_message","text":123}}"#,
+            r#"{"id":"x","thread_id":"t","turn_id":null,"ordinal":0,"status":"completed","updated_at_ms":1,"body":{"kind":"assistant_message","text":"a","text":"b"}}"#,
+            r#"{"id":"x","thread_id":"t","turn_id":null,"ordinal":0,"status":"completed","updated_at_ms":1,"body":{"kind":"notice","level":"info","level":"warning","text":"a"}}"#,
+            r#"{"id":"x","thread_id":"t","turn_id":null,"ordinal":0,"status":"completed","updated_at_ms":1,"body":{"kind":"tool_call","tool":"Bash","tool_kind":"command","title":"t","input":{},"output":null,"output":"dup","is_error":false}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Item>(bad_item).is_err(),
+                "fixture should also fail typed Item deserialization: {bad_item}"
+            );
+            store
+                .conn
+                .execute(
+                    "UPDATE items SET data = ?2 WHERE thread_id = ?1 AND ordinal = 0",
+                    params![t.id.as_str(), bad_item],
+                )
+                .unwrap();
+            assert_eq!(
+                store
+                    .thread_snapshot_raw_frame(sub_id, &t.id, 1500, MAX_FRAME_LEN)
+                    .unwrap(),
+                RawThreadSnapshot::Fallback,
+                "bad item row must trigger fallback: {bad_item}"
+            );
+        }
+        // Duplicate "kind" also falls back safely to typed deserialization.
+        store
+            .conn
+            .execute(
+                "UPDATE items SET data = ?2 WHERE thread_id = ?1 AND ordinal = 0",
+                params![
+                    t.id.as_str(),
+                    r#"{"id":"x","thread_id":"t","turn_id":null,"ordinal":0,"status":"completed","updated_at_ms":1,"body":{"kind":"user_message","kind":"user_message","text":"a"}}"#
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .thread_snapshot_raw_frame(sub_id, &t.id, 1500, MAX_FRAME_LEN)
+                .unwrap(),
+            RawThreadSnapshot::Fallback
+        );
+        store
+            .conn
+            .execute(
+                "UPDATE items SET data = ?2 WHERE thread_id = ?1 AND ordinal = 0",
+                params![t.id.as_str(), orig_item],
+            )
+            .unwrap();
+        assert!(matches!(
+            store
+                .thread_snapshot_raw_frame(sub_id, &t.id, 1500, MAX_FRAME_LEN)
+                .unwrap(),
+            RawThreadSnapshot::Ready { .. }
+        ));
+        // Exact capacity bound: never over-reserves past `max_frame + 4`.
+        let tight_cap = frame.len() - 4;
+        let RawThreadSnapshot::Ready { frame: tight, .. } = store
+            .thread_snapshot_raw_frame(sub_id, &t.id, 1500, tight_cap)
+            .unwrap()
+        else {
+            panic!("expected Ready at exact tight cap");
+        };
+        assert!(tight.capacity() <= tight_cap + 4);
+
+        // Deeply nested valid JSON payload (valid standalone at depth ~118,
+        // near serde_json's 128-level recursion limit once wrapped) falls back.
+        let mut nested = String::new();
+        for _ in 0..115 {
+            nested.push_str(r#"{"a":"#);
+        }
+        nested.push('1');
+        for _ in 0..115 {
+            nested.push('}');
+        }
+        let deep_item = format!(
+            r#"{{"id":"deep","thread_id":"{}","turn_id":null,"ordinal":0,"status":"completed","updated_at_ms":1,"body":{{"kind":"tool_call","tool":"Bash","tool_kind":"command","title":"t","input":{nested},"output":null,"is_error":false}}}}"#,
+            t.id.as_str()
+        );
+        // Confirm the standalone row parses as a valid Item, yet raw snapshot falls back.
+        assert!(serde_json::from_str::<Item>(&deep_item).is_ok());
+        store
+            .conn
+            .execute(
+                "UPDATE items SET data = ?2 WHERE thread_id = ?1 AND ordinal = 0",
+                params![t.id.as_str(), deep_item],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .thread_snapshot_raw_frame(sub_id, &t.id, 1500, MAX_FRAME_LEN)
+                .unwrap(),
+            RawThreadSnapshot::Fallback
+        );
+        store
+            .conn
+            .execute(
+                "UPDATE items SET data = ?2 WHERE thread_id = ?1 AND ordinal = 0",
+                params![t.id.as_str(), orig_item],
+            )
+            .unwrap();
+        for bad_queue in [r#"[{"bad": 1}]"#, r#"[{"id": "wrong"}]"#, r#"[not-json]"#] {
+            store
+                .conn
+                .execute(
+                    "UPDATE queues SET data = ?2 WHERE thread_id = ?1",
+                    params![t.id.as_str(), bad_queue],
+                )
+                .unwrap();
+            assert_eq!(
+                store
+                    .thread_snapshot_raw_frame(sub_id, &t.id, 1500, MAX_FRAME_LEN)
+                    .unwrap(),
+                RawThreadSnapshot::Fallback,
+                "bad queue row must trigger fallback: {bad_queue}"
+            );
+        }
+        // Drop json_extract partial indexes to simulate externally corrupted
+        // non-JSON / malformed-brace rows in `items` and verify Fallback.
+        store
+            .conn
+            .execute_batch(
+                "DELETE FROM queues;
+                 DROP INDEX items_in_progress;
+                 DROP INDEX items_parent;
+                 DROP INDEX items_user_messages;",
+            )
+            .unwrap();
+        for bad_json in ["not-json", r#"{"bad": }"#] {
+            store
+                .conn
+                .execute(
+                    "UPDATE items SET data = ?2 WHERE thread_id = ?1 AND ordinal = 0",
+                    params![t.id.as_str(), bad_json],
+                )
+                .unwrap();
+            assert_eq!(
+                store
+                    .thread_snapshot_raw_frame(sub_id, &t.id, 1500, MAX_FRAME_LEN)
+                    .unwrap(),
+                RawThreadSnapshot::Fallback,
+                "malformed JSON row must trigger fallback: {bad_json}"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_items_batches_streaming_updates_without_data_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("streaming.sqlite");
+        let p = project();
+        let t = thread(&p);
+        let ghost = ThreadId::new();
+        let mut first = item(&t, 0, "hello");
+        first.status = ItemStatus::InProgress;
+        let mut second = item(&t, 1, "world");
+        second.status = ItemStatus::InProgress;
+        let mut stray = item(&t, 2, "stray");
+        stray.thread_id = ghost;
+
+        {
+            let mut store = Store::open(&path).unwrap();
+            store
+                .commit(vec![
+                    Event::ProjectAdded { project: p },
+                    Event::ThreadCreated { thread: t.clone() },
+                    Event::ItemUpserted {
+                        item: first.clone(),
+                    },
+                    Event::ItemUpserted {
+                        item: second.clone(),
+                    },
+                ])
+                .unwrap();
+            // Empty batch is a no-op.
+            store.snapshot_items(&[]).unwrap();
+            // Single-item update.
+            first.body = ItemBody::AssistantMessage {
+                text: "hello streaming".into(),
+            };
+            store.snapshot_items(std::slice::from_ref(&first)).unwrap();
+            // Multi-item batch persists valid thread items and ignores deleted/unknown threads.
+            first.body = ItemBody::AssistantMessage {
+                text: "hello streaming final".into(),
+            };
+            second.body = ItemBody::AssistantMessage {
+                text: "world streaming final".into(),
+            };
+            store
+                .snapshot_items(&[first.clone(), stray, second.clone()])
+                .unwrap();
+            store.shrink_memory();
+        }
+
+        let reopened = Store::open(&path).unwrap();
+        let items = reopened.items(&t.id).unwrap();
+        assert_eq!(items, vec![first, second]);
     }
 }

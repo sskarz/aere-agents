@@ -531,8 +531,14 @@ pub fn keep_as(dir: &Path, name: &str, commit: &str) -> Result<()> {
 
 pub fn delete_refs(dir: &Path, prefix: &str) -> Result<()> {
     let refs = run(git(dir).args(["for-each-ref", "--format=%(refname)", prefix]))?;
+    let mut input = Vec::new();
     for r in refs.lines().filter(|l| !l.is_empty()) {
-        run(git(dir).args(["update-ref", "-d", r]))?;
+        input.extend_from_slice(b"delete ");
+        input.extend_from_slice(r.as_bytes());
+        input.extend_from_slice(b"\0\0");
+    }
+    if !input.is_empty() {
+        run_with_input(git(dir).args(["update-ref", "--stdin", "-z"]), &input)?;
     }
     Ok(())
 }
@@ -564,11 +570,15 @@ const DIFF: [&str; 8] = [
     "--relative",
 ];
 
+fn diff_patch(dir: &Path, from: &str, to: &str) -> Result<String> {
+    run(git(dir).args(DIFF).args([from, to, "--"]))
+}
+
 /// Diff between two tree-ish ids (commits or trees).
 pub fn diff(dir: &Path, from: &str, to: &str) -> Result<Diff> {
     // Side by side: each compares the two trees from scratch.
     let (patch, files) = std::thread::scope(|scope| {
-        let patch = scope.spawn(|| run(git(dir).args(DIFF).args([from, to, "--"])));
+        let patch = scope.spawn(|| diff_patch(dir, from, to));
         let files = diff_stat(dir, from, to);
         (patch.join(), files)
     });
@@ -593,6 +603,9 @@ pub fn diff_stat(dir: &Path, from: &str, to: &str) -> Result<Vec<FileStat>> {
 /// it ran). `with_patch: false` skips the patch text.
 pub fn turn_diff(dir: &Path, from: &str, to: &str, with_patch: bool) -> Result<Diff> {
     let all = diff_stat(dir, from, to)?;
+    if all.is_empty() {
+        return Ok(Diff::default());
+    }
     // If this can't be worked out, show everything rather than nothing.
     let authored = authored_paths(dir, from, to).unwrap_or_else(|err| {
         tracing::debug!(%err, "authored paths");
@@ -600,7 +613,7 @@ pub fn turn_diff(dir: &Path, from: &str, to: &str, with_patch: bool) -> Result<D
     });
     let Some(authored) = authored else {
         let patch = if with_patch {
-            diff(dir, from, to)?.patch
+            diff_patch(dir, from, to)?
         } else {
             String::new()
         };
@@ -670,25 +683,36 @@ pub fn authored_paths(
             .collect())
     };
     let since = format!("--since=@{started}");
-    let mut paths = std::collections::HashSet::new();
-    for args in [
-        vec!["diff", start_head, from],
-        vec!["diff", end_head, to],
-        vec![
-            "log",
-            "--format=",
-            "--diff-merges=remerge",
-            &format!("{end_head}..{start_head}"),
-        ],
-        vec![
+    let back = format!("{end_head}..{start_head}");
+    let forward = format!("{start_head}..{end_head}");
+    let queries: [&[&str]; 4] = [
+        &["diff", start_head, from],
+        &["diff", end_head, to],
+        &["log", "--format=", "--diff-merges=remerge", &back],
+        &[
             "log",
             "--format=",
             "--diff-merges=remerge",
             &since,
-            &format!("{start_head}..{end_head}"),
+            &forward,
         ],
-    ] {
-        paths.extend(list(&args)?);
+    ];
+    let results: Vec<Result<Vec<String>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = queries
+            .into_iter()
+            .map(|args| scope.spawn(move || list(args)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .map_err(|_| anyhow::anyhow!("git authored_paths: worker thread panicked"))?
+            })
+            .collect()
+    });
+    let mut paths = std::collections::HashSet::new();
+    for found in results {
+        paths.extend(found?);
     }
     Ok(Some(paths))
 }
@@ -747,16 +771,16 @@ const MAX_PATCH: usize = 8 * 1024 * 1024;
 /// past 8 MiB in all), and those files' paths. Their headers stay, so they
 /// are still listed (as an empty file's addition is).
 pub fn bound_patch(patch: String) -> (String, Vec<String>) {
-    if patch.len() <= MAX_PATCH
-        && !file_patches(&patch)
-            .iter()
-            .any(|f| f.len() > MAX_FILE_PATCH)
-    {
+    if patch.len() <= MAX_FILE_PATCH {
+        return (patch, Vec::new());
+    }
+    let sections = file_patches(&patch);
+    if patch.len() <= MAX_PATCH && !sections.iter().any(|f| f.len() > MAX_FILE_PATCH) {
         return (patch, Vec::new());
     }
     let mut out = String::with_capacity(MAX_PATCH.min(patch.len()));
     let mut omitted = Vec::new();
-    for file in file_patches(&patch) {
+    for file in sections {
         if file.len() <= MAX_FILE_PATCH && out.len() + file.len() <= MAX_PATCH {
             out.push_str(file);
             continue;

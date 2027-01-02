@@ -70,10 +70,11 @@ pub fn write(paths: &Paths, key: &SecretString) -> io::Result<()> {
 
 /// Say who is calling: the first thing on a new connection.
 pub async fn send(stream: &mut (impl AsyncWrite + Unpin), key: &SecretString) -> io::Result<()> {
-    let body = serde_json::to_vec(&ClientMsg::Key { key: key.clone() })?;
-    let len = u32::try_from(body.len()).map_err(io::Error::other)?;
-    let mut frame = len.to_be_bytes().to_vec();
-    frame.extend(body);
+    let mut frame = Vec::with_capacity(128);
+    frame.extend_from_slice(&[0u8; 4]);
+    serde_json::to_writer(&mut frame, &ClientMsg::Key { key: key.clone() })?;
+    let len = u32::try_from(frame.len() - 4).map_err(io::Error::other)?;
+    frame[..4].copy_from_slice(&len.to_be_bytes());
     stream.write_all(&frame).await?;
     stream.flush().await
 }

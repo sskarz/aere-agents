@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Triangles into pixels: a depth buffer, lit meshes, and textured screens
 //! that remember which point of their picture each pixel shows.
 
@@ -49,28 +50,38 @@ impl Texture<'_> {
     pub fn half(&self) -> OwnedTexture {
         let (w, h) = ((self.width / 2).max(1), (self.height / 2).max(1));
         let mut pixels = vec![0u8; w * h * 4];
-        if !self.is_valid() {
-            return OwnedTexture {
-                width: w,
-                height: h,
-                pixels,
+        if self.is_valid() {
+            let avg = |a: [u8; 4], b: [u8; 4], c: [u8; 4], d: [u8; 4]| {
+                std::array::from_fn(|k| {
+                    ((u16::from(a[k]) + u16::from(b[k]) + u16::from(c[k]) + u16::from(d[k]) + 2)
+                        >> 2) as u8
+                })
             };
-        }
-        let src = self.pixels;
-        let stride = self.width * 4;
-        for y in 0..h {
-            let (y0, y1) = (
-                (2 * y).min(self.height - 1),
-                (2 * y + 1).min(self.height - 1),
-            );
-            for x in 0..w {
-                let (x0, x1) = ((2 * x).min(self.width - 1), (2 * x + 1).min(self.width - 1));
-                for c in 0..4 {
-                    let sum = u32::from(src[y0 * stride + x0 * 4 + c])
-                        + u32::from(src[y0 * stride + x1 * 4 + c])
-                        + u32::from(src[y1 * stride + x0 * 4 + c])
-                        + u32::from(src[y1 * stride + x1 * 4 + c]);
-                    pixels[(y * w + x) * 4 + c] = ((sum + 2) / 4) as u8;
+            let src = &self.pixels.as_chunks::<4>().0[..self.width * self.height];
+            let dst = &mut pixels.as_chunks_mut::<4>().0[..w * h];
+            if self.width >= 2 && self.height >= 2 {
+                for (dst_row, src_rows) in dst
+                    .chunks_exact_mut(w)
+                    .zip(src.chunks_exact(self.width * 2))
+                {
+                    let (r0, r1) = src_rows.split_at(self.width);
+                    for ((out, p0), p1) in dst_row
+                        .iter_mut()
+                        .zip(r0.as_chunks::<2>().0)
+                        .zip(r1.as_chunks::<2>().0)
+                    {
+                        *out = avg(p0[0], p0[1], p1[0], p1[1]);
+                    }
+                }
+            } else {
+                for y in 0..h {
+                    let r0 = &src[(2 * y).min(self.height - 1) * self.width..];
+                    let r1 = &src[(2 * y + 1).min(self.height - 1) * self.width..];
+                    for x in 0..w {
+                        let (x0, x1) =
+                            ((2 * x).min(self.width - 1), (2 * x + 1).min(self.width - 1));
+                        dst[y * w + x] = avg(r0[x0], r0[x1], r1[x0], r1[x1]);
+                    }
                 }
             }
         }
@@ -86,10 +97,10 @@ impl Texture<'_> {
     #[inline(always)]
     fn sample(&self, texels: &[[u8; 4]], u: f32, v: f32) -> u32 {
         // In 256ths of a pixel.
-        let fx = ((u * self.width as f32 - 0.5) * 256.) as i32;
-        let fy = ((v * self.height as f32 - 0.5) * 256.) as i32;
-        let fx = fx.clamp(0, (self.width as i32 - 1) << 8);
-        let fy = fy.clamp(0, (self.height as i32 - 1) << 8);
+        let fx =
+            ((u * (self.width as f32 * 256.) - 128.) as i32).clamp(0, (self.width as i32 - 1) << 8);
+        let fy = ((v * (self.height as f32 * 256.) - 128.) as i32)
+            .clamp(0, (self.height as i32 - 1) << 8);
         let (x0, y0) = ((fx >> 8) as usize, (fy >> 8) as usize);
         let (wx, wy) = ((fx & 255) as u32, (fy & 255) as u32);
         let dx = usize::from(x0 + 1 < self.width);
@@ -103,6 +114,7 @@ impl Texture<'_> {
 }
 
 /// Two pixels mixed, `f` of 256 parts the second, all four bytes at once.
+#[inline(always)]
 fn lerp_pixel(a: u32, b: u32, f: u32) -> u32 {
     let g = 256 - f;
     let rb = (((a & 0x00ff_00ff) * g + (b & 0x00ff_00ff) * f) >> 8) & 0x00ff_00ff;
@@ -243,8 +255,7 @@ pub struct Projected {
 const NEAR: f32 = 1e-3;
 
 impl Camera {
-    pub fn project(&self, p: Vec3) -> Option<Projected> {
-        let c = self.rotation.apply(p);
+    fn project_rotated(&self, c: Vec3) -> Option<Projected> {
         let d = self.distance - c.z;
         if d < NEAR * self.distance {
             return None;
@@ -255,6 +266,10 @@ impl Camera {
             y: self.center.1 - self.focal * c.y * inv,
             inv_depth: inv,
         })
+    }
+
+    pub fn project(&self, p: Vec3) -> Option<Projected> {
+        self.project_rotated(self.rotation.apply(p))
     }
 
     /// The line from the eye through pixel position `(x, y)`, in the
@@ -332,6 +347,8 @@ pub struct Raster {
     /// Each row's first and past-last pixel drawn (the model has no holes
     /// across a row, near enough: its outline is where rows end).
     rows: Vec<(u32, u32)>,
+    /// Scratch buffer reused across frames for projected & lit mesh vertices.
+    lit: Vec<Option<(Projected, [f32; 3])>>,
     drawn: Region,
 }
 
@@ -351,6 +368,7 @@ impl Raster {
             hits: Vec::new(),
             ids: Vec::new(),
             rows: Vec::new(),
+            lit: Vec::new(),
             drawn: Region::default(),
         }
     }
@@ -421,33 +439,31 @@ impl Raster {
         let key = KEY.normalized();
         let fill = FILL.normalized();
         let eye = Vec3::new(0., 0., camera.distance);
-        let lit: Vec<Option<(Projected, [f32; 3])>> = mesh
-            .vertices
-            .iter()
-            .map(|v| {
-                let p = camera.project(v.pos)?;
-                let m = materials
-                    .get(usize::from(v.material))
-                    .copied()
-                    .unwrap_or(Material::new([1., 0., 1.], 0., 1.));
-                let n = camera.rotation.apply(v.normal).normalized();
-                let to_eye = (eye - camera.rotation.apply(v.pos)).normalized();
-                let diffuse = AMBIENT + 0.62 * n.dot(key).max(0.) + 0.22 * n.dot(fill).max(0.);
-                let half = (key + to_eye).normalized();
-                let spec = m.specular * n.dot(half).max(0.).powf(m.shininess);
-                // A little light grazing the edges, as on glass and metal.
-                let rim = 0.12 * m.specular * (1. - n.dot(to_eye).max(0.)).powi(3);
-                let c = m
-                    .color
-                    .map(|c| ((c * diffuse + spec + rim) * 255.).clamp(0., 255.));
-                Some((p, c))
-            })
-            .collect();
+        self.lit.clear();
+        self.lit.extend(mesh.vertices.iter().map(|v| {
+            let rotated = camera.rotation.apply(v.pos);
+            let p = camera.project_rotated(rotated)?;
+            let m = materials
+                .get(usize::from(v.material))
+                .copied()
+                .unwrap_or(Material::new([1., 0., 1.], 0., 1.));
+            let n = camera.rotation.apply(v.normal).normalized();
+            let to_eye = (eye - rotated).normalized();
+            let diffuse = AMBIENT + 0.62 * n.dot(key).max(0.) + 0.22 * n.dot(fill).max(0.);
+            let half = (key + to_eye).normalized();
+            let spec = m.specular * n.dot(half).max(0.).powf(m.shininess);
+            // A little light grazing the edges, as on glass and metal.
+            let rim = 0.12 * m.specular * (1. - n.dot(to_eye).max(0.)).powi(3);
+            let c = m
+                .color
+                .map(|c| ((c * diffuse + spec + rim) * 255.).clamp(0., 255.));
+            Some((p, c))
+        }));
         let (w, h) = (self.width, self.height);
         let order = self.order;
         let pixels = pixels_mut(color);
         for tri in &mesh.triangles {
-            let [Some(a), Some(b), Some(c)] = tri.map(|i| lit[i as usize]) else {
+            let [Some(a), Some(b), Some(c)] = tri.map(|i| self.lit[i as usize]) else {
                 continue;
             };
             let pts = [a.0, b.0, c.0];
@@ -462,22 +478,31 @@ impl Raster {
                 Order::Bgra => (pb, pr),
             };
             let Some(region) = spans(w, h, &pts, &mut self.rows, |y, x0, x1| {
-                let fy = y as f32 + 0.5;
-                let row = y * w;
-                for x in x0..x1 {
-                    let fx = x as f32 + 0.5;
-                    let z = iz.at(fx, fy);
-                    let i = row + x;
-                    if z > self.depth[i] {
-                        self.depth[i] = z;
-                        self.ids[i] = 0;
-                        pixels[i] = [
-                            r0.at(fx, fy) as u8,
-                            pg.at(fx, fy) as u8,
-                            r1.at(fx, fy) as u8,
+                let (fy, span) = (y as f32 + 0.5, y * w + x0..y * w + x1);
+                let (iz_r, r0_r, pg_r, r1_r) = (
+                    iz.c + iz.dy * fy,
+                    r0.c + r0.dy * fy,
+                    pg.c + pg.dy * fy,
+                    r1.c + r1.dy * fy,
+                );
+                let mut fx = x0 as f32 + 0.5;
+                for ((depth, id), pix) in self.depth[span.clone()]
+                    .iter_mut()
+                    .zip(&mut self.ids[span.clone()])
+                    .zip(&mut pixels[span])
+                {
+                    let z = iz_r + iz.dx * fx;
+                    if z > *depth {
+                        *depth = z;
+                        *id = 0;
+                        *pix = [
+                            (r0_r + r0.dx * fx) as u8,
+                            (pg_r + pg.dx * fx) as u8,
+                            (r1_r + r1.dx * fx) as u8,
                             255,
                         ];
                     }
+                    fx += 1.;
                 }
             }) else {
                 continue;
@@ -500,17 +525,15 @@ impl Raster {
             &t.pixels.as_chunks::<4>().0[..t.width * t.height]
         });
         let dark = self.pack([10, 10, 13]);
-        let Some(p) = quad
-            .corners
-            .iter()
-            .map(|c| camera.project(*c))
-            .collect::<Option<Vec<_>>>()
+        let [Some(p0), Some(p1), Some(p2), Some(p3)] = quad.corners.map(|c| camera.project(c))
         else {
             return;
         };
+        let p = [p0, p1, p2, p3];
         let (sw, sh) = quad.screen;
         let radius = quad.radius.min(sw / 2.).min(sh / 2.).max(0.);
         let (w, h) = (self.width, self.height);
+        let inv_focal = 1. / camera.focal;
         let pixels = pixels_mut(color);
         // Counter-clockwise seen from in front (the corners go clockwise).
         for [i0, i1, i2] in [[0usize, 2, 1], [0, 3, 2]] {
@@ -526,23 +549,27 @@ impl Raster {
             let ps = over([quad.local[i0].0, quad.local[i1].0, quad.local[i2].0]);
             let pt = over([quad.local[i0].1, quad.local[i1].1, quad.local[i2].1]);
             let Some(region) = spans(w, h, &pts, &mut self.rows, |y, x0, x1| {
-                let fy = y as f32 + 0.5;
-                let row = y * w;
+                let (fy, span) = (y as f32 + 0.5, y * w + x0..y * w + x1);
                 // Stepped along the row (the depth is worked out afresh at
                 // each pixel: it decides against the glass just behind).
-                let start = x0 as f32 + 0.5;
+                let (start, iz_row) = (x0 as f32 + 0.5, iz.c + iz.dy * fy);
+                let mut fx = start;
                 let (mut su, mut sv) = (pu.at(start, fy), pv.at(start, fy));
                 let (mut ss, mut st) = (ps.at(start, fy), pt.at(start, fy));
-                for x in x0..x1 {
+                for (((depth, id), hit), pix) in self.depth[span.clone()]
+                    .iter_mut()
+                    .zip(&mut self.ids[span.clone()])
+                    .zip(&mut self.hits[span.clone()])
+                    .zip(&mut pixels[span])
+                {
                     let (u_z, v_z, s_z, t_z) = (su, sv, ss, st);
                     su += pu.dx;
                     sv += pv.dx;
                     ss += ps.dx;
                     st += pt.dx;
-                    let fx = x as f32 + 0.5;
-                    let z = iz.at(fx, fy);
-                    let i = row + x;
-                    if z <= self.depth[i] {
+                    let z = iz_row + iz.dx * fx;
+                    fx += 1.;
+                    if z <= *depth {
                         continue;
                     }
                     let d = 1. / z;
@@ -555,31 +582,31 @@ impl Raster {
                     if cx > 0. && cy > 0. {
                         // Model units a pixel, here: the corner's edge is
                         // smoothed over one pixel.
-                        let per_pixel = d / camera.focal;
+                        let per_pixel = d * inv_focal;
                         let out = (cx * cx + cy * cy).sqrt() - radius;
                         cover = (0.5 - out / per_pixel.max(1e-6)).clamp(0., 1.);
                         if cover <= 0. {
                             continue;
                         }
                     }
-                    self.depth[i] = z;
+                    *depth = z;
                     let lit = match &texture {
                         Some(tex) => {
                             let (u, v) = ((u_z * d).clamp(0., 1.), (v_z * d).clamp(0., 1.));
                             if cover >= 0.5 {
-                                self.ids[i] = quad.id;
-                                self.hits[i] = ((u * 65535.) as u32) << 16 | (v * 65535.) as u32;
+                                *id = quad.id;
+                                *hit = ((u * 65535.) as u32) << 16 | (v * 65535.) as u32;
                             } else {
-                                self.ids[i] = 0;
+                                *id = 0;
                             }
                             tex.sample(texels, u, v)
                         }
                         None => {
-                            self.ids[i] = 0;
+                            *id = 0;
                             dark
                         }
                     };
-                    pixels[i] = if cover < 1. {
+                    *pix = if cover < 1. {
                         // Over the glass around it: blend toward dark.
                         lerp_pixel(dark, lit, (cover * 256.) as u32) | 0xff00_0000
                     } else {
@@ -605,7 +632,7 @@ impl Raster {
         }
         let (w, h) = (self.width, self.height);
         let alpha = |color: &[u8], x: usize, y: usize| color[(y * w + x) * 4 + 3] != 0;
-        let mut edge = Vec::new();
+        let mut changes = Vec::with_capacity((r.y1 - r.y0) * 4);
         for y in r.y0..r.y1 {
             let (from, to) = self.rows[y];
             if from >= to {
@@ -629,24 +656,22 @@ impl Raster {
                 [(from, to), (to, to)]
             };
             for (a, b) in ranges {
-                edge.extend((a..b).map(|x| (x, y)));
-            }
-        }
-        let mut changes = Vec::with_capacity(edge.len());
-        for (x, y) in edge {
-            if !alpha(color, x, y) {
-                continue;
-            }
-            let mut n = 0;
-            let mut inside = 0;
-            for yy in y.saturating_sub(1)..(y + 2).min(h) {
-                for xx in x.saturating_sub(1)..(x + 2).min(w) {
-                    n += 1;
-                    inside += usize::from(alpha(color, xx, yy));
+                for x in a..b {
+                    if !alpha(color, x, y) {
+                        continue;
+                    }
+                    let mut n = 0;
+                    let mut inside = 0;
+                    for yy in y.saturating_sub(1)..(y + 2).min(h) {
+                        for xx in x.saturating_sub(1)..(x + 2).min(w) {
+                            n += 1;
+                            inside += usize::from(alpha(color, xx, yy));
+                        }
+                    }
+                    if inside < n {
+                        changes.push((y * w + x, (255 * inside / n).max(96) as u8));
+                    }
                 }
-            }
-            if inside < n {
-                changes.push((y * w + x, (255 * inside / n).max(96) as u8));
             }
         }
         for (i, a) in changes {
@@ -734,7 +759,13 @@ fn spans(
     if y1 <= y0 || y1.is_nan() || y0.is_nan() {
         return None;
     }
-    let edges = [(0, 1), (1, 2), (2, 0)].map(|(i, j)| (p[i].x, p[i].y, p[j].x, p[j].y));
+    let edges = [(0, 1), (1, 2), (2, 0)].map(|(i, j)| {
+        let (xi, yi, xj, yj) = (p[i].x, p[i].y, p[j].x, p[j].y);
+        let a = yj - yi;
+        let dx = xj - xi;
+        let inv_a = if a != 0. { 1. / a } else { 0. };
+        (xi, yi, a, dx, inv_a)
+    });
     let mut region = Region::default();
     for (y, extent) in rows
         .iter_mut()
@@ -744,15 +775,13 @@ fn spans(
     {
         let fy = y as f32 + 0.5;
         let (mut lo, mut hi) = (f32::NEG_INFINITY, f32::INFINITY);
-        for &(xi, yi, xj, yj) in &edges {
+        for &(xi, yi, a, dx, inv_a) in &edges {
             // Inside: (x - xi)(yj - yi) - (fy - yi)(xj - xi) >= 0.
-            let a = yj - yi;
-            let b = -xi * a - (fy - yi) * (xj - xi);
             if a > 0. {
-                lo = lo.max(-b / a);
+                lo = lo.max(xi + (fy - yi) * dx * inv_a);
             } else if a < 0. {
-                hi = hi.min(-b / a);
-            } else if b < 0. {
+                hi = hi.min(xi + (fy - yi) * dx * inv_a);
+            } else if (fy - yi) * dx > 0. {
                 lo = f32::INFINITY;
             }
         }
