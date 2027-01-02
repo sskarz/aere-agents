@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-label="Aere Agents">
+  <title>Aere Agents</title>
+  <defs>
+    <clipPath id="sq"><path d="M 512 0 C 804 0 908 0 966 58 C 1024 116 1024 220 1024 512 C 1024 804 1024 908 966 966 C 908 1024 804 1024 512 1024 C 220 1024 116 1024 58 966 C 0 908 0 804 0 512 C 0 220 0 116 58 58 C 116 0 220 0 512 0 Z"/></clipPath>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#313131"/>
+      <stop offset="100%" stop-color="#141414"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.12"/>
+      <stop offset="22%" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.14"/>
+    </linearGradient>
+    <pattern id="chk" width="24" height="24" patternUnits="userSpaceOnUse">
+      <rect x="0" y="0" width="12" height="12" fill="#F2F2EE" fill-opacity="0.24"/>
+      <rect x="12" y="12" width="12" height="12" fill="#F2F2EE" fill-opacity="0.24"/>
+    </pattern>
+  </defs>
+    <g clip-path="url(#sq)">
+      <rect width="1024" height="1024" fill="url(#bg)"/>
+      <g transform="rotate(-6 512 720)">
+        <path d="M 138 396 Q 138 288 246 288 L 776 288 Q 884 288 884 396 L 884 1120 L 138 1120 Z" transform="translate(36 26)" fill="url(#chk)"/>
+        <path d="M 138 396 Q 138 288 246 288 L 776 288 Q 884 288 884 396 L 884 1120 L 138 1120 Z" fill="#1C1C1B"/>
+        <rect x="154" y="446" width="714" height="68" fill="#FF6B6B"/>
+        <path d="M 138 396 Q 138 288 246 288 L 776 288 Q 884 288 884 396 L 884 1120 L 138 1120 Z" fill="none" stroke="#F2F2EE" stroke-width="52" stroke-linejoin="round"/>
+        <g transform="translate(363.54 721.37)">
+          <ellipse cx="0" cy="0" rx="86" ry="112" fill="#F2F2EE"/>
+          <circle cx="25.39" cy="-41.71" r="41" fill="#1C1C1B"/>
+        </g>
+        <g transform="translate(667.54 721.37)">
+          <ellipse cx="0" cy="0" rx="86" ry="112" fill="#F2F2EE"/>
+          <circle cx="25.39" cy="-41.71" r="41" fill="#1C1C1B"/>
+        </g>
+      </g>
+      <rect width="1024" height="1024" fill="url(#sheen)"/>
+    </g>
+  <path d="M 512 0 C 804 0 908 0 966 58 C 1024 116 1024 220 1024 512 C 1024 804 1024 908 966 966 C 908 1024 804 1024 512 1024 C 220 1024 116 1024 58 966 C 0 908 0 804 0 512 C 0 220 0 116 58 58 C 116 0 220 0 512 0 Z" fill="none" stroke="rgba(255,255,255,0.14)" stroke-width="8"/>
+</svg>

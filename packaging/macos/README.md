@@ -2,9 +2,11 @@
 
 `cargo xtask dist-mac` builds the shipping `.app` with `--profile dist`,
 extracts `.dSYM` bundles before stripping the shipped binaries, signs it, and
-makes a ULMO (LZMA) `.dmg` with an `Applications` link and a `SHA256SUMS.txt`
-file. It reads its name, bundle identifier, version, binary names and icon paths
-from `packaging/app.conf` and `Cargo.toml`.
+runs `packaging/macos/make-dmg.sh` to create a custom-layout ULMO (LZMA)
+`.dmg` (`packaging/macos/dmg/`, with an `Applications` link and Retina
+background) plus a `SHA256SUMS.txt` file. It reads its name, bundle
+identifier, version, binary names and icon paths from `packaging/app.conf` and
+`Cargo.toml`.
 
 ```sh
 # arm64 on an Apple-silicon Mac (or x64 on an Intel Mac)
