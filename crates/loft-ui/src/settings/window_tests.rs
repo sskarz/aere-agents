@@ -184,10 +184,11 @@ fn every_setting_is_where_search_goes(cx: &mut TestAppContext) {
     for it in findable() {
         // (These are for a page as a whole, or come only with the engine's answer.)
         let is_page = it.label == it.section.label();
-        const LATER: [&str; 4] = [
+        const LATER: [&str; 5] = [
             "Words to spell right",
             "Unload the model",
             "Stay reachable",
+            "Start at login",
             crate::settings::machines::KEEP_AWAKE,
         ];
         if is_page || LATER.contains(&it.label) {
@@ -927,7 +928,7 @@ fn connect_automatically_can_be_turned_off_and_on(cx: &mut TestAppContext) {
     assert!(kept(&mut app).agents.connect_automatically);
 }
 
-/// About & Updates has the version and a manual check that asks nothing by itself.
+/// About & Updates has the version, real update rows and a problem report, and a check reports up to date.
 #[gpui::test]
 fn about_shows_updates_without_calling_out(cx: &mut TestAppContext) {
     let mut app = Shown::listening(cx);
@@ -936,10 +937,18 @@ fn about_shows_updates_without_calling_out(cx: &mut TestAppContext) {
     app.settings(Section::About);
     app.draws();
     let tree = app.tree();
-    for label in ["About & Updates", "Check for Updates…", "Updates"] {
+    for label in [
+        "About & Updates",
+        "Check for Updates…",
+        "Updates",
+        "Automatic Update Checks",
+        "Report a Problem",
+        "Report a Problem…",
+    ] {
         assert!(tree.has(label), "{label}: {:#?}", tree.names());
     }
     assert!(app.sees("about-check-updates"));
     app.reader_presses("Check for Updates…");
-    assert!(app.tree().has("Updates aren't set up yet."));
+    app.draws();
+    assert!(app.tree().has("You’re up to date as of 2027-01-01."));
 }

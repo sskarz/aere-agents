@@ -339,6 +339,8 @@ impl Core {
             Request::GetSettings
             | Request::ChangeSetting { .. }
             | Request::ReloadConfig
+            | Request::UpdateStatus
+            | Request::CheckForUpdates { .. }
             | Request::SaveTheme { .. }
             | Request::DeleteTheme { .. }
             | Request::UiFiles { .. }

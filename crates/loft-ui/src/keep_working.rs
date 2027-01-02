@@ -144,10 +144,18 @@ trait Desk {
     fn stops_engine(&mut self, why: ShutdownReason, cx: &mut App);
 }
 
+/// Whether the app is out of the person's sight: they quit it and it stayed
+/// for its agents, or the login item opened it quietly.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Away {
+    InSight,
+    Quit,
+    AtLogin,
+}
+
 struct KeepWorking {
     desk: Box<dyn Desk>,
-    /// The person quit the app, and it stayed for its agents.
-    is_away: bool,
+    away: Away,
     /// Agents worked since then, so there is something to tell when they are done.
     had_work: bool,
     /// "Your agents are done" may be there, also from before this start.
@@ -196,10 +204,50 @@ pub(crate) fn init(cx: &mut App) {
     .detach();
 }
 
+/// The login item opened the app: come up out of sight with the engine on,
+/// and let the mark say what goes on (on a Mac; elsewhere no mark shows).
+pub(crate) fn comes_up_away(cx: &mut App) {
+    if !cx.has_global::<KeepWorking>() {
+        return;
+    }
+    cx.global_mut::<KeepWorking>().away = Away::AtLogin;
+    at_desk(cx, |desk, cx| desk.leaves(cx));
+    let Some((runtime, paths)) = cx
+        .try_global::<AppEnv>()
+        .map(|env| (env.runtime.clone(), env.paths.clone()))
+    else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        // (The app's warm-up starts the daemon too; make sure it is up before
+        // the store that stands in for the windows connects, which does not spawn.)
+        let connected = crate::host::connect(
+            runtime,
+            paths,
+            None,
+            crate::store::BUILD,
+            Some(crate::host::Behind::Again),
+        )
+        .await
+        .is_ok();
+        cx.update(|cx| {
+            if !cx.has_global::<KeepWorking>() {
+                return;
+            }
+            let waiting = cx.global::<KeepWorking>().behind.is_none();
+            if connected && waiting && is_wanted(cx) && !finds_no_engine(cx) {
+                follow(cx);
+            }
+            cx.defer(look);
+        });
+    })
+    .detach();
+}
+
 fn start(desk: Box<dyn Desk>, cx: &mut App) {
     cx.set_global(KeepWorking {
         desk,
-        is_away: false,
+        away: Away::InSight,
         had_work: false,
         may_have_told: true,
         stops: None,
@@ -274,7 +322,7 @@ pub(crate) fn quit(cx: &mut App) {
     let it = cx.global_mut::<KeepWorking>();
     // (It may end before what stands in for the windows hears of it.)
     it.had_work = here.is_some_and(|shown| shown.work.is_any());
-    it.is_away = true;
+    it.away = Away::Quit;
     for window in cx.windows() {
         _ = window.update(cx, |_, window, _| window.remove_window());
     }
@@ -284,7 +332,7 @@ pub(crate) fn quit(cx: &mut App) {
         answers.await;
         cx.update(|cx| {
             let it = cx.global::<KeepWorking>();
-            if it.is_away && it.shown.is_none() {
+            if it.away == Away::Quit && it.shown.is_none() {
                 at_desk(cx, |desk, cx| desk.quits(cx));
             }
         });
@@ -325,7 +373,10 @@ pub(crate) fn comes_back(cx: &mut App) {
     it.stood.clear();
     it.had_work = false;
     let was_shown = it.shown.take().is_some();
-    let was_away = std::mem::take(&mut it.is_away);
+    let was_away = !matches!(
+        std::mem::replace(&mut it.away, Away::InSight),
+        Away::InSight
+    );
     let may_have_told = std::mem::take(&mut it.may_have_told);
     let has_mark = it.desk.has_mark();
     if was_shown {
@@ -350,11 +401,14 @@ pub(crate) fn look(cx: &mut App) {
     }
     let it = cx.global_mut::<KeepWorking>();
     it.settles = None;
-    let is_away = it.is_away;
+    let is_away = it.away != Away::InSight;
+    let is_quit = it.away == Away::Quit;
+    let at_login = it.away == Away::AtLogin;
     if it.behind.is_none() {
         windows::all_closed(cx);
         let may_show = cx.global::<KeepWorking>().desk.has_mark();
-        if may_show && (is_away || is_wanted(cx)) {
+        // (At login `comes_up_away` starts the engine itself first.)
+        if !at_login && may_show && (is_away || is_wanted(cx)) {
             follow(cx);
         }
         return;
@@ -368,11 +422,11 @@ pub(crate) fn look(cx: &mut App) {
     // (Not for one that waits for the person, or for days until its plan's limit resets.)
     let nap = is_at_work.then(|| cx.background_executor().clone());
     let it = cx.global_mut::<KeepWorking>();
-    if is_away && !stays && it.shown.is_none() && !it.had_work {
+    if is_quit && !stays && it.shown.is_none() && !it.had_work {
         at_desk(cx, |desk, cx| desk.quits(cx));
         return;
     }
-    it.had_work |= is_away && is_any;
+    it.had_work |= is_quit && is_any;
     it.awake = nap.map(|nap| match it.awake.take() {
         Some(awake) => awake,
         None => nap.prevent_app_nap(reason),
@@ -384,7 +438,7 @@ pub(crate) fn look(cx: &mut App) {
     if is_other {
         it.desk.shows(next.as_ref());
     }
-    if !is_away || stays {
+    if !is_quit || stays {
         it.ends = None;
         // (It began again just as the app went.)
         if std::mem::take(&mut it.may_have_told) {
@@ -412,7 +466,7 @@ fn changed(cx: &mut App) {
     if it.settles.is_some() {
         return;
     }
-    if it.is_away && finds_no_engine(cx) {
+    if it.away != Away::InSight && finds_no_engine(cx) {
         at_desk(cx, |desk, cx| desk.quits(cx));
         return;
     }

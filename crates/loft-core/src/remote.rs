@@ -831,6 +831,11 @@ impl Core {
             | Request::VoiceLiveFinish { .. }
             | Request::VoiceLiveCancel { .. } => Ok(()),
 
+            // Aere Agents itself is updated from its computer's own app.
+            Request::UpdateStatus | Request::CheckForUpdates { .. } => {
+                Err(forbidden("Checking for a newer Aere Agents"))
+            }
+
             // A yes that puts a program on this computer is given there.
             Request::RespondRequest {
                 thread_id,

@@ -5465,6 +5465,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "tokio",
+ "tracing",
  "tracing-subscriber",
  "workspace-hack",
 ]
@@ -5519,12 +5520,15 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "libc",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
  "serde",
  "serde_json",
  "tempfile",
  "toml 0.9.12+spec-1.1.0",
  "toml_edit 0.25.19+spec-1.1.0",
  "tracing",
+ "windows-sys 0.61.2",
  "workspace-hack",
 ]
 
@@ -5541,6 +5545,7 @@ dependencies = [
  "aere-market",
  "aere-notes",
  "aere-programs",
+ "aere-secure",
  "aere-servers",
  "aere-ssh",
  "aere-tools",
@@ -5570,6 +5575,7 @@ dependencies = [
  "portable-pty",
  "prost",
  "psl",
+ "quick-xml 0.42.0",
  "regex",
  "rusqlite",
  "serde",
@@ -12127,6 +12133,7 @@ dependencies = [
  "percent-encoding",
  "potential_utf",
  "proc-macro2",
+ "quick-xml 0.42.0",
  "quote",
  "rand_distr",
  "raw-window-handle",

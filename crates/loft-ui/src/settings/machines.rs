@@ -940,10 +940,12 @@ impl MachinesView {
             && keep_working
             && start_at_login
         {
-            self.error = Some(
+            self.error = Some(if cfg!(target_os = "macos") {
                 "macOS didn\u{2019}t allow the login item. Turn it on in System Settings, General, Login Items."
-                    .into(),
-            );
+            } else {
+                "Start at login couldn\u{2019}t be turned on."
+            }
+            .into());
         }
     }
 

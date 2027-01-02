@@ -90,5 +90,6 @@ pub mod windows;
 pub mod workspace;
 
 use loft_protocol::command_text;
+pub use login_item::follow_login_item;
 pub use store::AppStore;
 pub use workspace::{WorkspaceView, bind_keys};

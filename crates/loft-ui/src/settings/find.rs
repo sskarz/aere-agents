@@ -46,7 +46,8 @@ const FINDABLE: &[Findable] = findable! {
         "Plugins & Skills" ("claude code codex antigravity opencode tools mcp servers connectors commands helper agents instructions marketplace");
     Machines:
         "Your Machines" ("iphone phone mobile other computer mac pair connect share ssh remote server let your devices in allow network")
-        "Stay reachable" ("keep agents working background closed quit menu bar");
+        "Stay reachable" ("keep agents working background closed quit menu bar")
+        "Start at login" ("login startup launch autostart log in start");
     Threads:
         "Generate titles" ("names rename auto summary title agent model instructions prompt language")
         "Suggest the next message" ("suggestion prompt guess composer")
@@ -90,13 +91,16 @@ const FINDABLE: &[Findable] = findable! {
         "Plan limits" ("tokens cost money quota left");
     About:
         "Version" ("aere agents update")
-        "Updates" ("check update version installer")
+        "Report a Problem" ("report bug issue help feedback github")
         "Settings file" ("config.toml edit")
         "Data" ("folder threads events logs storage");
 };
 
 /// The rows that only the desktop app has.
 const DESKTOP: &[Findable] = findable! {
+    About:
+        "Updates" ("check update version installer automatically")
+        "Automatic Update Checks" ("updates automatically feed switch");
     Browser:
         "Browser app" ("chrome chromium edge brave executable path keep updated install");
     Web:
@@ -223,6 +227,24 @@ mod tests {
         }));
         assert!(hits("sleep", |_| true).contains(&Hit {
             label: KEEP_AWAKE,
+            section: Section::Machines,
+        }));
+    }
+
+    #[test]
+    fn desktop_only_update_rows_are_not_advertised_to_a_browser() {
+        let shared: Vec<&str> = FINDABLE.iter().map(|it| it.label).collect();
+        let desktop: Vec<&str> = DESKTOP.iter().map(|it| it.label).collect();
+        for label in ["Updates", "Automatic Update Checks"] {
+            assert!(desktop.contains(&label), "{label}");
+            assert!(!shared.contains(&label), "{label}");
+        }
+        for label in ["Version", "Report a Problem"] {
+            assert!(shared.contains(&label), "{label}");
+        }
+        assert!(shared.contains(&"Start at login"));
+        assert!(hits("start at login", |_| true).contains(&Hit {
+            label: "Start at login",
             section: Section::Machines,
         }));
     }

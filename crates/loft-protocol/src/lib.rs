@@ -26,6 +26,7 @@ pub mod project_kit;
 pub mod project_models;
 pub mod project_shape;
 pub mod thread_ref;
+pub mod updates;
 pub mod voice;
 pub mod waits;
 pub mod workbench;
@@ -48,6 +49,7 @@ pub use project_change::{
     AgentsMay, ChangeState, MadeChange, NewInstructions, NewModel, NewSkill, NewTool, ProjectChange,
 };
 pub use project_shape::*;
+pub use updates::*;
 pub use voice::*;
 pub use workbench::*;
 
@@ -708,6 +710,16 @@ pub enum Request {
     },
     /// Re-read `config.toml` (harness and worktree settings changed).
     ReloadConfig,
+    /// The update check result kept from the last check. Answers
+    /// `Response::UpdateCheck`.
+    UpdateStatus,
+    /// Check the signed update feed for a newer Aere Agents. `automatic`
+    /// only runs while `[updates] check_automatically` is on. Answers
+    /// `Response::UpdateCheck`.
+    CheckForUpdates {
+        #[serde(default)]
+        automatic: bool,
+    },
     /// Is the harness's CLI installed, where, and which version.
     ProbeHarness {
         harness: HarnessId,
@@ -2267,6 +2279,11 @@ pub enum Response {
     },
     Json {
         value: serde_json::Value,
+    },
+    /// Aere Agents' update check (`Request::UpdateStatus` or
+    /// `Request::CheckForUpdates`).
+    UpdateCheck {
+        check: UpdateCheck,
     },
     /// A thread's browser tabs, oldest first.
     Pages {

@@ -341,6 +341,31 @@ async fn every_request_is_answered_as_the_page_says() {
     }
 }
 
+/// Only this computer's desktop app checks for a newer Aere Agents, not an
+/// agent or a browser elsewhere.
+#[tokio::test]
+async fn only_the_desktop_app_checks_for_updates() {
+    let f = Fixture::new().await;
+    let (_key, agent) = agent_of(&f.core, &f.me.id);
+    let policy = RemotePolicy {
+        allow_terminal: true,
+        allow_browser: true,
+    };
+    for req in [
+        Request::UpdateStatus,
+        Request::CheckForUpdates { automatic: false },
+    ] {
+        assert_eq!(f.agent(req.clone(), &agent).await, Got::Refused);
+        let remote = f.core.check_remote(&req, &policy);
+        assert!(matches!(
+            remote,
+            Err(err) if err.code == ErrorCode::Forbidden
+        ));
+        let local = f.core.handle_local(req).await.unwrap();
+        assert!(matches!(local, Response::UpdateCheck { .. }));
+    }
+}
+
 /// The same requests once its session is over: none is answered.
 #[tokio::test]
 async fn a_key_is_good_for_nothing_after_its_session() {

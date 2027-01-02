@@ -275,6 +275,11 @@ const KEYS: &[Key] = &[
         about: "Start the engine when you log in, so Stay reachable survives a restart (default off)",
     },
     Key {
+        key: "updates.check_automatically",
+        kind: Kind::Bool,
+        about: "Check Aere Agents' signed update feed when the engine starts (default off); nothing about updates leaves the computer until it is turned on",
+    },
+    Key {
         key: "voice.enabled",
         kind: Kind::Bool,
         about: "Show the microphone button in the composer for dictation (default on)",

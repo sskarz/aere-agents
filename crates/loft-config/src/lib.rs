@@ -523,6 +523,16 @@ pub struct Config {
     pub threads: ThreadsConfig,
     pub voice: VoiceConfig,
     pub agents: AgentsConfig,
+    pub updates: UpdatesConfig,
+}
+
+/// `[updates]` in config.toml: how Aere Agents looks for a newer release.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UpdatesConfig {
+    /// Check the signed update feed when the engine starts. Off unless asked
+    /// for: nothing about updates leaves this computer until it is turned on.
+    pub check_automatically: bool,
 }
 
 /// `[agents]` in config.toml: how installed agents are looked after.
@@ -2664,6 +2674,7 @@ name = "No command"
         assert!(!cfg.threads.codex_note);
         assert!(!cfg.threads.keep_awake);
         assert!(!cfg.titles.generate);
+        assert!(!cfg.updates.check_automatically);
     }
 
     #[test]

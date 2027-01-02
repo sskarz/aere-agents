@@ -16,7 +16,8 @@ use crate::workspace::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Focusable as _,
     FontWeight, Global, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
@@ -25,7 +26,7 @@ use gpui_kit::{
     px, size,
 };
 use loft_config::{Config, SettingValue};
-use loft_protocol::Request;
+use loft_protocol::{Request, Response, UpdateCheck};
 
 pub(crate) mod agent_keys;
 pub(crate) mod agent_row;
@@ -752,6 +753,49 @@ impl Field {
     }
 }
 
+#[derive(Default)]
+struct UpdateState {
+    status_asked: bool,
+    automatic_asked: bool,
+    checking: bool,
+    generation: u64,
+    result: Option<UpdateCheck>,
+}
+
+impl UpdateState {
+    fn note(&self) -> Option<String> {
+        if self.checking {
+            return Some("Checking\u{2026}".into());
+        }
+        match self.result.as_ref()? {
+            UpdateCheck::NotChecked => None,
+            UpdateCheck::UpToDate { as_of, .. } => {
+                Some(format!("You\u{2019}re up to date as of {as_of}."))
+            }
+            UpdateCheck::Available { version, as_of } => Some(format!(
+                "Version {version} is available (feed dated {as_of})."
+            )),
+            UpdateCheck::Unavailable { message } => Some(message.clone()),
+        }
+    }
+
+    /// A new manual or automatic check starts; earlier answers are ignored.
+    fn begins_check(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.checking = true;
+        self.result = None;
+        self.generation
+    }
+
+    fn accepts_status(&self, generation: u64) -> bool {
+        self.generation == generation && !self.checking
+    }
+
+    fn accepts_check(&self, generation: u64) -> bool {
+        self.generation == generation
+    }
+}
+
 pub struct SettingsView {
     focus: gpui_kit::FocusHandle,
     store: Entity<AppStore>,
@@ -764,8 +808,8 @@ pub struct SettingsView {
     config: Config,
     inputs: Vec<(Field, Entity<InputState>)>,
     error: Option<String>,
-    /// What the last Check for Updates said.
-    updates_note: Option<&'static str>,
+    /// Check for Updates and what it last said.
+    updates: UpdateState,
     /// The error that says why something typed isn't taken. It goes once something is.
     refusal: Option<String>,
     /// What was typed and not taken as the window was to close. The person was told, and the second time it closes.
@@ -877,7 +921,7 @@ impl SettingsView {
             config,
             inputs,
             error,
-            updates_note: None,
+            updates: UpdateState::default(),
             refusal: None,
             told: None,
             side: sidebar::Side::new(window, cx),
@@ -1160,39 +1204,143 @@ impl SettingsView {
                     ),
             )
             .into_any_element();
-        let check = buttons::flat("about-check-updates", cx)
-            .label("Check for Updates…")
-            .debug_selector(|| "about-check-updates".into())
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.updates_note = Some(check_for_updates());
-                cx.notify();
+        let mut page = self.boxes(p).under(brand).child(self.toggle_row(
+            "Version",
+            "",
+            version.into_any_element(),
+            p,
+        ));
+        if !crate::host::IS_WEB {
+            self.asks_update_status(cx);
+            let check = buttons::flat("about-check-updates", cx)
+                .label("Check for Updates\u{2026}")
+                .disabled(self.updates.checking)
+                .debug_selector(|| "about-check-updates".into())
+                .on_click(cx.listener(|this, _, _, cx| this.checks_updates(cx)));
+            let note = self.updates.note();
+            let updates = h_flex()
+                .gap_2()
+                .flex_wrap()
+                .items_center()
+                .child(check)
+                .when_some(note, |d, note| {
+                    let heard = note.clone();
+                    d.child(
+                        div()
+                            .id("about-updates-note")
+                            .reads(heard)
+                            .text_xs()
+                            .text_color(p.muted_foreground)
+                            .child(note),
+                    )
+                })
+                .into_any_element();
+            let auto = Switch::new("about-auto-update-checks")
+                .accessibility_label("Automatic Update Checks")
+                .cursor_pointer()
+                .checked(self.config.updates.check_automatically)
+                .on_click(cx.listener(|this, on: &bool, _, cx| {
+                    this.write(
+                        &["updates", "check_automatically"],
+                        SettingValue::Bool(*on),
+                        true,
+                        cx,
+                    );
+                }));
+            let auto = div()
+                .child(auto)
+                .debug_selector(|| "about-auto-update-checks".into());
+            page = page
+                .child(self.setting_row("Updates", "", updates, p))
+                .child(self.toggle_row("Automatic Update Checks", "", auto.into_any_element(), p));
+        }
+        let report = buttons::flat("about-report-problem", cx)
+            .label("Report a Problem\u{2026}")
+            .debug_selector(|| "about-report-problem".into())
+            .on_click(cx.listener(|_, _, window, cx| {
+                crate::help::open(crate::help::Topic::ReportBug, window, cx)
             }));
-        let updates = h_flex()
-            .gap_2()
-            .flex_wrap()
-            .items_center()
-            .child(check)
-            .when_some(self.updates_note, |d, note| {
-                d.child(
-                    div()
-                        .id("about-updates-note")
-                        .reads(note)
-                        .text_xs()
-                        .text_color(p.muted_foreground)
-                        .child(note),
-                )
-            })
-            .into_any_element();
         let file = self.path_link("cfg", paths.config_file(), p, cx);
         let home = self.path_link("home", paths.home.clone(), p, cx);
-        self.boxes(p)
-            .under(brand)
-            .child(self.toggle_row("Version", "", version.into_any_element(), p))
-            .child(self.setting_row("Updates", "", updates, p))
-            .part("")
+        page.part("")
+            .child(self.setting_row("Report a Problem", "", report.into_any_element(), p))
             .child(self.setting_row("Settings file", "", file, p))
             .child(self.setting_row("Data", "", home, p))
             .into_any_element()
+    }
+
+    /// Only one status request per page view; no network.
+    fn asks_update_status(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.updates.status_asked, true) {
+            return;
+        }
+        let generation = self.updates.generation;
+        let here = cx.weak_entity();
+        self.store.update(cx, |store, cx| {
+            store.request_result(Request::UpdateStatus, cx, move |_, result, cx| {
+                let Ok(Response::UpdateCheck { check }) = result else {
+                    return;
+                };
+                cx.defer(move |cx| {
+                    // (A Settings window that closed meanwhile has nothing to show.)
+                    let _ = here.update(cx, |this, cx| {
+                        if !this.updates.accepts_status(generation) {
+                            return;
+                        }
+                        this.updates.result = Some(check.clone());
+                        if check == UpdateCheck::NotChecked
+                            && this.config.updates.check_automatically
+                            && !this.updates.automatic_asked
+                        {
+                            this.updates.automatic_asked = true;
+                            this.sends_update_request(
+                                Request::CheckForUpdates { automatic: true },
+                                cx,
+                            );
+                        }
+                        cx.notify();
+                    });
+                });
+            });
+        });
+    }
+
+    fn checks_updates(&mut self, cx: &mut Context<Self>) {
+        if self.updates.checking {
+            return;
+        }
+        self.updates.automatic_asked = true;
+        self.sends_update_request(Request::CheckForUpdates { automatic: false }, cx);
+    }
+
+    fn sends_update_request(&mut self, body: Request, cx: &mut Context<Self>) {
+        let generation = self.updates.begins_check();
+        let here = cx.weak_entity();
+        self.store.update(cx, |store, cx| {
+            store.request_result(body, cx, move |_, result, cx| {
+                let check = match result {
+                    Ok(Response::UpdateCheck { check }) => check,
+                    Ok(_) => UpdateCheck::Unavailable {
+                        message: "Couldn't check for updates.".into(),
+                    },
+                    Err(_) => UpdateCheck::Unavailable {
+                        message: "Couldn't reach the update feed.".into(),
+                    },
+                };
+                cx.defer(move |cx| {
+                    // (A Settings window that closed meanwhile has nothing to show.)
+                    let _ = here.update(cx, |this, cx| {
+                        if !this.updates.accepts_check(generation) {
+                            return;
+                        }
+                        this.updates.checking = false;
+                        this.updates.result = Some(check);
+                        cx.notify();
+                    });
+                });
+            });
+        });
+        cx.notify();
     }
 
     pub(super) fn text_field(&self, field: Field) -> AnyElement {
@@ -1673,11 +1821,6 @@ impl SettingsView {
     }
 }
 
-/// Piece 18 plugs the updater in here. It asks nothing by itself.
-fn check_for_updates() -> &'static str {
-    "Updates aren't set up yet."
-}
-
 /// A page, and the agent whose own page it is.
 type Place = (Section, Option<&'static str>);
 
@@ -1758,4 +1901,61 @@ fn segmented(
         );
     }
     row.into_any_element()
+}
+
+#[cfg(test)]
+mod update_state_tests {
+    use super::*;
+
+    #[test]
+    fn a_late_status_answer_is_ignored_once_a_check_begins() {
+        let mut state = UpdateState::default();
+        let status_generation = state.generation;
+        assert!(state.accepts_status(status_generation));
+        state.automatic_asked = true;
+        let check_generation = state.begins_check();
+        assert_ne!(check_generation, status_generation);
+        assert!(!state.accepts_status(status_generation));
+        assert!(state.accepts_check(check_generation));
+        state.checking = false;
+        state.result = Some(UpdateCheck::UpToDate {
+            version: "0.0.1".into(),
+            as_of: "2027-01-01".into(),
+        });
+        assert!(!state.accepts_status(status_generation));
+        assert!(state.accepts_check(check_generation));
+    }
+
+    #[test]
+    fn notes_show_the_current_state() {
+        let mut state = UpdateState::default();
+        assert_eq!(state.note(), None);
+        state.result = Some(UpdateCheck::NotChecked);
+        assert_eq!(state.note(), None);
+        state.result = Some(UpdateCheck::UpToDate {
+            version: "0.0.1".into(),
+            as_of: "2027-01-01".into(),
+        });
+        assert_eq!(
+            state.note().as_deref(),
+            Some("You\u{2019}re up to date as of 2027-01-01.")
+        );
+        state.result = Some(UpdateCheck::Available {
+            version: "0.0.2".into(),
+            as_of: "2027-01-01".into(),
+        });
+        assert_eq!(
+            state.note().as_deref(),
+            Some("Version 0.0.2 is available (feed dated 2027-01-01).")
+        );
+        state.result = Some(UpdateCheck::Unavailable {
+            message: "Couldn't reach the update feed.".into(),
+        });
+        assert_eq!(
+            state.note().as_deref(),
+            Some("Couldn't reach the update feed.")
+        );
+        state.begins_check();
+        assert_eq!(state.note().as_deref(), Some("Checking\u{2026}"));
+    }
 }

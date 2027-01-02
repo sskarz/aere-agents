@@ -16,6 +16,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "make_appcast.py"
 NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+AERE_NS = "https://github.com/sskarz/aere-agents/update-feed"
 
 SPEC = importlib.util.spec_from_file_location("make_appcast", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
@@ -85,6 +86,7 @@ class AppcastTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         raw = self.output.read_text(encoding="utf-8")
         self.assertIn('xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"', raw)
+        self.assertIn(f'xmlns:aere="{AERE_NS}"', raw)
         root = ET.fromstring(raw)
         self.assertEqual(root.tag, "rss")
         self.assertEqual(root.attrib["version"], "2.0")
@@ -112,6 +114,25 @@ class AppcastTests(unittest.TestCase):
         self.assertEqual(enclosure.attrib["type"], "application/octet-stream")
         expected = base64.b64encode(make_appcast.ed25519_sign(RFC_SEED, data)).decode("ascii")
         self.assertEqual(enclosure.attrib[f"{{{NS}}}edSignature"], expected)
+        self.assertEqual(
+            channel.findtext(f"{{{AERE_NS}}}generated"),
+            "Fri, 01 Jan 2027 00:00:00 GMT",
+        )
+        payload = make_appcast.feed_payload(
+            app_name="A & B <Agents>",
+            generated="Fri, 01 Jan 2027 00:00:00 GMT",
+            items=[
+                (
+                    "0.0.1",
+                    "100",
+                    "https://example.test/downloads/Aere-Agents-0.0.1-macos-arm64.dmg",
+                    len(data),
+                )
+            ],
+        )
+        feed_expected = base64.b64encode(make_appcast.ed25519_sign(RFC_SEED, payload)).decode("ascii")
+        self.assertEqual(channel.findtext(f"{{{AERE_NS}}}signature"), feed_expected)
+        self.assertIsNone(item.find(f"{{{AERE_NS}}}signature"))
 
     def test_unsigned_feed_has_no_signature(self) -> None:
         result = self.run_cli("--unsigned")
@@ -121,6 +142,7 @@ class AppcastTests(unittest.TestCase):
         self.assertIsNotNone(enclosure)
         assert enclosure is not None
         self.assertNotIn(f"{{{NS}}}edSignature", enclosure.attrib)
+        self.assertIsNone(root.find(f"channel/{{{AERE_NS}}}signature"))
 
     def test_missing_key_is_refused(self) -> None:
         result = self.run_cli()

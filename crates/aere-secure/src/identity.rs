@@ -137,6 +137,14 @@ pub(crate) fn is_id(text: &str) -> bool {
     read_32(text).is_some()
 }
 
+/// Whether `signature` (base64) over `bytes` was made by the Ed25519 key `id`
+/// (base64, 32 bytes). Strict: a weak key's signature that fits every message
+/// is refused. For signed files whose signer is known in advance, such as the
+/// update feed.
+pub fn verifies(bytes: &[u8], id: &str, signature: &str) -> bool {
+    is_signed(bytes, id, signature)
+}
+
 pub(crate) fn is_signed(bytes: &[u8], id: &str, signature: &str) -> bool {
     let check = || {
         let key = VerifyingKey::from_bytes(&*read_32(id)?).ok()?;

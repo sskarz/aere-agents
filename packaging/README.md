@@ -30,10 +30,11 @@ printed or passed on a command line.
 
 ## Updates and network
 
-The update-feed generator is a build-time script only. Aere Agents still makes
-no unsolicited network calls at app launch (`docs/network.md`): publishing or
-wiring a feed into the app needs a separate decision and Sanskar's yes.
-Publishing any package also needs Sanskar's yes, each time.
+The update-feed generator is a build-time script only. The app checks the
+signed feed when Check for Updates is pressed, or at the engine's start only
+when Settings ▸ About & Updates ▸ Automatic Update Checks is on
+(`docs/network.md`). Publishing a feed or any package needs Sanskar's yes,
+each time.
 
 ## Checks
 
