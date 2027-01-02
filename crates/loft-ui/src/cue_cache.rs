@@ -130,9 +130,11 @@ impl<S: PartialEq, K: PartialEq, const MAX: usize> FrameCache<S, K, MAX> {
     }
 }
 
+type DetachFn = Box<dyn FnOnce(&mut AsyncApp)>;
+
 /// Evicts cached Metal atlas textures on the first frame a Cue view leaves the tree.
 pub(crate) struct DetachGuard {
-    on_detach: Option<Box<dyn FnOnce(&mut AsyncApp)>>,
+    on_detach: Option<DetachFn>,
     cx: AsyncApp,
 }
 

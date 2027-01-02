@@ -1786,7 +1786,7 @@ impl AppStore {
     }
 
     /// Without a daemon, and without looking for one.
-    fn unconnected(
+    pub(crate) fn unconnected(
         runtime: crate::host::Runtime,
         paths: Paths,
         remote: Option<String>,

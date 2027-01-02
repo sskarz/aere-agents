@@ -329,7 +329,7 @@ mod window_cache_tests {
     #[gpui::test]
     fn hiding_and_reopening_cue_evicts_and_rebuilds_loop_cache(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_kit::init);
-        let (host, vcx) = cx.add_window_view(|window, cx| Host::new(window, cx));
+        let (host, vcx) = cx.add_window_view(Host::new);
         let cue = host.read_with(vcx, |h, _| h.cue.clone());
         vcx.update(|window, _| window.activate_window());
         draws(vcx);
@@ -376,7 +376,7 @@ mod window_cache_tests {
     #[gpui::test]
     fn enabling_reduce_motion_mid_loop_crossfades_from_cached_frame(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_kit::init);
-        let (host, vcx) = cx.add_window_view(|window, cx| Host::new(window, cx));
+        let (host, vcx) = cx.add_window_view(Host::new);
         let cue = host.read_with(vcx, |h, _| h.cue.clone());
         vcx.update(|window, _| window.activate_window());
         draws(vcx);

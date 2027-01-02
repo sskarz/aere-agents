@@ -101,7 +101,7 @@ mod window_tests {
     #[gpui::test]
     fn cue_button_pauses_when_inactive_and_resumes_on_activation(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (host, vcx) = cx.add_window_view(|window, cx| Host::new(window, cx));
+        let (host, vcx) = cx.add_window_view(Host::new);
         let (store, button) = host.read_with(vcx, |h, _| (h.store.clone(), h.button.clone()));
         draws(vcx);
 
@@ -215,7 +215,7 @@ mod window_tests {
     #[gpui::test]
     fn cue_button_caches_reuses_and_evicts_loop_images_cleanly(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (host, vcx) = cx.add_window_view(|window, cx| Host::new(window, cx));
+        let (host, vcx) = cx.add_window_view(Host::new);
         let (store, button) = host.read_with(vcx, |h, _| (h.store.clone(), h.button.clone()));
         vcx.update(|window, _| window.activate_window());
         draws(vcx);
@@ -320,7 +320,7 @@ mod window_tests {
         cx: &mut TestAppContext,
     ) {
         cx.update(gpui_kit::init);
-        let (host, vcx) = cx.add_window_view(|window, cx| Host::new(window, cx));
+        let (host, vcx) = cx.add_window_view(Host::new);
         let (store, button) = host.read_with(vcx, |h, _| (h.store.clone(), h.button.clone()));
         vcx.update(|window, _| window.activate_window());
         draws(vcx);
@@ -406,7 +406,7 @@ mod window_tests {
     #[gpui::test]
     fn frame_cache_eviction_drops_lru_render_image(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (_, vcx) = cx.add_window_view(|window, cx| Host::new(window, cx));
+        let (_, vcx) = cx.add_window_view(Host::new);
         let pic = |v: u8| {
             Some(Picture {
                 x: 0,
@@ -454,7 +454,7 @@ mod window_tests {
         cx: &mut TestAppContext,
     ) {
         cx.update(gpui_kit::init);
-        let (host, vcx) = cx.add_window_view(|window, cx| Host::new(window, cx));
+        let (host, vcx) = cx.add_window_view(Host::new);
         let (store, button) = host.read_with(vcx, |h, _| (h.store.clone(), h.button.clone()));
         vcx.update(|window, _| window.activate_window());
         draws(vcx);
