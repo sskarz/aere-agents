@@ -25,6 +25,7 @@ pub(crate) fn limit(most: usize) -> bool {
     counted
 }
 
+#[inline]
 fn take(bytes: usize) {
     let most = MOST.load(Relaxed);
     if most == 0 {
@@ -40,34 +41,72 @@ fn take(bytes: usize) {
     }
 }
 
+#[inline]
 fn give_back(bytes: usize) {
     if MOST.load(Relaxed) != 0 {
         HELD.fetch_sub(bytes as isize, Relaxed);
     }
 }
 
+/// Ask the platform's system allocator to return unused freed pages to the OS
+/// after a burst of large allocations (document/PDF decoding, SVG rendering).
+pub fn release_unused() {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `malloc_zone_pressure_relief` is provided by macOS libSystem
+        // with this C signature (`<malloc/malloc.h>`).
+        #[allow(unsafe_code, reason = "FFI call to macOS malloc_zone_pressure_relief")]
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: `malloc_zone_pressure_relief(NULL, 0)` is thread-safe and
+        // accepts a null zone pointer to trim all zones in the process.
+        #[allow(unsafe_code, reason = "FFI call to macOS malloc_zone_pressure_relief")]
+        unsafe {
+            let _released = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: `malloc_trim` is provided by glibc (`<malloc.h>`) with this C signature.
+        #[allow(unsafe_code, reason = "FFI call to glibc malloc_trim")]
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is thread-safe and takes no pointers.
+        #[allow(unsafe_code, reason = "FFI call to glibc malloc_trim")]
+        unsafe {
+            let _trimmed = malloc_trim(0);
+        }
+    }
+}
+
 // SAFETY: every call goes to the system's allocator with what the caller handed in, and its answer comes back as it is. Counting
 // touches only atomics, so it neither allocates nor panics.
-#[allow(unsafe_code)]
+#[allow(unsafe_code, reason = "GlobalAlloc is an unsafe trait")]
 unsafe impl GlobalAlloc for Memory {
+    #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         take(layout.size());
         // SAFETY: the caller's promise about `layout` is the one asked for here.
         unsafe { System.alloc(layout) }
     }
 
+    #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         take(layout.size());
         // SAFETY: as in `alloc`.
         unsafe { System.alloc_zeroed(layout) }
     }
 
+    #[inline]
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
         give_back(layout.size());
         // SAFETY: `at` came from `System` with this `layout`: all of them do.
         unsafe { System.dealloc(at, layout) }
     }
 
+    #[inline]
     unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         // Both are there while the bytes are moved.
         take(size);

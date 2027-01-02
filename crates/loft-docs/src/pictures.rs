@@ -71,7 +71,13 @@ pub fn check(kind: PictureKind, bytes: &[u8], most: u64) -> anyhow::Result<u64> 
 /// Decode a picture, [`check`]ed on the way: one frame, or those of an
 /// animation. None has more than about `most` pixels.
 pub fn decode(kind: PictureKind, bytes: &[u8], most: u64) -> anyhow::Result<Vec<Frame>> {
-    check(kind, bytes, most)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_PICTURE_BYTES,
+        "the picture's file is too large"
+    );
+    if kind == PictureKind::Svg {
+        bail!("an SVG is drawn, not decoded");
+    }
     if let Some(animation) = animation(kind, bytes)? {
         let plan = Plan::of(&animation, most);
         let frames = match kind {

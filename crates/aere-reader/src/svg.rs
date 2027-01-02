@@ -89,7 +89,12 @@ fn draw_with(svg: &[u8], options: &usvg::Options) -> anyhow::Result<Drawing> {
     let mut rgba = pixels.take();
     for pixel in rgba.as_chunks_mut::<4>().0 {
         // The colours come multiplied by how much is seen of them.
-        let alpha = u32::from(pixel[3]).max(1);
+        // Opaque (255) and fully transparent (0) pixels need no division.
+        let alpha = pixel[3];
+        if alpha == 0 || alpha == 255 {
+            continue;
+        }
+        let alpha = u32::from(alpha);
         for colour in &mut pixel[..3] {
             *colour = ((u32::from(*colour) * 255 + alpha / 2) / alpha).min(255) as u8;
         }

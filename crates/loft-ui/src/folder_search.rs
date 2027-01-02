@@ -291,6 +291,7 @@ impl FolderSearch {
         ix: usize,
         row: &Row,
         is_alone: bool,
+        is_path_words: bool,
         p: &Palette,
         cx: &Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
@@ -309,7 +310,7 @@ impl FolderSearch {
                 };
                 (folder_name(path).to_owned(), detail, icon)
             }
-            Row::Folder(path) if is_path(&self.words(cx)) => (path.clone(), None, IconName::Folder),
+            Row::Folder(path) if is_path_words => (path.clone(), None, IconName::Folder),
             // Where it is; all of that where the name alone could be another's.
             Row::Folder(path) => {
                 let above = std::path::Path::new(path).parent();
@@ -401,6 +402,9 @@ impl FolderSearch {
 
 /// Without capitals and accents, as the engine compares names.
 fn plain(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     use unicode_normalization::{UnicodeNormalization as _, char::is_combining_mark};
     (text.nfd().filter(|c| !is_combining_mark(*c)))
         .flat_map(char::to_lowercase)
@@ -460,11 +464,14 @@ impl Offers<'_> {
         };
         let known = recent.iter().chain(known).filter(|path| fits(path));
         let found: &[String] = if words.is_empty() { &[] } else { self.found };
+        let mut seen: HashSet<&str> = HashSet::with_capacity(MOST);
         for path in known.chain(found) {
-            let row = Row::Folder(path.clone());
+            if rows.len() >= most {
+                break;
+            }
             let has = self.own.contains(&path) || self.its_projects.contains(path);
-            if rows.len() < most && !has && !rows.contains(&row) {
-                rows.push(row);
+            if !has && seen.insert(path.as_str()) {
+                rows.push(Row::Folder(path.clone()));
             }
         }
         if self.is_menu && self.can_browse {
@@ -480,6 +487,7 @@ impl Render for FolderSearch {
         let rows = self.rows(cx);
         self.at = self.at.min(rows.len().saturating_sub(1));
         let words = self.words(cx);
+        let is_path_words = is_path(&words);
         let folders = rows.iter().filter_map(|row| match row {
             Row::Folder(path) => Some(folder_name(path)),
             _ => None,
@@ -506,7 +514,7 @@ impl Render for FolderSearch {
             if (*row == Row::Browse && last > 0) || (own > 0 && ix == own && ix < last) {
                 list = list.child(div().h(px(1.)).mx(px(10.)).my(px(5.)).bg(p.border));
             }
-            let shown = self.row(ix, row, is_alone, &p, cx);
+            let shown = self.row(ix, row, is_alone, is_path_words, &p, cx);
             list = list.child(match row {
                 Row::Own(path) if !self.had.contains(path) => shown
                     .with_animation(
