@@ -7,7 +7,7 @@ two central values once.
 
 | Platform | Package files | Outputs |
 |---|---|---|
-| macOS | `cargo xtask dist-mac` ([README](macos/README.md)) | `<Name>.app`, UDZO `.dmg` with `Applications` link, `SHA256SUMS.txt`, `dSYMs/` |
+| macOS | `cargo xtask dist-mac` ([README](macos/README.md)) | `<Name>.app`, ULMO (LZMA) `.dmg` with `Applications` link, `SHA256SUMS.txt`, `dSYMs/` |
 | Windows | `packaging/windows/package.ps1` ([README](windows/README.md)) | portable `.zip`, per-user Inno Setup 6.7.4 installer, `SHA256SUMS.txt` |
 | Linux | `packaging/linux/package.sh` ([README](linux/README.md)) | portable `.tar.gz`, `.deb`, `.AppImage`, `SHA256SUMS.txt` |
 | Updates | `packaging/update-feed/make_appcast.py` ([README](update-feed/README.md)) | Sparkle-compatible `appcast.xml` (signed with Ed25519, offline) |

@@ -1,9 +1,10 @@
 # macOS package
 
-`cargo xtask dist-mac` builds the Release `.app`, keeps its `.dSYM` bundles,
-signs it, and makes a compressed `.dmg` with an `Applications` link and a
-`SHA256SUMS.txt` file. It reads its name, bundle identifier, version, binary
-names and icon paths from `packaging/app.conf` and `Cargo.toml`.
+`cargo xtask dist-mac` builds the shipping `.app` with `--profile dist`,
+extracts `.dSYM` bundles before stripping the shipped binaries, signs it, and
+makes a ULMO (LZMA) `.dmg` with an `Applications` link and a `SHA256SUMS.txt`
+file. It reads its name, bundle identifier, version, binary names and icon paths
+from `packaging/app.conf` and `Cargo.toml`.
 
 ```sh
 # arm64 on an Apple-silicon Mac (or x64 on an Intel Mac)
@@ -36,9 +37,9 @@ cargo xtask dist-mac
   lives in the login keychain; no password is passed on a command line or
   printed.
 * `dSYMs/` next to the app contains `<executable>.dSYM` and `<daemon>.dSYM`,
-  generated with `xcrun dsymutil` from the built binaries before `codesign`
-  and checked against their UUIDs with `xcrun dwarfdump --uuid`. Keep these
-  with the release for crash symbolication.
+  generated with `xcrun dsymutil` from the built binaries before `xcrun strip`
+  and `codesign`, and checked against their UUIDs with `xcrun dwarfdump --uuid`
+  after stripping. Keep these with the release for crash symbolication.
 
 Outputs under `target/dist/macos/`:
 

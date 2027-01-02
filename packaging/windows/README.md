@@ -6,8 +6,9 @@ Names, bundle identifier, homepage, data folder and icon come from
 
 ## Build packages (`packaging/windows/package.ps1`)
 
-Run after `cargo build --release -p loft-app -p loftd` and
-`cargo xtask web --release`:
+Run after `cargo build --profile dist -p loft-app -p loftd` and
+`cargo xtask web --release` (pass `-Profile release` or set `AERE_PROFILE=release`
+if packaging a `--release` build instead):
 
 ```powershell
 # Validate config, inputs and Inno Setup version, print the plan, write nothing.

@@ -196,11 +196,33 @@ debug = "line-tables-only"
 [profile.release.package."*"]
 codegen-units = 1
 
+# Shipping packages (`cargo xtask dist-mac`, Linux/Windows release packages):
+# size-optimized with full LTO and a single codegen unit to collapse cross-crate
+# monomorphization bloat, while keeping hot CPU raster/rendering crates at
+# `opt-level = 3`. Keeps line tables so `dsymutil` / `.pdb` capture crash
+# symbolication before the shipped binaries are stripped. Keeps `panic = "unwind"`
+# because `loft-docs` and `aere-market` guard untrusted input with `catch_unwind`.
+[profile.dist]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"
+
+[profile.dist.package.loft-raster]
+opt-level = 3
+[profile.dist.package.aere-cue]
+opt-level = 3
+[profile.dist.package.tiny-skia]
+opt-level = 3
+[profile.dist.package.tiny-skia-path]
+opt-level = 3
+
 # The browser client (`cargo xtask web --release`): size matters most, since
 # every byte is downloaded.
 [profile.web-release]
 inherits = "release"
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 debug = false
