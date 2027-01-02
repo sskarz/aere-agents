@@ -182,6 +182,9 @@ fn outbox_of(agent: Option<&AgentPass>) -> (Outbox, Queue) {
 /// Backpressure constants matching `crate::outbox`.
 const LOCAL_ROOM: usize = loft_core::MAX_UNREAD;
 const LOCAL_OVERHEAD: usize = 256;
+/// Maximum pre-framed local messages drained per batch before flushing and
+/// yielding back to `select!` so the `door` queue can never be starved.
+const MAX_LOCAL_DRAIN_BATCH: usize = 32;
 
 /// One already-framed (`[u32 be len][JSON]`) message waiting to be written on
 /// a local socket, holding its backpressure permit until written.
@@ -226,6 +229,11 @@ impl LocalOutbox {
         };
         drop(msg);
         self.send_framed(framed).await
+    }
+
+    fn close_too_big(&self) {
+        tracing::error!("thread snapshot exceeds MAX_FRAME_LEN; closing the connection");
+        let _ = self.queue.send(None);
     }
 
     async fn send_framed(&self, framed: Vec<u8>) -> Result<(), LocalGone> {
@@ -339,14 +347,13 @@ async fn write_all_local(mut local: LocalQueue, mut door: Queue, mut to: impl As
     let (mut local_open, mut door_open) = (true, true);
     while local_open || door_open {
         tokio::select! {
-            biased;
             msg = local.0.recv(), if local_open => match msg {
                 Some(Some(msg)) => {
                     if let Err(err) = to.write_all(&msg.framed).await {
                         tracing::warn!(%err, "couldn't write to a client; closing its connection");
                         return;
                     }
-                    loop {
+                    for _ in 1..MAX_LOCAL_DRAIN_BATCH {
                         match local.0.try_recv() {
                             Ok(Some(next)) => {
                                 if let Err(err) = to.write_all(&next.framed).await {
@@ -1092,6 +1099,10 @@ async fn forward(
                 Ok(loft_store::RawThreadSnapshot::Missing) => {
                     let err = ErrorBody::new(ErrorCode::NotFound, "thread not found");
                     let _ = out.send(ServerMsg::Fatal(err)).await;
+                    return;
+                }
+                Ok(loft_store::RawThreadSnapshot::TooBig) => {
+                    local.close_too_big();
                     return;
                 }
                 Ok(loft_store::RawThreadSnapshot::Fallback) => {}

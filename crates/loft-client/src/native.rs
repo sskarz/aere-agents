@@ -18,6 +18,10 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
+/// Maximum queued client messages fed before flushing and re-checking
+/// `reader_done` so continuous bursts never defer flush or disconnect handling.
+const MAX_CLIENT_WRITE_BATCH: usize = 32;
+
 impl Client {
     /// Connect to the daemon of `paths` as the person's own program, and
     /// perform the hello handshake. Must run inside a tokio runtime (the
@@ -153,6 +157,7 @@ impl Client {
                 let mut pending_flush = false;
                 let mut current = Some(first);
                 let mut write_failed = false;
+                let mut batched = 0usize;
                 while let Some(msg) = current {
                     buf.clear();
                     if serde_json::to_writer(BufMut::writer(&mut buf), &msg).is_ok() {
@@ -184,6 +189,10 @@ impl Client {
                     }
                     if buf.capacity() > 64 * 1024 {
                         buf = BytesMut::with_capacity(512);
+                    }
+                    batched += 1;
+                    if batched >= MAX_CLIENT_WRITE_BATCH {
+                        break;
                     }
                     current = out_rx.try_recv().ok();
                 }
