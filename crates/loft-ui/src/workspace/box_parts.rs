@@ -33,8 +33,19 @@ fn tag(ways: Option<Style>, can_steer: bool) -> &'static str {
     }
 }
 
+/// Appends "  · 1 thread  · 2 files" counts when non-zero.
+fn append_counts(target: &mut String, threads: usize, files: usize) {
+    for (what, count) in [("thread", threads), ("file", files)] {
+        match count {
+            0 => {}
+            1 => target.push_str(&format!("  · 1 {what}")),
+            n => target.push_str(&format!("  · {n} {what}s")),
+        }
+    }
+}
+
 /// "fix the login  · 2 files". Strips verified `MessageFrom::Reply` prompt headers so
-/// queued replies show only the user's words beside their ink tether.
+/// queued replies show only the user's words.
 fn line(message: &QueuedMessage) -> String {
     let (said, threads) = crate::thread_ref::split(&message.text);
     let reply = crate::reply::ReplyRef::from_message_from(message.from.as_ref());
@@ -43,18 +54,29 @@ fn line(message: &QueuedMessage) -> String {
         None => &said,
     };
     let mut line = crate::command_text::line(body, MOST_SHOWN);
-    let counts = [
-        ("thread", threads.len()),
-        ("file", message.attachments.len()),
-    ];
-    for (what, count) in counts {
-        match count {
-            0 => {}
-            1 => line.push_str(&format!("  · 1 {what}")),
-            n => line.push_str(&format!("  · {n} {what}s")),
-        }
-    }
+    append_counts(&mut line, threads.len(), message.attachments.len());
     line
+}
+
+/// Full spoken accessibility description for a queued reply (preserves full multiline body).
+fn reply_spoken(
+    tag_label: &str,
+    reply: &crate::reply::ReplyRef,
+    body: &str,
+    threads: usize,
+    files: usize,
+) -> String {
+    let mut out = format!(
+        "{tag_label}: Replying to {} ({})",
+        reply.speaker, reply.excerpt
+    );
+    let trimmed = body.trim();
+    if !trimmed.is_empty() {
+        out.push_str(": ");
+        out.push_str(trimmed);
+    }
+    append_counts(&mut out, threads, files);
+    out
 }
 
 impl WorkspaceView {
@@ -109,30 +131,9 @@ impl WorkspaceView {
             let remove = link("drop", "×", "Remove this queued message").on_click(cx.listener(
                 move |this, _, _, cx| this.store.update(cx, |s, cx| s.dequeue(&thread, id, cx)),
             ));
+            let (said, threads) = crate::thread_ref::split(&message.text);
             let reply = crate::reply::ReplyRef::from_message_from(message.from.as_ref());
-            let tether = reply.as_ref().map(|reply| {
-                let tether_id = loft_protocol::ItemId(format!("queued-{id}"));
-                let thread = self.store.read(cx).threads.get(thread_id).cloned();
-                let target = thread
-                    .as_ref()
-                    .and_then(|t| t.read(cx).model.as_ref())
-                    .and_then(|m| crate::reply::resolve_target(&m.items, &tether_id, reply));
-                crate::reply::ink_tether(&tether_id, reply, target, p, move |to, _, cx| {
-                    if let Some(thread) = &thread {
-                        thread.update(cx, |t, cx| t.jump_to(to, cx));
-                    }
-                })
-            });
             let shown = line(&message);
-            let reads = match &reply {
-                Some(reply) => format!(
-                    "{}: Replying to {} ({}): {shown}",
-                    tag(ways, can_steer),
-                    reply.speaker,
-                    reply.excerpt
-                ),
-                None => format!("{}: {shown}", tag(ways, can_steer)),
-            };
             let drag = DraggedQueued {
                 thread_id: thread_id.clone(),
                 id,
@@ -140,54 +141,152 @@ impl WorkspaceView {
             };
             let thread = thread_id.clone();
             let over = p.hover;
-            let bar = h_flex()
-                .id(SharedString::from(format!("queued-{ix}")))
-                .debug_selector(move || format!("queued-{ix}"))
-                .w_full()
-                .h(px(28.))
-                .gap(px(8.))
-                .items_center()
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(12.))
-                        .text_color(p.muted_foreground)
-                        .child(tag(ways, can_steer)),
-                )
-                .child(
-                    div()
-                        .id("words")
-                        .reads(reads)
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(shown),
-                )
-                .when(can_send, |d| d.child(send))
-                .child(edit)
-                .child(remove)
-                // One dragged onto another takes its place in line.
-                .when(count > 1, |d| {
-                    d.on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
-                        .drag_over::<DraggedQueued>(move |d, _, _, _| d.bg(over))
-                        .on_drop(cx.listener(move |this, dragged: &DraggedQueued, _, cx| {
-                            if dragged.thread_id == thread {
-                                let from = dragged.id;
-                                this.store
-                                    .update(cx, |s, cx| s.move_queued(&thread, from, id, cx));
-                            }
-                        }))
+            let tag_label = tag(ways, can_steer);
+            if let Some(reply) = reply {
+                let body_text = crate::reply::strip_prompt_prefix(&said, &reply);
+                let tether_id = loft_protocol::ItemId(format!("queued-{id}"));
+                let thread_entity = self.store.read(cx).threads.get(thread_id).cloned();
+                let (cwd, target) = thread_entity
+                    .as_ref()
+                    .and_then(|t| t.read(cx).model.as_ref())
+                    .map(|m| {
+                        (
+                            m.thread.cwd.clone(),
+                            crate::reply::resolve_target(&m.items, &tether_id, &reply),
+                        )
+                    })
+                    .unwrap_or_default();
+                let tether =
+                    crate::reply::ink_tether(&tether_id, &reply, target, p, move |to, _, cx| {
+                        if let Some(thread) = &thread_entity {
+                            thread.update(cx, |t, cx| t.jump_to(to, cx));
+                        }
+                    });
+                let spoken = reply_spoken(
+                    tag_label,
+                    &reply,
+                    body_text,
+                    threads.len(),
+                    message.attachments.len(),
+                );
+                let mut meta = tag_label.to_owned();
+                append_counts(&mut meta, 0, message.attachments.len());
+                let bubble = (!body_text.is_empty()).then(|| {
+                    let body_view = crate::items::reply_text_view(
+                        crate::text::markdown(
+                            SharedString::from(format!("queued-reply-md-{id}")),
+                            crate::items::plain_markdown(body_text),
+                        )
+                        .selectable(true),
+                        cwd,
+                        Some(thread_id.clone()),
+                        p,
+                    );
+                    let card = div()
+                        .id(SharedString::from(format!("queued-reply-body-{ix}")))
+                        .relative()
+                        .max_w(gpui_kit::relative(0.88))
+                        .px_4()
+                        .py(px(9.))
+                        .rounded(px(18.))
+                        .bg(p.bubble)
+                        .text_color(p.foreground)
+                        .reads(spoken.clone())
+                        .child(body_view);
+                    #[cfg(all(test, feature = "test-support"))]
+                    let card = card.debug_selector(move || format!("queued-reply-body-{ix}"));
+                    card
                 });
-            match tether {
-                Some(tether) => v_flex()
+                let meta_el = div()
+                    .id(SharedString::from(format!("queued-meta-{ix}")))
+                    .flex_none()
+                    .text_size(px(12.))
+                    .text_color(p.muted_foreground)
+                    .when(body_text.is_empty(), |d| d.reads(spoken.clone()))
+                    .child(meta);
+                let controls = h_flex()
                     .w_full()
-                    .pt(px(2.))
-                    .child(h_flex().w_full().justify_end().child(tether))
-                    .child(bar)
-                    .into_any_element(),
-                None => bar.into_any_element(),
+                    .gap(px(8.))
+                    .items_center()
+                    .justify_end()
+                    .child(meta_el)
+                    .when(can_send, |d| d.child(send))
+                    .child(edit)
+                    .child(remove);
+                v_flex()
+                    .id(SharedString::from(format!("queued-{ix}")))
+                    .debug_selector(move || format!("queued-{ix}"))
+                    .w_full()
+                    .items_end()
+                    .gap_0p5()
+                    .py(px(4.))
+                    .when(!threads.is_empty(), |d| {
+                        d.child(
+                            h_flex()
+                                .max_w(gpui_kit::relative(0.88))
+                                .gap(px(6.))
+                                .justify_end()
+                                .flex_wrap()
+                                .children(threads.iter().map(|t| crate::thread_ref::chip(t, p))),
+                        )
+                    })
+                    .child(tether)
+                    .children(bubble)
+                    .child(controls)
+                    .when(count > 1, |d| {
+                        d.on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
+                            .drag_over::<DraggedQueued>(move |d, _, _, _| d.bg(over))
+                            .on_drop(cx.listener(move |this, dragged: &DraggedQueued, _, cx| {
+                                if dragged.thread_id == thread {
+                                    let from = dragged.id;
+                                    this.store
+                                        .update(cx, |s, cx| s.move_queued(&thread, from, id, cx));
+                                }
+                            }))
+                    })
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .id(SharedString::from(format!("queued-{ix}")))
+                    .debug_selector(move || format!("queued-{ix}"))
+                    .w_full()
+                    .h(px(28.))
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(p.muted_foreground)
+                            .child(tag_label),
+                    )
+                    .child(
+                        div()
+                            .id("words")
+                            .reads(format!("{tag_label}: {shown}"))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(shown),
+                    )
+                    .when(can_send, |d| d.child(send))
+                    .child(edit)
+                    .child(remove)
+                    // One dragged onto another takes its place in line.
+                    .when(count > 1, |d| {
+                        d.on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
+                            .drag_over::<DraggedQueued>(move |d, _, _, _| d.bg(over))
+                            .on_drop(cx.listener(move |this, dragged: &DraggedQueued, _, cx| {
+                                if dragged.thread_id == thread {
+                                    let from = dragged.id;
+                                    this.store
+                                        .update(cx, |s, cx| s.move_queued(&thread, from, id, cx));
+                                }
+                            }))
+                    })
+                    .into_any_element()
             }
         });
         let rows: Vec<_> = rows.collect();
@@ -395,5 +494,13 @@ mod tests {
         .unwrap();
         assert!(reply_msg.is_persons() && reply_msg.is_the_persons());
         assert_eq!(line(&reply_msg), "Yes publish beta");
+
+        // Spoken accessibility text preserves full multiline body without single-line truncation.
+        let reply = crate::reply::ReplyRef::from_message_from(reply_msg.from.as_ref()).unwrap();
+        let long_body = format!("{}\n\nSecond paragraph kept in full.", "word ".repeat(80));
+        let spoken = reply_spoken("Queued", &reply, &long_body, 0, 1);
+        assert!(spoken.starts_with("Queued: Replying to Antigravity (Cue mockups ready.): "));
+        assert!(spoken.contains("Second paragraph kept in full."));
+        assert!(spoken.ends_with("  · 1 file"));
     }
 }

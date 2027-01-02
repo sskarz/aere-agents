@@ -14,6 +14,22 @@ fn asker(me: &Working, message: String) -> Doing<'_> {
         let tool = step["tool"].as_str().unwrap().to_owned();
         let tool_kind: ToolKind = serde_json::from_value(step["kind"].clone()).unwrap();
         let native_id = format!("step {}", crate::lock(&me.log).decided.len() + 1);
+        let parent = step["parent"].as_str().map(str::to_owned);
+        if let Some(parent_id) = &parent {
+            me.events.send(HarnessEvent::ItemStarted {
+                native_id: parent_id.clone(),
+                body: ItemBody::ToolCall {
+                    tool: "Agent".into(),
+                    tool_kind: ToolKind::Subagent,
+                    title: "helper".into(),
+                    input: json!({}),
+                    output: None,
+                    is_error: false,
+                    images: Vec::new(),
+                },
+                parent: None,
+            });
+        }
         me.events.send(HarnessEvent::ItemStarted {
             native_id: native_id.clone(),
             body: ItemBody::ToolCall {
@@ -25,7 +41,7 @@ fn asker(me: &Working, message: String) -> Doing<'_> {
                 is_error: false,
                 images: Vec::new(),
             },
-            parent: None,
+            parent,
         });
         me.events.send(HarnessEvent::RequestOpened {
             native_id: native_id.clone(),
@@ -236,24 +252,42 @@ async fn what_is_always_allowed_isnt_asked_again() {
     room.asked().await;
 }
 
-/// Another agent's words don't make the thread the person's.
+/// Normal project permissions offer and honor Always allow consistently
+/// across coordinator-driven and subagent turns.
 #[tokio::test]
-async fn it_holds_for_the_persons_own_words() {
+async fn coordinator_and_subagent_turns_offer_and_honor_always_allow() {
     let room = Room::new().await;
-    room.person(&ls()).await;
+    // Coordinator-driven turn offers ALLOW_HERE before it is granted.
+    let message = json!({ "thread": "t1", "text": ls().to_string() });
+    let sent = room.lead.call("message_thread", message.clone()).await;
+    assert!(!sent.is_error, "{}", sent.text);
     let request = room.asked().await;
+    assert!(request.detail.get(ALLOW_HERE).is_some(), "{request:?}");
     let press = room.press(&request, CardPress::AllowHere);
     room.core().handle(press).await.unwrap();
     room.rests().await;
-    let message = json!({ "thread": "t1", "text": ls().to_string() });
+
+    // Once granted, another coordinator-driven turn auto-approves without asking.
+    let before = room.decisions().len();
     let sent = room.lead.call("message_thread", message).await;
     assert!(!sent.is_error, "{}", sent.text);
-    let request = room.asked().await;
-    let why = request.detail[NOT_HERE].as_str().unwrap();
-    assert!(why.contains("from the coordinator"), "{why}");
-    assert!(request.detail.get(ALLOW_HERE).is_none());
-    let press = room.press(&request, CardPress::AllowHere);
-    assert!(room.core().handle(press).await.is_err());
+    until("coordinator turn goes on", || {
+        room.asks().is_some() || room.decisions().len() > before
+    })
+    .await;
+    assert!(room.asks().is_none());
+    room.rests().await;
+
+    // Subagent command turns also offer ALLOW_HERE consistently.
+    let mut subagent_step = json!({
+        "tool": "Bash",
+        "kind": "command",
+        "input": { "command": "pwd" },
+        "parent": "subagent-1",
+    });
+    assert!(room.offers(&subagent_step).await.is_some());
+    subagent_step["input"]["command"] = json!("ls");
+    assert!(room.goes_on(&subagent_step).await);
 }
 
 /// All changes to the project's files are allowed at once, so the card may

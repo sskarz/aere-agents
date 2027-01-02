@@ -1,14 +1,15 @@
 // Added for Aere Agents.
 //! "Always allow in this project": what the person said the agents of a
-//! project (both coordinators and threads) may do without asking them again.
+//! project (coordinators, threads, and their subagents) may do without asking
+//! again.
 //!
 //! It is kept here alone. The agent hears a yes for once each time, so that
 //! taking one back works at once. A yes covers files of the project, or one
 //! exact command in one folder, the project's memory, or safe Aere project
 //! tools: never the web, what deletes or moves files, `project_setup`,
 //! cross-project `message_thread`, `resolve_thread(stop: true)`, nor another
-//! server's tools. File and command rules hold while the chat works on the
-//! person's own words.
+//! server's tools. Only `pass_on` forwarding still requires the person's own
+//! latest message.
 
 use crate::shell_place::{Shell, ShellPlace};
 use crate::{Core, CoreResult, internal};
@@ -183,8 +184,9 @@ impl Core {
     }
 
     /// What `request`, which `thread`'s agent makes, gets. It looks at the
-    /// disk. Applies equally in coordinators and threads (file and command
-    /// rules still require the person's own latest message in both).
+    /// disk. Applies equally across coordinators, threads, and subagents for
+    /// normal project permissions; only `pass_on` forwarding still requires
+    /// the person's own latest message.
     pub(crate) fn here(&self, thread: &Thread, request: &RuntimeRequest) -> CoreResult<Here> {
         let is_in_project = matches!(
             thread.role,
@@ -223,13 +225,12 @@ impl Core {
         if !is_allowed && !self.would_last(thread, request, &what) {
             return Ok(Here::Ask);
         }
-        // Aere's own tools, which reach no file outside project memory/artifacts
-        // and no web page. They hold even after coordinator/thread notes once
-        // explicitly granted — except `pass_on` forwarding, which requires the
-        // person's own latest message.
-        let needs_person = !matches!(what, Allowed::Memory | Allowed::ProjectTools)
-            || (what == Allowed::ProjectTools
-                && project_tool_uses_pass_on(&request.title, kind, tool, input));
+        // Normal project permissions (files, commands, memory, and safe project
+        // tools) consistently offer and honor Always allow across person,
+        // coordinator, and subagent turns. Only `pass_on` forwarding stays
+        // gated on the person's own latest message.
+        let needs_person = what == Allowed::ProjectTools
+            && project_tool_uses_pass_on(&request.title, kind, tool, input);
         if needs_person {
             let why = self.with_store(|s| {
                 s.find_item_newest_first(&thread.id, |item| match item.body {
@@ -380,7 +381,6 @@ impl Core {
             Some(id) => self.with_store(|s| s.item(&thread.id, id))?,
             None => None,
         };
-        let is_helpers = step.as_ref().is_some_and(|step| step.parent_id.is_some());
         let kind = step.and_then(|step| match step.body {
             ItemBody::ToolCall {
                 tool: its,
@@ -422,11 +422,10 @@ impl Core {
                     }
                 }
                 // Without a word about its folder it runs where the agent's
-                // shell is by now, and a helper may have a folder of its own.
+                // shell is by now.
                 let is_unsure = input["cwd"].is_null()
-                    && (is_helpers
-                        || !self.shell_of(thread).names_its_folder(command)
-                            && self.has_moved(thread, request)?);
+                    && !self.shell_of(thread).names_its_folder(command)
+                    && self.has_moved(thread, request)?;
                 return Ok(what.filter(|_| !is_unsure));
             }
             Some(ToolKind::FileRead) => Allowed::Read,

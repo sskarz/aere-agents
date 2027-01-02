@@ -236,15 +236,16 @@ pub(crate) fn allowed_decisions(req: &RuntimeRequest, is_incomplete: bool) -> Ve
         .collect()
 }
 
-/// Project-wide "Always allow in this project" rule offered by `req`, withheld
-/// whenever disclosure is incomplete, AllowOnce isn't offered, or the chat is
-/// on another machine.
+/// Project-scoped "Always allow in this project" rule offered by the host via
+/// `ALLOW_HERE`, including on remote threads. Withheld only for genuine safety
+/// guards: incomplete/truncated disclosure, requests that do not allow approval,
+/// web-only browser setup blocks, or requests with no durable rule scope (such
+/// as temporary single-tab lends or non-project requests).
 pub(crate) fn offered_allow_here(
     req: &RuntimeRequest,
     is_incomplete: bool,
 ) -> Option<loft_protocol::Allowed> {
     if is_incomplete
-        || req.thread_id.is_there().is_some()
         || !req.options.contains(&DecisionKind::AllowOnce)
         || !crate::browser_setup::may_answer(req, DecisionKind::AllowOnce)
     {
@@ -935,15 +936,20 @@ mod tests {
         let deny_only = make("t1", detail.clone(), vec![DecisionKind::Deny]);
         assert_eq!(offered_allow_here(&deny_only, false), None);
 
-        // Withheld for threads on another machine.
+        // Remote threads also offer project-scoped Always Allow when the host sends ALLOW_HERE,
+        // while still withholding it when disclosure is incomplete.
         let remote = make(
             loft_protocol::ThreadId::there("mini", "c").as_str(),
             detail,
             once_deny.clone(),
         );
-        assert_eq!(offered_allow_here(&remote, false), None);
+        assert_eq!(
+            offered_allow_here(&remote, false),
+            Some(loft_protocol::Allowed::ProjectTools)
+        );
+        assert_eq!(offered_allow_here(&remote, true), None);
 
-        // Absent ALLOW_HERE yields None.
+        // Requests without durable ALLOW_HERE metadata (e.g., temporary lends) stay Allow-Once.
         let plain_req = make("t1", json!({"tool": "Bash", "input": {}}), once_deny);
         assert_eq!(offered_allow_here(&plain_req, false), None);
     }
