@@ -23,6 +23,7 @@ arrayvec = { version = "0.7", default-features = false, features = ["std"] }
 base64 = { version = "0.23" }
 block-buffer = { version = "0.12", default-features = false, features = ["zeroize"] }
 brotli = { version = "8" }
+brotli-decompressor = { version = "5" }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd", "derive", "extern_crate_alloc", "min_const_generics", "wasm_simd"] }
 byteorder = { version = "1" }
 chacha20 = { version = "0.10", default-features = false, features = ["rng", "xchacha", "zeroize"] }

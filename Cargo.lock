@@ -12480,6 +12480,7 @@ dependencies = [
  "block-buffer 0.12.1",
  "block2 0.6.2",
  "brotli",
+ "brotli-decompressor",
  "bytemuck",
  "byteorder",
  "chacha20",
