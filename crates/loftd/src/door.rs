@@ -42,8 +42,60 @@ const NAMES_PAUSE: Duration = Duration::from_secs(1);
 /// Between two tellings of what is on the other machines.
 const MACHINES_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// The door, or why there is none, for the person.
-pub(crate) type Doorway = Result<Arc<Door>, Arc<str>>;
+/// The door, or why there is none, for the person. Populated asynchronously
+/// after the local socket starts accepting so daemon readiness never waits on
+/// `scutil` or door initialization.
+#[derive(Clone)]
+pub(crate) struct Doorway {
+    inner: Arc<std::sync::OnceLock<Result<Arc<Door>, Arc<str>>>>,
+    ready: tokio::sync::watch::Receiver<bool>,
+}
+
+/// One-shot writer half for [`Doorway`].
+pub(crate) struct DoorwaySlot {
+    inner: Arc<std::sync::OnceLock<Result<Arc<Door>, Arc<str>>>>,
+    ready: tokio::sync::watch::Sender<bool>,
+}
+
+pub(crate) fn pending() -> (Doorway, DoorwaySlot) {
+    let inner = Arc::new(std::sync::OnceLock::new());
+    let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
+    (
+        Doorway {
+            inner: inner.clone(),
+            ready: ready_rx,
+        },
+        DoorwaySlot {
+            inner,
+            ready: ready_tx,
+        },
+    )
+}
+
+impl DoorwaySlot {
+    pub(crate) fn resolve(self, value: Result<Arc<Door>, Arc<str>>) {
+        let _ = self.inner.set(value);
+        let _ = self.ready.send(true);
+    }
+}
+
+impl Doorway {
+    pub(crate) fn get(&self) -> Option<&Result<Arc<Door>, Arc<str>>> {
+        self.inner.get()
+    }
+
+    pub(crate) async fn wait(&self) -> Result<Arc<Door>, Arc<str>> {
+        if let Some(value) = self.inner.get() {
+            return value.clone();
+        }
+        let mut rx = self.ready.clone();
+        let _ = rx.wait_for(|done| *done).await;
+        self.inner
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Err("Other machines can\u{2019}t come in here.".into()))
+    }
+}
 
 /// What differs in a test.
 pub struct DoorOptions {
@@ -75,7 +127,11 @@ impl DoorOptions {
 }
 
 /// It opens no port yet: that waits for the person.
-pub(crate) async fn open(options: Option<DoorOptions>, paths: &Paths, core: &Arc<Core>) -> Doorway {
+pub(crate) async fn open(
+    options: Option<DoorOptions>,
+    paths: &Paths,
+    core: &Arc<Core>,
+) -> Result<Arc<Door>, Arc<str>> {
     let Some(options) = options else {
         return Err("Other machines can\u{2019}t come in here.".into());
     };
@@ -146,9 +202,13 @@ pub(crate) async fn open(options: Option<DoorOptions>, paths: &Paths, core: &Arc
 
 /// For the app's requests about it.
 pub(crate) fn of(hub: &Hub) -> Result<&Door, ErrorBody> {
-    match &hub.door {
-        Ok(door) => Ok(door),
-        Err(why) => Err(ErrorBody::new(ErrorCode::Unsupported, &**why)),
+    match hub.door.get() {
+        Some(Ok(door)) => Ok(door),
+        Some(Err(why)) => Err(ErrorBody::new(ErrorCode::Unsupported, &**why)),
+        None => Err(ErrorBody::new(
+            ErrorCode::Conflict,
+            "Other machines are still starting up.",
+        )),
     }
 }
 
@@ -171,7 +231,7 @@ pub(crate) async fn forward(
         let sent = out.send(ServerMsg::Snapshot { sub_id, snapshot });
         sent.await.is_ok()
     };
-    let door = match door {
+    let door = match door.wait().await {
         Ok(door) => door,
         Err(why) => {
             send(DoorStatus {
@@ -204,7 +264,7 @@ pub(crate) async fn forward(
 
 /// Only what is asked and whether any may come in, at once and whenever that changes. It holds nothing open.
 pub(crate) async fn forward_asks(door: Doorway, sub_id: u64, out: Outbox) {
-    let Ok(door) = door else {
+    let Ok(door) = door.wait().await else {
         // (Why there is none, its page says.)
         let status = DoorStatus::default();
         let snapshot = Snapshot::Door { status };
@@ -264,6 +324,7 @@ fn only_who(device: &DoorDevice) -> DoorDevice {
 /// The machines that this one opens, with what is on them, now and whenever
 /// that changes.
 pub(crate) async fn forward_machines(door: Doorway, sub_id: u64, out: Outbox) {
+    let door = door.wait().await;
     let (here, here_kind) = door
         .as_ref()
         .map(|door| door.here().clone())
@@ -294,6 +355,7 @@ pub(crate) async fn forward_machines(door: Doorway, sub_id: u64, out: Outbox) {
 
 /// A chat of one of them, as any thread is followed.
 pub(crate) async fn forward_chat(door: Doorway, id: ThreadId, sub_id: u64, out: Outbox) {
+    let door = door.wait().await;
     let there = match (&door, id.is_there()) {
         (Ok(door), Some((machine, chat))) => door.chat(machine, chat).await,
         _ => None,
@@ -328,7 +390,7 @@ pub(crate) async fn forward_chat(door: Doorway, id: ThreadId, sub_id: u64, out: 
 
 /// A terminal of one of them, for one window. `None`: there is no door.
 pub(crate) async fn terminal_there(door: &Doorway, look: TerminalLook) -> Option<TerminalThere> {
-    door.as_ref().ok()?.terminal(look).await
+    door.wait().await.ok()?.terminal(look).await
 }
 
 pub(crate) async fn forward_terminal(there: Option<TerminalThere>, sub_id: u64, out: Outbox) {

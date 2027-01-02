@@ -156,6 +156,20 @@ impl WhoPays {
             model.pay = said.and_then(|said| said.get(&model.id)?.clone());
         }
     }
+
+    /// Restore disk-cached per-model pay tags on a warm boot so `ask_who_pays`
+    /// does not spawn a fresh CLI immediately after a cached `list_models`.
+    pub(crate) fn restore_cached(
+        &self,
+        harness: &HarnessId,
+        models: &[ModelInfo],
+        by_model: HashMap<String, Option<Pay>>,
+    ) {
+        let mut known = lock(&self.0);
+        let agent = known.agents.entry(harness.clone()).or_default();
+        agent.by_model = by_model;
+        agent.asked = Some((Instant::now(), groups(models)));
+    }
 }
 
 /// Whose models these are.
@@ -333,6 +347,7 @@ impl Core {
             loop {
                 // It isn't started twice at a time, here or for its limits.
                 let turn = core.plan_use.start(&harness).await;
+                let permit = core.cli_probes.acquire().await;
                 let asks_plan = core.plan_use.is_wanted(&harness);
                 let began = Instant::now();
                 let before = core.who_pays.changed(&harness);
@@ -363,7 +378,7 @@ impl Core {
                 };
                 core.put_pays(&harness, said, before);
                 if let Some(more) = more {
-                    core.ask_plan_too(&harness, more, asks_plan, began, turn)
+                    core.ask_plan_too(&harness, more, asks_plan, began, (turn, permit))
                         .await;
                 }
                 if core.asked(&harness) {
@@ -434,32 +449,40 @@ impl Core {
             let said = said.map(|m| (m.id, m.pay.map(|pay| self.with_source(harness, pay))));
             said.collect::<Vec<_>>()
         });
-        let changed = {
+        let (changed, persisted) = {
             let mut all = lock(&self.models);
-            {
+            let persisted = {
                 let mut known = lock(&self.who_pays.0);
                 let agent = known.agents.entry(harness.clone()).or_default();
                 if agent.changed != asked_at {
                     return;
                 }
                 match said {
-                    Some(said) => agent.by_model.extend(said),
+                    Some(said) => {
+                        agent.by_model.extend(said);
+                        Some(agent.by_model.clone())
+                    }
                     None => {
                         agent.by_model.clear();
                         if let Some((at, _)) = &mut agent.asked {
                             let sooner = FRESH_FOR - SILENT_FOR;
                             *at = at.checked_sub(sooner).unwrap_or(*at);
                         }
+                        None
                     }
                 }
-            }
+            };
             let models = all.get_mut(harness.as_str());
-            models.is_some_and(|models| {
+            let changed = models.is_some_and(|models| {
                 let before = models.clone();
                 self.who_pays.say(harness, models);
                 look_different(&before, models)
-            })
+            });
+            (changed, persisted)
         };
+        if let Some(by_model) = persisted {
+            self.cli_probes.put_pays(harness, &by_model);
+        }
         if changed {
             self.models_changed(harness);
         }

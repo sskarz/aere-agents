@@ -4,13 +4,35 @@
 
 use loft_harness::process::{SIGKILL, SIGTERM, signal_group};
 use loft_store::Store;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
+#[cfg(all(test, unix))]
 pub(crate) fn reap_orphans(store: &Store) {
     let Ok(procs) = store.processes() else { return };
+    if procs.is_empty() {
+        return;
+    }
+    reap_entries(store, procs);
+}
+
+/// Reap a pre-read list of recorded processes in the background so daemon
+/// startup never blocks socket bind on `ps` or `SIGTERM` grace waits.
+pub(crate) fn reap_list(db_path: PathBuf, procs: Vec<(u32, String, i64)>) {
+    if procs.is_empty() {
+        return;
+    }
+    let Ok(store) = Store::open(&db_path) else {
+        return;
+    };
+    reap_entries(&store, procs);
+}
+
+fn reap_entries(store: &Store, procs: Vec<(u32, String, i64)>) {
     for (pid, kind, recorded_ms) in procs {
-        let started = started_ms(pid);
+        let info = inspect_process(pid);
+        let started = info.as_ref().map(|p| p.started_ms);
         let is_later = started.is_some_and(|at| at > recorded_ms + SLACK_MS);
         // A setup can be any program, so only its beginning tells it from
         // another: it was recorded right then. (Not so if the clock was
@@ -22,11 +44,14 @@ pub(crate) fn reap_orphans(store: &Store) {
             // pid went to another program since, maybe the user's own
             // `claude` in a terminal.
             tracing::info!(pid, %kind, "recorded pid is another process now; leaving it");
-        } else if owned_by_live_daemon(pid) {
+        } else if info.as_ref().is_some_and(|p| owned_by_live_daemon(p.ppid)) {
             // Another daemon's (a second home on a copy of this database,
             // say): its agents are alive and well, not ours to end.
             tracing::info!(pid, %kind, "recorded agent belongs to a live daemon; leaving it");
-        } else if process_matches(pid, &kind) {
+        } else if info
+            .as_ref()
+            .is_some_and(|p| matches_command(&p.command, &kind))
+        {
             tracing::warn!(pid, %kind, "reaping orphaned agent process group");
             signal_group(pid, SIGTERM);
             std::thread::sleep(Duration::from_millis(500));
@@ -41,17 +66,34 @@ pub(crate) fn reap_orphans(store: &Store) {
 /// For `ps`'s whole seconds.
 const SLACK_MS: i64 = 5_000;
 
-/// When `pid`'s process started, by the clock as it is now. One that did so
-/// after it was recorded isn't the one that was, which was already running.
-fn started_ms(pid: u32) -> Option<i64> {
+struct ProcessInfo {
+    started_ms: i64,
+    ppid: u32,
+    command: String,
+}
+
+/// Read `etime`, `ppid`, and `command` for `pid` in a single `ps` invocation.
+fn inspect_process(pid: u32) -> Option<ProcessInfo> {
     let out = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "etime="])
+        .args(["-p", &pid.to_string(), "-o", "etime=,ppid=,command="])
         .output()
         .ok()
         .filter(|o| o.status.success())?;
-    let elapsed = elapsed_secs(String::from_utf8_lossy(&out.stdout).trim())?;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    Some(now.ok()?.as_millis() as i64 - elapsed * 1000)
+    let line = String::from_utf8_lossy(&out.stdout);
+    let line = line.trim();
+    let (etime, rest) = line.split_once(char::is_whitespace)?;
+    let rest = rest.trim_start();
+    let (ppid, cmd) = rest.split_once(char::is_whitespace)?;
+    let elapsed = elapsed_secs(etime)?;
+    let ppid = ppid.parse::<u32>().ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(ProcessInfo {
+        started_ms: now.as_millis() as i64 - elapsed * 1000,
+        ppid,
+        command: cmd.trim_start().to_owned(),
+    })
 }
 
 /// `ps`'s elapsed time, `[[dd-]hh:]mm:ss`, in seconds.
@@ -67,23 +109,18 @@ fn elapsed_secs(text: &str) -> Option<i64> {
     Some(days * 86_400 + secs)
 }
 
-/// Whether `pid`'s parent is a running aere-agentsd. A real orphan's daemon
+/// Whether `ppid` is a running aere-agentsd. A real orphan's daemon
 /// is gone, so it hangs off launchd/init (or a subreaper) instead.
-fn owned_by_live_daemon(pid: u32) -> bool {
-    let field = |pid: u32, what: &str| {
-        Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", what])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-    };
-    let Some(ppid) = field(pid, "ppid=").and_then(|p| p.parse::<u32>().ok()) else {
+fn owned_by_live_daemon(ppid: u32) -> bool {
+    if ppid <= 1 || ppid == std::process::id() {
         return false;
-    };
-    ppid > 1
-        && ppid != std::process::id()
-        && field(ppid, "command=").is_some_and(|c| c.contains("aere-agentsd"))
+    }
+    Command::new("ps")
+        .args(["-p", &ppid.to_string(), "-o", "command="])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("aere-agentsd"))
 }
 
 /// Alive *and* still the same kind of program (guards against PID reuse).

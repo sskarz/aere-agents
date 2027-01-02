@@ -243,7 +243,9 @@ async fn run(paths: Paths) -> Result<()> {
         Arc::new(loft_harness_acp::AcpHarness::copilot()),
         Arc::new(loft_harness::fake::FakeHarness),
     ];
-    if let Ok(cfg) = loft_config::Config::load(&paths) {
+    if paths.config_file().is_file()
+        && let Ok(cfg) = loft_config::Config::load(&paths)
+    {
         for custom in cfg.harness.acp {
             let id = custom.id.trim().to_owned();
             let cmd = custom.command.trim().to_owned();
