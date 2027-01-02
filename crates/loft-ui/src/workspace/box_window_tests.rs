@@ -423,6 +423,48 @@ fn the_waiting_messages_have_their_buttons(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn queued_reply_renders_ink_tether_and_restores_quote_bar_on_edit(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let live_reply = json!({
+        "id": 10,
+        "queued_at_ms": 0,
+        "text": "Replying to Antigravity:\n> Cue mockups ready.\n\nYes publish beta",
+        "from": {
+            "who": "reply",
+            "target": "chat-0",
+            "speaker": "Antigravity",
+            "excerpt": "Cue mockups ready.",
+        },
+    });
+    app.works("claude", vec![live_reply]);
+    assert!(app.is_shown("queued-0"));
+    assert!(app.is_shown("reply ink tether"));
+    assert!(!app.is_shown("reply ink tether trimmed"));
+
+    // Editing a queued reply restores the docked quote bar and clean reply body (not raw header).
+    app.clicks("queued-edit-0");
+    assert_eq!(app.asked(), [TookOut(10)]);
+    assert_eq!(app.holds(), "Yes publish beta");
+    assert!(app.is_shown("reply quote bar"));
+
+    // A queued reply whose target was trimmed renders in the muted trimmed tether state.
+    let trimmed_reply = json!({
+        "id": 11,
+        "queued_at_ms": 0,
+        "text": "Replying to Antigravity:\n> Gone.\n\nStill queued",
+        "from": {
+            "who": "reply",
+            "target": "missing-target",
+            "speaker": "Antigravity",
+            "excerpt": "Gone.",
+        },
+    });
+    app.has_waiting(vec![trimmed_reply]);
+    assert!(app.is_shown("queued-0"));
+    assert!(app.is_shown("reply ink tether trimmed"));
+}
+
+#[gpui::test]
 fn a_waiting_message_is_dragged_to_its_place(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.works("claude", waiting(&["one", "two", "three"]));

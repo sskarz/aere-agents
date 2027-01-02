@@ -917,7 +917,7 @@ impl QueuedMessage {
     /// The person wrote it. One without a sender may still go on with an
     /// agent's work.
     pub fn is_persons(&self) -> bool {
-        self.from.is_none() && self.most.is_none()
+        matches!(&self.from, None | Some(MessageFrom::Reply { .. })) && self.most.is_none()
     }
 
     /// The person wrote it, answered with it or passed it on: it is theirs
@@ -925,7 +925,11 @@ impl QueuedMessage {
     pub fn is_the_persons(&self) -> bool {
         let theirs = matches!(
             &self.from,
-            None | Some(MessageFrom::Answer { .. } | MessageFrom::Forwarded { note: None, .. })
+            None | Some(
+                MessageFrom::Answer { .. }
+                    | MessageFrom::Forwarded { note: None, .. }
+                    | MessageFrom::Reply { .. }
+            )
         );
         theirs && self.most.is_none()
     }

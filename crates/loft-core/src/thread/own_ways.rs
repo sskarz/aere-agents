@@ -292,8 +292,9 @@ impl ThreadActor {
     /// The message at `index`, and with it those the person wrote after it, where the agent takes them as one.
     pub(super) fn send_with_the_next(&mut self, index: usize, lifts: bool) -> CoreResult<Response> {
         let together = self.ways().is_some_and(|ways| ways.goes_together);
-        // A command is one only by itself.
-        let joins = |m: &QueuedMessage| m.is_persons() && !m.text.starts_with('/');
+        // A command or a reply with typed provenance is sent on its own turn.
+        let joins =
+            |m: &QueuedMessage| m.is_persons() && m.from.is_none() && !m.text.starts_with('/');
         if !together || !joins(&self.queue[index]) {
             return self.send_from_queue(index, lifts);
         }

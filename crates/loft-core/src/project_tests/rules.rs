@@ -1709,6 +1709,103 @@ async fn a_muted_project_calls_nobody() {
     assert_eq!(called.await.expect("a notice"), Some(last));
 }
 
+/// `notify_person` sends directly without opening an approval card, while keeping
+/// project mute, per-chat 15 s cooldown, and the 10/hour burst guard.
+#[tokio::test]
+async fn notify_person_sends_directly_with_mute_cooldown_and_hourly_guard() {
+    let lead = Lead::new(rest).await;
+    let mut notices = lead.core().subscribe();
+    let res = lead
+        .call(
+            "notify_person",
+            json!({ "message": "Beta ready", "title": "Release" }),
+        )
+        .await;
+    assert!(!res.is_error, "{}", res.text);
+    assert_eq!(res.text, "Notification sent on this Mac.");
+    let (_, _, _, requests) = thread_snapshot(lead.core(), &lead.chat);
+    assert!(
+        requests.is_empty(),
+        "notify_person must not open a permission request: {requests:?}"
+    );
+    let shown = tokio::time::timeout(HUNG, async {
+        loop {
+            if let crate::BusMsg::Event(event) = notices.recv().await.unwrap()
+                && let Event::NoticeShown {
+                    project_id,
+                    thread_id,
+                    title,
+                    body,
+                    ..
+                } = &event.event
+            {
+                return (
+                    project_id.clone(),
+                    thread_id.clone(),
+                    title.clone(),
+                    body.clone(),
+                );
+            }
+        }
+    })
+    .await
+    .expect("direct NoticeShown");
+    assert_eq!(
+        shown,
+        (
+            lead.project.clone(),
+            Some(lead.chat.clone()),
+            "Release".to_owned(),
+            "Beta ready".to_owned(),
+        )
+    );
+
+    // Immediate second call hits the 15 s per-chat cooldown.
+    let cool = lead
+        .call("notify_person", json!({ "message": "Too soon" }))
+        .await;
+    assert!(cool.is_error, "{}", cool.text);
+    assert!(cool.text.contains("Wait "), "{}", cool.text);
+
+    // Muted project suppresses notifications before rate-limit recording.
+    lead.core()
+        .handle(Request::MuteProject {
+            project_id: lead.project.clone(),
+            is_muted: true,
+        })
+        .await
+        .unwrap();
+    let muted = lead
+        .call("notify_person", json!({ "message": "Quiet" }))
+        .await;
+    assert!(!muted.is_error, "{}", muted.text);
+    assert!(muted.text.contains("muted"), "{}", muted.text);
+
+    // Unmute and fill 10 timestamps from >15 s ago (inside the 1-hour window)
+    // to verify the hourly burst guard.
+    lead.core()
+        .handle(Request::MuteProject {
+            project_id: lead.project.clone(),
+            is_muted: false,
+        })
+        .await
+        .unwrap();
+    let now = crate::now_ms();
+    crate::lock(&lead.core().notify_times).insert(
+        lead.chat.as_str().to_owned(),
+        (0..10).map(|i| now - 20_000 - i * 1_000).collect(),
+    );
+    let burst = lead
+        .call("notify_person", json!({ "message": "Eleventh" }))
+        .await;
+    assert!(burst.is_error, "{}", burst.text);
+    assert!(
+        burst.text.contains("10 notifications per hour"),
+        "{}",
+        burst.text
+    );
+}
+
 /// What it wrote but nobody committed is said once, before it is put away.
 #[tokio::test]
 async fn a_thread_with_uncommitted_work_isnt_done_yet() {

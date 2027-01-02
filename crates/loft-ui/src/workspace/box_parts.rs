@@ -33,10 +33,16 @@ fn tag(ways: Option<Style>, can_steer: bool) -> &'static str {
     }
 }
 
-/// "fix the login  · 2 files".
+/// "fix the login  · 2 files". Strips verified `MessageFrom::Reply` prompt headers so
+/// queued replies show only the user's words beside their ink tether.
 fn line(message: &QueuedMessage) -> String {
     let (said, threads) = crate::thread_ref::split(&message.text);
-    let mut line = crate::command_text::line(&said, MOST_SHOWN);
+    let reply = crate::reply::ReplyRef::from_message_from(message.from.as_ref());
+    let body = match &reply {
+        Some(reply) => crate::reply::strip_prompt_prefix(&said, reply),
+        None => &said,
+    };
+    let mut line = crate::command_text::line(body, MOST_SHOWN);
     let counts = [
         ("thread", threads.len()),
         ("file", message.attachments.len()),
@@ -103,7 +109,30 @@ impl WorkspaceView {
             let remove = link("drop", "×", "Remove this queued message").on_click(cx.listener(
                 move |this, _, _, cx| this.store.update(cx, |s, cx| s.dequeue(&thread, id, cx)),
             ));
+            let reply = crate::reply::ReplyRef::from_message_from(message.from.as_ref());
+            let tether = reply.as_ref().map(|reply| {
+                let tether_id = loft_protocol::ItemId(format!("queued-{id}"));
+                let thread = self.store.read(cx).threads.get(thread_id).cloned();
+                let target = thread
+                    .as_ref()
+                    .and_then(|t| t.read(cx).model.as_ref())
+                    .and_then(|m| crate::reply::resolve_target(&m.items, &tether_id, reply));
+                crate::reply::ink_tether(&tether_id, reply, target, p, move |to, _, cx| {
+                    if let Some(thread) = &thread {
+                        thread.update(cx, |t, cx| t.jump_to(to, cx));
+                    }
+                })
+            });
             let shown = line(&message);
+            let reads = match &reply {
+                Some(reply) => format!(
+                    "{}: Replying to {} ({}): {shown}",
+                    tag(ways, can_steer),
+                    reply.speaker,
+                    reply.excerpt
+                ),
+                None => format!("{}: {shown}", tag(ways, can_steer)),
+            };
             let drag = DraggedQueued {
                 thread_id: thread_id.clone(),
                 id,
@@ -111,9 +140,10 @@ impl WorkspaceView {
             };
             let thread = thread_id.clone();
             let over = p.hover;
-            h_flex()
+            let bar = h_flex()
                 .id(SharedString::from(format!("queued-{ix}")))
                 .debug_selector(move || format!("queued-{ix}"))
+                .w_full()
                 .h(px(28.))
                 .gap(px(8.))
                 .items_center()
@@ -127,7 +157,7 @@ impl WorkspaceView {
                 .child(
                     div()
                         .id("words")
-                        .reads(format!("{}: {shown}", tag(ways, can_steer)))
+                        .reads(reads)
                         .flex_1()
                         .min_w_0()
                         .truncate()
@@ -149,7 +179,16 @@ impl WorkspaceView {
                                     .update(cx, |s, cx| s.move_queued(&thread, from, id, cx));
                             }
                         }))
-                })
+                });
+            match tether {
+                Some(tether) => v_flex()
+                    .w_full()
+                    .pt(px(2.))
+                    .child(h_flex().w_full().justify_end().child(tether))
+                    .child(bar)
+                    .into_any_element(),
+                None => bar.into_any_element(),
+            }
         });
         let rows: Vec<_> = rows.collect();
         Some(
@@ -334,5 +373,27 @@ mod tests {
         assert_eq!(line(&message("fix\nthe login", 0)), "fix the login");
         assert_eq!(line(&message("see", 1)), "see  · 1 file");
         assert_eq!(line(&message("see", 2)), "see  · 2 files");
+
+        // Verified reply provenance strips the prompt header; plain text without it stays literal.
+        let raw = "Replying to Antigravity:\n> Cue mockups ready.\n\nYes publish beta";
+        let plain_msg = message(raw, 0);
+        assert_eq!(
+            line(&plain_msg),
+            "Replying to Antigravity: > Cue mockups ready. Yes publish beta"
+        );
+        let reply_msg: QueuedMessage = serde_json::from_value(serde_json::json!({
+            "id": 2,
+            "queued_at_ms": 0,
+            "text": raw,
+            "from": {
+                "who": "reply",
+                "target": "m1",
+                "speaker": "Antigravity",
+                "excerpt": "Cue mockups ready.",
+            },
+        }))
+        .unwrap();
+        assert!(reply_msg.is_persons() && reply_msg.is_the_persons());
+        assert_eq!(line(&reply_msg), "Yes publish beta");
     }
 }

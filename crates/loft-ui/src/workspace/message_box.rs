@@ -878,12 +878,31 @@ impl WorkspaceView {
         let Some(thread) = self.store.read(cx).threads.get(thread_id).cloned() else {
             return;
         };
-        // Threads they carried as context come back as chips.
-        let (texts, threads): (Vec<_>, Vec<_>) = (messages.iter())
-            .map(|m| crate::thread_ref::split(&m.text))
-            .unzip();
+        // Threads they carried as context come back as chips, and a queued
+        // reply restores its docked quote bar instead of raw header text.
+        let mut texts = Vec::with_capacity(messages.len());
+        let mut threads = Vec::new();
+        for m in &messages {
+            let (said, refs) = crate::thread_ref::split(&m.text);
+            threads.extend(refs);
+            let text = match crate::reply::ReplyRef::from_message_from(m.from.as_ref()) {
+                Some(reply) => match self.replying_to.get(thread_id) {
+                    None => {
+                        let stripped = crate::reply::strip_prompt_prefix(&said, &reply).to_owned();
+                        self.replying_to.insert(thread_id.clone(), reply);
+                        stripped
+                    }
+                    Some(existing) if existing == &reply => {
+                        crate::reply::strip_prompt_prefix(&said, &reply).to_owned()
+                    }
+                    Some(_) => said,
+                },
+                None => said,
+            };
+            texts.push(text);
+        }
         let chips = self.pasted.entry(thread_id.clone()).or_default();
-        for thread in threads.into_iter().flatten() {
+        for thread in threads {
             let line = thread.to_text();
             if !chips.contains(&line) {
                 chips.push(line);

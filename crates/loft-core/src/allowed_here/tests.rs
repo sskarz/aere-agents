@@ -107,6 +107,18 @@ fn safe_project_tools_and_antigravity_envelopes() {
         "mcp__agentloft__resolve_thread",
         &json!({ "thread": "t2", "stop": false })
     ));
+    assert!(is_safe_project_tool(
+        "notify_person",
+        Some(ToolKind::Mcp),
+        "mcp__agentloft__notify_person",
+        &json!({ "message": "Ready" })
+    ));
+    assert!(is_safe_project_tool(
+        "MCP Tool notify_person",
+        Some(ToolKind::Command),
+        "execute",
+        &json!({ "ServerName": "agentloft", "ToolName": "notify_person", "Arguments": { "message": "Ready" } })
+    ));
     // Blocked: project_setup, cross-project message_thread (even null/empty),
     // resolve_thread(stop: true), non-object args, external MCP servers.
     assert!(!is_safe_project_tool(

@@ -37,7 +37,7 @@ const READ_ONLY_PROJECT_TOOLS: [&str; 6] = [
 
 /// Safe mutating or agent-spawning Aere project tools (never auto-approved in
 /// `PermissionMode::ReadOnly`).
-const MUTATING_PROJECT_TOOLS: [&str; 10] = [
+const MUTATING_PROJECT_TOOLS: [&str; 11] = [
     "start_thread",
     "message_thread",
     "propose_threads",
@@ -45,6 +45,7 @@ const MUTATING_PROJECT_TOOLS: [&str; 10] = [
     "ask_coordinator",
     "report",
     "ask_person",
+    "notify_person",
     "create_artifact",
     "update_artifact",
     "edit_artifact",
