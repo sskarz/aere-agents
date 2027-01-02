@@ -191,8 +191,10 @@ fn loop_frame_key_quantizes_and_distinguishes_poses() {
 #[test]
 fn transition_cadence_caps_automatic_frames_at_30hz() {
     assert!((FRAME - 1. / 30.).abs() < 1e-9);
-    assert!(INTERACTIVE_FRAME < FRAME);
-    assert!(FRAME < LOOP);
+    const {
+        assert!(INTERACTIVE_FRAME < FRAME);
+        assert!(FRAME < LOOP);
+    }
 }
 
 #[test]
@@ -256,7 +258,7 @@ fn cached_production_frame_preserves_reduce_motion_crossfade_source() {
 #[cfg(feature = "test-support")]
 mod window_cache_tests {
     use super::*;
-    use gpui_kit::{AppContext as _, Entity, ParentElement as _, Styled as _, div};
+    use gpui_kit::{AppContext as _, Entity, ParentElement as _, div};
 
     struct Host {
         cue: Entity<CueView>,
