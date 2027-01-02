@@ -18,6 +18,7 @@ aere-reader.workspace = true
 loft-config.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
+tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
