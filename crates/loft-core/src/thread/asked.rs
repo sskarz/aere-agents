@@ -102,7 +102,7 @@ impl ThreadActor {
         };
         let sent = self.answer_goes_out(request, message, step)?;
         let line = self.queue.iter().rev();
-        let waits = line.filter(|_| self.turn.is_some() && !self.is_stopped);
+        let waits = line.filter(|_| self.turn.is_some() && !self.stop.is_stopped);
         let waits = waits.map(|m| (m.id, &m.from)).next();
         if let Some((id, Some(by))) = waits
             && *by == from

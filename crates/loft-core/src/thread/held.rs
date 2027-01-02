@@ -113,7 +113,7 @@ impl ThreadActor {
     /// told, or asked for again.
     pub(super) fn take_yes_out_of_line(&mut self) -> CoreResult<()> {
         let before = self.queue.clone();
-        let turn = self.turn_id().filter(|_| self.goes_ahead);
+        let turn = self.turn_id().filter(|_| self.handoff.goes_ahead);
         let events = self.drop_yes(turn.as_ref())?;
         if !events.is_empty()
             && let Err(err) = self.core.commit(events)
@@ -121,7 +121,7 @@ impl ThreadActor {
             self.queue = before;
             return Err(err);
         }
-        self.goes_ahead = false;
+        self.handoff.goes_ahead = false;
         Ok(())
     }
 
@@ -236,7 +236,7 @@ impl ThreadActor {
             return Ok(Response::Ok);
         }
         // A message that is on its way speaks for this yes too.
-        if self.turn.is_some() && self.goes_ahead || self.yes_waits() {
+        if self.turn.is_some() && self.handoff.goes_ahead || self.yes_waits() {
             let mut events = vec![Event::RequestUpdated { request }];
             let line = self.queue.clone();
             if self.yes_waits() {
@@ -275,7 +275,7 @@ impl ThreadActor {
     /// What the person allowed, for the one message that tells the agent.
     /// Each is said once: written down before it goes.
     pub(super) fn say_allowed(&mut self) -> CoreResult<Vec<RuntimeRequest>> {
-        self.goes_ahead = false;
+        self.handoff.goes_ahead = false;
         let unsaid = self.unsaid()?;
         if !unsaid.is_empty() {
             self.core.commit(said(unsaid.clone()).collect())?;

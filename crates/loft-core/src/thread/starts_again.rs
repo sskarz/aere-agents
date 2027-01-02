@@ -70,7 +70,7 @@ impl ThreadActor {
 
     /// Whether the thread takes no message until its agent has started again.
     pub(super) fn starts_again(&self) -> bool {
-        self.waits_for.is_some() && self.turn.is_none() && self.pending_start.is_none()
+        self.waits_for.is_some() && self.turn.is_none() && !self.prompt.has_start()
     }
 
     /// When to look again though nothing has happened.
@@ -105,7 +105,7 @@ impl ThreadActor {
 
     /// Whether nothing is waited for any more. After every command and event.
     pub(super) fn is_free_to_start_again(&mut self) -> bool {
-        let is_idle = self.turn.is_none() && self.pending_start.is_none();
+        let is_idle = self.turn.is_none() && !self.prompt.has_start();
         let now = &self.thread.waiting_on;
         match &self.waits_for {
             Some(WaitsFor::Turn) if is_idle => {

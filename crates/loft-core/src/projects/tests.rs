@@ -268,3 +268,17 @@ fn what_waits_since_a_stop_stays() {
         assert!(!stays_stopped(None, &line(&of)), "{of:?}");
     }
 }
+
+#[test]
+fn the_uncommitted_work_warning_fires_once_per_turn() {
+    let mut turn = TurnPhase::idle();
+    assert!(turn.first_uncommitted());
+    assert!(!turn.first_uncommitted());
+    turn.start(TurnId::new(), true, TurnKind::Message);
+    assert!(turn.first_uncommitted());
+    assert!(!turn.first_uncommitted());
+    turn.end();
+    assert!(!turn.first_uncommitted());
+    turn.start(TurnId::new(), false, TurnKind::Message);
+    assert!(turn.first_uncommitted());
+}

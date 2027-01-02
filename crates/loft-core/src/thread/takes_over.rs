@@ -48,7 +48,7 @@ impl ThreadActor {
             let _ = before.reply.send(Ok(Response::Thread { thread }));
             return;
         }
-        if self.turn.is_none() && self.pending_start.is_none() {
+        if self.turn.is_none() && !self.prompt.has_start() {
             return;
         }
         if let Err(err) = self.interrupt() {
@@ -68,7 +68,7 @@ impl ThreadActor {
     /// Whether the thread's agent does something, in a turn or by itself.
     fn is_at_work(&self) -> bool {
         self.turn.is_some()
-            || self.pending_start.is_some()
+            || self.prompt.has_start()
             || !self.thread.waiting_on.is_empty()
             || self.starts_again()
     }
@@ -78,7 +78,7 @@ impl ThreadActor {
         let Some(by) = self.next_agent.as_ref().map(|next| next.by) else {
             return;
         };
-        if self.turn.is_some() || self.pending_start.is_some() {
+        if self.turn.is_some() || self.prompt.has_start() {
             if Instant::now() < by {
                 return;
             }
