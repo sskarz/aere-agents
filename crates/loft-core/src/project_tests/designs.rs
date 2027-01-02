@@ -714,7 +714,7 @@ async fn live_the_canvas_saves_and_follows() {
     }))
     .await
     .unwrap();
-    is("canvas.mode === 'edit' && [...canvas.pages.values()].every((part) => part.doc)").await;
+    is("canvas.mode === 'edit' && [...canvas.pages.values()].every((part) => part.page.doc)").await;
     let file = async |name: &str| {
         let name = name.to_owned();
         let data = core.on_shelf(move |all| {
