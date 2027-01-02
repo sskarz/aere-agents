@@ -206,138 +206,19 @@ impl Asset for Decoded {
     }
 }
 
-const MAX_VERSIONS: usize = 2048;
-
-/// Bounded per-path file version table: keeps every path currently decoded in
-/// [`Kept`] pinned so a live picture never aliases back to version `0`, and
-/// evicts only the least-recently-used inactive path once over [`MAX_VERSIONS`].
-#[derive(Default)]
-struct VersionTable {
-    entries: HashMap<std::path::PathBuf, (u64, u64)>,
-    active: HashMap<std::path::PathBuf, usize>,
-    tick: u64,
-}
-
-impl VersionTable {
-    fn next_tick(&mut self) -> u64 {
-        self.tick = self.tick.wrapping_add(1);
-        self.tick
-    }
-
-    fn set(&mut self, path: &std::path::Path, version: u64) -> Option<std::path::PathBuf> {
-        let now = self.next_tick();
-        if let Some(entry) = self.entries.get_mut(path) {
-            *entry = (version, now);
-            return None;
-        }
-        if version == 0 {
-            return None;
-        }
-        let evicted = if self.entries.len() >= MAX_VERSIONS {
-            self.evict_one_inactive()
-        } else {
-            None
-        };
-        self.entries.insert(path.to_path_buf(), (version, now));
-        evicted
-    }
-
-    fn get(&mut self, path: &std::path::Path) -> u64 {
-        if let Some((ver, used)) = self.entries.get_mut(path) {
-            let ver = *ver;
-            self.tick = self.tick.wrapping_add(1);
-            *used = self.tick;
-            ver
-        } else {
-            0
-        }
-    }
-
-    fn mark_active(&mut self, path: std::path::PathBuf) {
-        *self.active.entry(path).or_insert(0) += 1;
-    }
-
-    fn unmark_active(&mut self, path: &std::path::Path) -> Vec<std::path::PathBuf> {
-        if let Some(count) = self.active.get_mut(path) {
-            if *count <= 1 {
-                self.active.remove(path);
-            } else {
-                *count -= 1;
-            }
-        }
-        let mut evicted = Vec::new();
-        while self.entries.len() > MAX_VERSIONS {
-            let Some(old) = self.evict_one_inactive() else {
-                break;
-            };
-            evicted.push(old);
-        }
-        evicted
-    }
-
-    fn evict_one_inactive(&mut self) -> Option<std::path::PathBuf> {
-        let victim = self
-            .entries
-            .iter()
-            .filter(|(p, _)| !self.active.contains_key(*p))
-            .min_by_key(|(_, (_, used))| *used)
-            .map(|(p, _)| p.clone())?;
-        self.entries.remove(&victim);
-        Some(victim)
-    }
-}
-
-thread_local! {
-    static VERSIONS: std::cell::RefCell<VersionTable> = Default::default();
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn forget_evicted_path(path: &std::path::Path) {
-    crate::items::forget_image_ratio(path);
-}
-
-#[cfg(target_arch = "wasm32")]
-fn forget_evicted_path(_: &std::path::Path) {}
-
-fn unmark_active_path(path: &std::path::Path) {
-    let evicted = VERSIONS.with_borrow_mut(|all| all.unmark_active(path));
-    for old in evicted {
-        forget_evicted_path(&old);
-    }
-}
-
-trait TrackedSource {
-    fn tracked_path(&self) -> Option<std::path::PathBuf> {
-        None
-    }
-}
-
-impl TrackedSource for Source {}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl TrackedSource for (u64, std::path::PathBuf) {
-    fn tracked_path(&self) -> Option<std::path::PathBuf> {
-        Some(self.1.clone())
-    }
-}
-
-/// The file at `path` is this version of it: one that was written again is
-/// read again.
-pub(crate) fn is_version(path: &std::path::Path, version: u64) {
-    if let Some(evicted) = VERSIONS.with_borrow_mut(|all| all.set(path, version)) {
-        forget_evicted_path(&evicted);
-    }
-}
-
-pub(crate) fn version(path: &std::path::Path) -> u64 {
-    VERSIONS.with_borrow_mut(|all| all.get(path))
-}
-
 /// The picture file at `path` on this computer, read and decoded off the main
 /// thread.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn file(path: std::path::PathBuf) -> ImageSource {
-    let path = (version(&path), path);
+    file_version(path, 0)
+}
+
+/// The picture file at `path` with an explicit live `version` key (carried
+/// directly from its media record so version lifetime never depends on a global
+/// path map).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn file_version(path: std::path::PathBuf, version: u64) -> ImageSource {
+    let path = (version, path);
     ImageSource::Custom(Arc::new(move |window, cx| {
         shown::<DecodedFile>(&path, window, cx)
     }))
@@ -444,10 +325,7 @@ fn shown<A: Asset<Output = Decoding>>(
     source: &A::Source,
     window: &mut Window,
     cx: &mut App,
-) -> Option<Decoding>
-where
-    A::Source: TrackedSource,
-{
+) -> Option<Decoding> {
     let picture = window.use_asset::<A>(source, cx)?;
     let Ok(image) = &picture else {
         return Some(picture);
@@ -462,10 +340,6 @@ where
         .filter_map(|frame| Some(image.as_bytes(frame)?.len()))
         .sum();
     let source = source.clone();
-    let tracked = source.tracked_path();
-    if let Some(path) = tracked.clone() {
-        VERSIONS.with_borrow_mut(|all| all.mark_active(path));
-    }
     kept.bytes += bytes;
     kept.pictures.insert(
         image.id.0,
@@ -473,12 +347,7 @@ where
             image: image.clone(),
             bytes,
             drawn: now,
-            forget: Box::new(move |cx| {
-                cx.remove_asset::<A>(&source);
-                if let Some(path) = &tracked {
-                    unmark_active_path(path);
-                }
-            }),
+            forget: Box::new(move |cx| cx.remove_asset::<A>(&source)),
         },
     );
     let gone = kept.too_much(MAX_KEPT, now);
@@ -566,39 +435,6 @@ mod tests {
         // What is on screen stays.
         assert_eq!(kept.too_much(0, now).len(), 1);
         assert_eq!((kept.bytes, kept.pictures.len()), (10, 1));
-    }
-
-    #[test]
-    fn version_table_bounds_memory_without_evicting_active_or_hot_paths() {
-        let mut table = VersionTable::default();
-        let zero = std::path::PathBuf::from("/tmp/zero.png");
-        assert!(table.set(&zero, 0).is_none());
-        assert!(table.entries.is_empty());
-
-        let active = std::path::PathBuf::from("/tmp/active.png");
-        table.set(&active, 42);
-        table.mark_active(active.clone());
-
-        let hot = std::path::PathBuf::from("/tmp/hot.png");
-        table.set(&hot, 7);
-
-        let cold = std::path::PathBuf::from("/tmp/cold.png");
-        table.set(&cold, 3);
-
-        for i in 0..MAX_VERSIONS {
-            // Keep `hot` touched as a visible picture would be on paint.
-            assert_eq!(table.get(&hot), 7);
-            let p = std::path::PathBuf::from(format!("/tmp/other-{i}.png"));
-            let _ = table.set(&p, (i as u64) + 1);
-        }
-        assert!(table.entries.len() <= MAX_VERSIONS);
-        // Active decoded path and hot visible path stay intact; cold path was evicted.
-        assert_eq!(table.get(&active), 42);
-        assert_eq!(table.get(&hot), 7);
-        assert_eq!(table.get(&cold), 0);
-        // Unmarking active cleans up cleanly.
-        assert!(table.unmark_active(&active).is_empty());
-        assert!(!table.active.contains_key(&active));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

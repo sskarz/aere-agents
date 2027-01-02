@@ -285,6 +285,15 @@ fn clean_markdown(input: &str, max_chars: usize, max_bytes: usize) -> String {
     buf.finish()
 }
 
+/// Maximum lookahead within a line when pairing a backtick code span or
+/// Markdown link/image, so an unmatched `` ` `` or `[` on a 100 KB unbroken
+/// line never scans to EOF.
+const MAX_INLINE_LOOKAHEAD_BYTES: usize = 512;
+
+fn is_line_end(s: &str) -> bool {
+    s.is_empty() || s.starts_with('\n') || s.starts_with("\r\n")
+}
+
 fn trim_line_start(s: &str) -> &str {
     let bytes = s.as_bytes();
     for (idx, ch) in s.char_indices() {
@@ -309,14 +318,16 @@ fn skip_rest_of_line(s: &str) -> &str {
 }
 
 /// Streams Markdown lines directly from `input` without calling `str::lines()`
-/// (which scans to the next newline before yielding) and returns how many
-/// source bytes were inspected before stopping.
+/// (which scans to the next newline before yielding) and returns the maximum
+/// byte offset inspected in `input` (including inline lookahead).
 fn strip_markdown_into(input: &str, out: &mut CleanedBuffer) -> usize {
     let total = input.len();
     let mut rest = input;
+    let mut max_scanned = 0usize;
     let mut in_fence = false;
     while !rest.is_empty() && !out.is_full() {
         rest = trim_line_start(rest);
+        max_scanned = max_scanned.max(total - rest.len());
         if rest.is_empty() {
             break;
         }
@@ -325,11 +336,13 @@ fn strip_markdown_into(input: &str, out: &mut CleanedBuffer) -> usize {
             .or_else(|| rest.strip_prefix('\n'))
         {
             rest = after;
+            max_scanned = max_scanned.max(total - rest.len());
             continue;
         }
         if rest.starts_with("```") || rest.starts_with("~~~") {
             in_fence = !in_fence;
             rest = skip_rest_of_line(rest);
+            max_scanned = max_scanned.max(total - rest.len());
             continue;
         }
         out.mark_break();
@@ -348,76 +361,98 @@ fn strip_markdown_into(input: &str, out: &mut CleanedBuffer) -> usize {
                 }
             }
             rest = &rest[consumed..];
+            max_scanned = max_scanned.max(total - rest.len());
             if !out.is_full() {
                 rest = skip_line_ending(rest);
+                max_scanned = max_scanned.max(total - rest.len());
             }
             continue;
         }
         // Strip leading blockquote markers, headings, and list bullets/numbers.
+        // Preserve marker-only lines like `"- "` or `"## "` (which trimmed to
+        // `"-"` / `"##"` previously) by requiring content after the marker.
         let mut s = rest;
         while let Some(after) = s.strip_prefix('>') {
             s = trim_line_start(after);
         }
-        let hashes = s.bytes().take_while(|&b| b == b'#').count();
+        let hashes = s.bytes().take(7).take_while(|&b| b == b'#').count();
         if (1..=6).contains(&hashes) && s.as_bytes().get(hashes) == Some(&b' ') {
-            s = trim_line_start(&s[hashes + 1..]);
+            let after = trim_line_start(&s[hashes + 1..]);
+            if !is_line_end(after) {
+                s = after;
+            }
         }
         if let Some(after) = s
             .strip_prefix("- ")
             .or_else(|| s.strip_prefix("* "))
             .or_else(|| s.strip_prefix("+ "))
         {
-            s = trim_line_start(after);
-            for check in ["[x] ", "[X] ", "[ ] "] {
-                if let Some(after_check) = s.strip_prefix(check) {
-                    s = after_check;
-                    break;
+            let after = trim_line_start(after);
+            if !is_line_end(after) {
+                s = after;
+                for check in ["[x] ", "[X] ", "[ ] "] {
+                    if let Some(after_check) = s.strip_prefix(check) {
+                        let after_check_ws = trim_line_start(after_check);
+                        if !is_line_end(after_check_ws) {
+                            s = after_check;
+                        }
+                        break;
+                    }
                 }
             }
         } else {
-            let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+            let digits = s.bytes().take(7).take_while(|b| b.is_ascii_digit()).count();
             if digits > 0
                 && digits <= 6
                 && matches!(s.as_bytes().get(digits), Some(b'.' | b')'))
                 && s.as_bytes().get(digits + 1) == Some(&b' ')
             {
-                s = trim_line_start(&s[digits + 2..]);
+                let after = trim_line_start(&s[digits + 2..]);
+                if !is_line_end(after) {
+                    s = after;
+                }
             }
         }
-        let consumed = strip_inline_markdown_into(s, out);
+        let line_offset = total - s.len();
+        let (consumed, line_scanned) = strip_inline_markdown_into(s, out);
+        max_scanned = max_scanned.max(line_offset + line_scanned);
         rest = &s[consumed..];
         if !out.is_full() {
             rest = skip_line_ending(rest);
+            max_scanned = max_scanned.max(total - rest.len());
         }
     }
-    total - rest.len()
+    max_scanned
 }
 
-fn find_closing_backticks(s: &str, ticks: usize) -> Option<usize> {
+fn find_closing_backticks(s: &str, ticks: usize) -> (Option<usize>, usize) {
     let bytes = s.as_bytes();
+    let limit = bytes.len().min(MAX_INLINE_LOOKAHEAD_BYTES);
     let mut j = 0;
-    while j < bytes.len() {
+    while j < limit {
         match bytes[j] {
-            b'\n' => return None,
-            b'\r' if bytes.get(j + 1) == Some(&b'\n') => return None,
+            b'\n' => return (None, j + 1),
+            b'\r' if bytes.get(j + 1) == Some(&b'\n') => return (None, j + 2),
             b'`' => {
-                let run_len = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+                let run_len = bytes[j..limit].iter().take_while(|&&b| b == b'`').count();
                 if run_len >= ticks {
-                    return Some(j + run_len - ticks);
+                    return (Some(j + run_len - ticks), j + run_len);
                 }
                 j += run_len;
             }
             _ => j += 1,
         }
     }
-    None
+    (None, j)
 }
 
-fn strip_inline_markdown_into(line: &str, out: &mut CleanedBuffer) -> usize {
+fn strip_inline_markdown_into(line: &str, out: &mut CleanedBuffer) -> (usize, usize) {
     let bytes = line.as_bytes();
     let mut i = 0;
+    let mut max_scanned = 0usize;
     while i < line.len() && !out.is_full() {
         if bytes[i] == b'\n' || (bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n')) {
+            max_scanned = max_scanned.max(i);
             break;
         }
         let Some(ch) = line[i..].chars().next() else {
@@ -425,9 +460,19 @@ fn strip_inline_markdown_into(line: &str, out: &mut CleanedBuffer) -> usize {
         };
         // Backtick code spans (any run length `k`): preserve interior literally.
         if ch == '`' {
-            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let tick_limit = bytes.len().min(i + MAX_INLINE_LOOKAHEAD_BYTES);
+            let ticks = bytes[i..tick_limit]
+                .iter()
+                .take_while(|&&b| b == b'`')
+                .count();
             let start = i + ticks;
-            if let Some(rel_end) = find_closing_backticks(&line[start..], ticks) {
+            let (found, lookahead) = if ticks < MAX_INLINE_LOOKAHEAD_BYTES {
+                find_closing_backticks(&line[start..], ticks)
+            } else {
+                (None, 0)
+            };
+            max_scanned = max_scanned.max(start + lookahead);
+            if let Some(rel_end) = found {
                 let end = start + rel_end;
                 let inner = &line[start..end];
                 let inner = if ticks >= 2
@@ -451,26 +496,31 @@ fn strip_inline_markdown_into(line: &str, out: &mut CleanedBuffer) -> usize {
                 }
             }
             i += ticks;
+            max_scanned = max_scanned.max(i);
             continue;
         }
         // Images ![alt](url) -> alt, links [label](url) -> label.
-        if ch == '!'
-            && bytes.get(i + 1) == Some(&b'[')
-            && let Some((label, next_i)) = parse_md_link(line, i + 1)
-        {
-            out.push_str(label);
-            i = next_i;
-            continue;
-        } else if ch == '['
-            && let Some((label, next_i)) = parse_md_link(line, i)
-        {
-            out.push_str(label);
-            i = next_i;
-            continue;
+        if ch == '!' && bytes.get(i + 1) == Some(&b'[') {
+            let (found, scanned_end) = parse_md_link(line, i + 1);
+            max_scanned = max_scanned.max(scanned_end);
+            if let Some((label, next_i)) = found {
+                out.push_str(label);
+                i = next_i;
+                continue;
+            }
+        } else if ch == '[' {
+            let (found, scanned_end) = parse_md_link(line, i);
+            max_scanned = max_scanned.max(scanned_end);
+            if let Some((label, next_i)) = found {
+                out.push_str(label);
+                i = next_i;
+                continue;
+            }
         }
         // Emphasis markers outside code spans.
         if matches!(ch, '*' | '~') {
             i += 1;
+            max_scanned = max_scanned.max(i);
             continue;
         }
         // Underscore emphasis only at word boundaries so identifiers like `foo_bar` stay intact.
@@ -487,38 +537,41 @@ fn strip_inline_markdown_into(line: &str, out: &mut CleanedBuffer) -> usize {
                 out.push_char(ch);
             }
             i += 1;
+            max_scanned = max_scanned.max(i);
             continue;
         }
         out.push_char(ch);
         i += ch.len_utf8();
+        max_scanned = max_scanned.max(i);
     }
-    i
+    (i, max_scanned)
 }
 
-fn parse_md_link(line: &str, start: usize) -> Option<(&str, usize)> {
+fn parse_md_link(line: &str, start: usize) -> (Option<(&str, usize)>, usize) {
     let bytes = line.as_bytes();
+    let limit = bytes.len().min(start + 1 + MAX_INLINE_LOOKAHEAD_BYTES);
     let mut cb = start + 1;
-    while cb < bytes.len() {
+    while cb < limit {
         match bytes[cb] {
-            b'\n' => return None,
-            b'\r' if bytes.get(cb + 1) == Some(&b'\n') => return None,
+            b'\n' => return (None, cb + 1),
+            b'\r' if bytes.get(cb + 1) == Some(&b'\n') => return (None, cb + 2),
             b']' => break,
             _ => cb += 1,
         }
     }
-    if bytes.get(cb) != Some(&b']') || bytes.get(cb + 1) != Some(&b'(') {
-        return None;
+    if cb >= limit || bytes.get(cb) != Some(&b']') || bytes.get(cb + 1) != Some(&b'(') {
+        return (None, cb.min(bytes.len()));
     }
     let mut cp = cb + 2;
-    while cp < bytes.len() {
+    while cp < limit {
         match bytes[cp] {
-            b'\n' => return None,
-            b'\r' if bytes.get(cp + 1) == Some(&b'\n') => return None,
-            b')' => return Some((&line[start + 1..cb], cp + 1)),
+            b'\n' => return (None, cp + 1),
+            b'\r' if bytes.get(cp + 1) == Some(&b'\n') => return (None, cp + 2),
+            b')' => return (Some((&line[start + 1..cb], cp + 1)), cp + 1),
             _ => cp += 1,
         }
     }
-    None
+    (None, cp.min(bytes.len()))
 }
 
 /// Formats the structured prompt prefix sent strictly in the user message text.
@@ -920,6 +973,35 @@ mod tests {
         let mut excerpt_buf = CleanedBuffer::new(MAX_EXCERPT_CHARS, MAX_EXCERPT_BYTES);
         let excerpt_scanned = strip_markdown_into(&huge_line, &mut excerpt_buf);
         assert!(excerpt_scanned < 512);
+
+        // Unmatched opening backtick/bracket on a 100 KB line bounds lookahead cleanly.
+        for (prefix, expected_first) in [("`", "`"), ("[", "["), ("![", "!")] {
+            let malformed = format!("{prefix}{}", "a".repeat(100_000));
+            let mut p = CleanedBuffer::presence();
+            let scanned = strip_markdown_into(&malformed, &mut p);
+            assert_eq!(p.out, expected_first);
+            assert!(scanned <= MAX_INLINE_LOOKAHEAD_BYTES + prefix.len());
+
+            let mut e = CleanedBuffer::new(MAX_EXCERPT_CHARS, MAX_EXCERPT_BYTES);
+            let excerpt_scanned = strip_markdown_into(&malformed, &mut e);
+            assert!(excerpt_scanned <= MAX_INLINE_LOOKAHEAD_BYTES + MAX_EXCERPT_BYTES + 16);
+        }
+
+        // Marker-only messages with trailing space stay literal (never hide Reply).
+        for (raw, expected) in [
+            ("- ", "-"),
+            ("+ ", "+"),
+            ("## ", "##"),
+            ("1. ", "1."),
+            ("- [ ] ", "[ ]"),
+        ] {
+            let marker_msg = make_item("m1", json!({"kind": "assistant_message", "text": raw}));
+            assert!(has_reply_content(&marker_msg), "raw={raw:?}");
+            assert_eq!(
+                ReplyRef::from_item(&marker_msg, "Codex").unwrap().excerpt,
+                expected
+            );
+        }
 
         let huge_msg = make_item(
             "h1",
