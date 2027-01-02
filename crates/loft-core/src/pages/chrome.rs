@@ -160,8 +160,13 @@ pub fn args(profile: &Path, sound: bool, kept_from: &[String], is_for: For) -> V
         "--disable-background-networking".into(),
         "--disable-sync".into(),
         "--disable-component-update".into(),
+        "--disable-component-extensions-with-background-pages".into(),
         "--disable-default-apps".into(),
+        "--disable-domain-reliability".into(),
+        "--disable-client-side-phishing-detection".into(),
         "--disable-search-engine-choice-screen".into(),
+        "--metrics-recording-only".into(),
+        "--no-pings".into(),
         // Nothing of the browser's own chrome over or beside the page: no
         // "restore pages?" after it was stopped, no notice bars.
         "--hide-crash-restore-bubble".into(),
@@ -179,7 +184,13 @@ pub fn args(profile: &Path, sound: bool, kept_from: &[String], is_for: For) -> V
         "--disable-renderer-backgrounding".into(),
         "--disable-backgrounding-occluded-windows".into(),
         "--disable-background-timer-throttling".into(),
-        "--window-size=1280,800".into(),
+        // Artifacts set their own viewport via `Emulation.setDeviceMetricsOverride`,
+        // so the unused startup `about:blank` window needs only a tiny surface.
+        if is_for == For::Artifacts {
+            "--window-size=128,128".into()
+        } else {
+            "--window-size=1280,800".into()
+        },
         // Drawn at a dense screen's density. A page's own scale
         // (`Emulation.setDeviceMetricsOverride`) sets what it lays out and
         // screenshots at, but a headless screencast is drawn at the
@@ -191,7 +202,14 @@ pub fn args(profile: &Path, sound: bool, kept_from: &[String], is_for: For) -> V
         // YouTube stops a video after about 40 seconds for one that says so.
         "--disable-blink-features=AutomationControlled".into(),
     ];
-    let mut off = String::from("--disable-features=Translate,MediaRouter,OptimizationHints");
+    let mut off = String::from(
+        "--disable-features=Translate,MediaRouter,OptimizationHints,\
+         SpareRendererForSitePerProcess,AutofillServerCommunication,\
+         CertificateTransparencyComponentUpdater,DialMediaRouteProvider,\
+         GlobalMediaControls,InterestFeedContentSuggestions,\
+         OptimizationGuideModelDownloading,OptimizationHintsFetching,\
+         OptimizationTargetPrediction,PaintHolding",
+    );
     if is_for == For::Artifacts {
         // A sandboxed frame in a process of its own runs before DevTools can
         // put anything in it (ADR-0018, "What's left"). These pages come
@@ -199,13 +217,21 @@ pub fn args(profile: &Path, sound: bool, kept_from: &[String], is_for: For) -> V
         // proxy that is there, WebRTC has no way out.
         off += ",IsolateSandboxedIframes";
         args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
+        // Artifacts are served from SQLite and rendered into screenshots/screencasts:
+        // software compositing avoids the heavy hardware GPU process & per-page
+        // Metal/VRAM surface bloat, while keeping the OS process sandbox intact.
+        args.push("--disable-gpu".into());
+        args.push("--disk-cache-size=1".into());
+        args.push("--media-cache-size=1".into());
+        args.push("--js-flags=--max-old-space-size=256".into());
     }
     args.push(off);
-    args.push(if sound {
-        "--enable-unsafe-extension-debugging".into()
+    if sound {
+        args.push("--enable-unsafe-extension-debugging".into());
     } else {
-        "--mute-audio".into()
-    });
+        args.push("--mute-audio".into());
+        args.push("--disable-extensions".into());
+    }
     let rules = kept_from.iter().map(|host| format!("MAP {host} ~NOTFOUND"));
     // Tests need sites that aren't this computer's own to the browser. The
     // first rule that fits counts, and so does only one such argument.
@@ -299,7 +325,46 @@ mod tests {
             let first = off.next().unwrap();
             assert!(off.next().is_none(), "only the last one would count");
             assert!(first.contains("MediaRouter"));
+            assert!(first.contains("SpareRendererForSitePerProcess"));
+            assert!(first.contains("PaintHolding"));
             assert_eq!(!first.contains("IsolateSandboxedIframes"), isolates);
         }
+    }
+
+    #[test]
+    fn artifacts_browser_is_slim_and_keeps_sandbox() {
+        let artifacts = args(Path::new("/tmp/profile"), false, &[], For::Artifacts);
+        for flag in [
+            "--disable-gpu",
+            "--disable-extensions",
+            "--disable-component-extensions-with-background-pages",
+            "--disk-cache-size=1",
+            "--media-cache-size=1",
+            "--js-flags=--max-old-space-size=256",
+            "--window-size=128,128",
+            "--mute-audio",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+        ] {
+            assert!(artifacts.iter().any(|a| a == flag), "missing {flag}");
+        }
+        for forbidden in [
+            "--no-sandbox",
+            "--disable-gpu-sandbox",
+            "--enable-unsafe-extension-debugging",
+        ] {
+            assert!(
+                !artifacts.iter().any(|a| a == forbidden),
+                "unexpected {forbidden}"
+            );
+        }
+
+        let tabs = args(Path::new("/tmp/profile"), true, &[], For::Tabs);
+        assert!(tabs.iter().any(|a| a == "--window-size=1280,800"));
+        assert!(
+            tabs.iter()
+                .any(|a| a == "--disable-component-extensions-with-background-pages")
+        );
+        assert!(!tabs.iter().any(|a| a == "--disable-gpu"));
+        assert!(!tabs.iter().any(|a| a == "--disable-extensions"));
     }
 }

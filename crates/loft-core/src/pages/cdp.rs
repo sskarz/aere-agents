@@ -433,8 +433,13 @@ impl Messages {
                 Some(dropped) => dropped.event(),
                 None => parse(&self.begun),
             });
-            // (A long one's room isn't kept for the short ones.)
-            self.begun = Vec::new();
+            // Keep a modest buffer to avoid reallocating on every short CDP message,
+            // while releasing multi-MB screenshot buffers right away.
+            if self.begun.capacity() > 64 * 1024 {
+                self.begun = Vec::new();
+            } else {
+                self.begun.clear();
+            }
             written = &written[end + 1..];
         }
         whole.extend(self.keep(written));
