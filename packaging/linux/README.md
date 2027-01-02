@@ -6,7 +6,7 @@ Names, bundle identifier, binary names, homepage and icons come from
 
 ## Packages (`packaging/linux/package.sh`)
 
-Run after `cargo build --release -p loft-app -p loftd` and
+Run after `cargo build --profile dist -p loft-app -p loftd` (or `--release`) and
 `cargo xtask web --release`:
 
 ```sh

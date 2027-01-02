@@ -76,7 +76,11 @@ function Resolve-FullPath([string]$Given, [string]$Default) {
     return [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $Given))
 }
 
-$BinDir = Resolve-FullPath $BinDir (Join-Path $Root 'target\release')
+$defaultBinDir = Join-Path $Root 'target\dist'
+if (-not (Test-Path -LiteralPath (Join-Path $defaultBinDir "$ExeName.exe") -PathType Leaf)) {
+    $defaultBinDir = Join-Path $Root 'target\release'
+}
+$BinDir = Resolve-FullPath $BinDir $defaultBinDir
 $WebDir = Resolve-FullPath $WebDir (Join-Path $Root 'target\web')
 $OutDir = Resolve-FullPath $OutDir (Join-Path $Root 'target\dist\windows')
 $iconPath = Join-Path $Root $WindowsIcon
@@ -93,7 +97,8 @@ function Assert-File([string]$Path, [string]$What) {
 Assert-File (Join-Path $BinDir "$ExeName.exe") 'release binary'
 Assert-File (Join-Path $BinDir "$DaemonName.exe") 'release daemon binary'
 Assert-File (Join-Path $WebDir 'index.html') 'release web client (index.html)'
-$wasm = Get-ChildItem -LiteralPath $WebDir -Filter '*.wasm' -File -ErrorAction SilentlyContinue
+$wasm = Get-ChildItem -LiteralPath $WebDir -File -ErrorAction SilentlyContinue |
+    Where-Object { ($_.Name -like '*.wasm' -or $_.Name -like '*.wasm.br') -and $_.Length -gt 0 }
 if (-not $wasm) { throw "missing wasm in release web client: $WebDir" }
 foreach ($doc in $Docs) { Assert-File (Join-Path $Root $doc) $doc }
 Assert-File $iconPath 'Windows icon'
@@ -183,7 +188,7 @@ foreach ($doc in $Docs) {
 $outputs = @()
 if (-not $SkipZip) {
     if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
-    Compress-Archive -LiteralPath $stage -DestinationPath $zipPath -Force
+    Compress-Archive -LiteralPath $stage -DestinationPath $zipPath -CompressionLevel Optimal -Force
     if (-not (Test-Path -LiteralPath $zipPath)) { throw "zip not written: $zipPath" }
     $outputs += $zipPath
     Write-Host "built $zipPath"

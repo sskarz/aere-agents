@@ -23,7 +23,7 @@ usage() {
 usage: packaging/linux/package.sh [options]
   --dry-run             validate config, inputs and tools, print the plan
   --strict              fail if dpkg-deb or appimagetool is missing
-  --bin-dir <dir>       release binaries directory (default: target/release)
+  --bin-dir <dir>       release binaries directory (default: target/dist if present, else target/release)
   --web-dir <dir>       release web client directory (default: target/web)
   --out-dir <dir>       output directory (default: target/dist/linux)
   --version <version>   override Cargo.toml version
@@ -35,7 +35,7 @@ usage: packaging/linux/package.sh [options]
 EOF
 }
 
-bin_dir="$root/target/release"
+bin_dir=""
 web_dir="$root/target/web"
 out_dir="$root/target/dist/linux"
 arch=""
@@ -122,6 +122,14 @@ slug=$(printf '%s' "$APP_NAME" | tr ' ' '-')
 pkg=$(printf '%s' "$slug" | tr '[:upper:]' '[:lower:]')
 [ -n "$pkg" ] || die "packaging/app.conf: APP_NAME is empty"
 
+if [ -z "$bin_dir" ]; then
+  if [ -f "$root/target/dist/$APP_EXECUTABLE" ]; then
+    bin_dir="$root/target/dist"
+  else
+    bin_dir="$root/target/release"
+  fi
+fi
+
 require_file() {
   [ -f "$1" ] || die "missing $2: $1"
   [ -s "$1" ] || die "empty $2: $1"
@@ -131,7 +139,14 @@ require_file "$bin_dir/$APP_DAEMON" "release daemon binary"
 [ -x "$bin_dir/$APP_EXECUTABLE" ] || die "release binary is not executable: $bin_dir/$APP_EXECUTABLE"
 [ -x "$bin_dir/$APP_DAEMON" ] || die "release daemon is not executable: $bin_dir/$APP_DAEMON"
 require_file "$web_dir/index.html" "release web client (index.html)"
-ls "$web_dir"/*.wasm >/dev/null 2>&1 || die "missing wasm in release web client: $web_dir"
+has_wasm=0
+for candidate in "$web_dir"/*.wasm "$web_dir"/*.wasm.br; do
+  if [ -f "$candidate" ] && [ -s "$candidate" ]; then
+    has_wasm=1
+    break
+  fi
+done
+[ "$has_wasm" = 1 ] || die "missing wasm in release web client: $web_dir"
 for doc in LICENSE LICENSE-APACHE THIRD_PARTY_NOTICES.md; do
   require_file "$root/$doc" "$doc"
 done
@@ -241,13 +256,24 @@ add_sum() {
   printf '%s  %s\n' "$(sha256 "$1")" "$(basename "$1")" >>"$sha_file"
 }
 
+stage_binaries() {
+  dest_dir=$1
+  mkdir -p "$dest_dir"
+  cp "$bin_dir/$APP_EXECUTABLE" "$dest_dir/"
+  cp "$bin_dir/$APP_DAEMON" "$dest_dir/"
+  chmod 755 "$dest_dir/$APP_EXECUTABLE" "$dest_dir/$APP_DAEMON"
+  # Strip the staged copies (never `$bin_dir`) so shipped ELF packages drop
+  # debug/symbol tables while leaving the build outputs intact for debugging.
+  if have strip; then
+    strip "$dest_dir/$APP_EXECUTABLE" "$dest_dir/$APP_DAEMON"
+  fi
+}
+
 # Portable layout (the same one install.sh installs):
 #   <pkg>/bin/{executable,daemon}, <pkg>/web/, share/..., licences, install.sh
 app_stage="$stage/$pkg"
 mkdir -p "$app_stage/bin" "$app_stage/share/applications" "$app_stage/share/icons/hicolor"
-cp "$bin_dir/$APP_EXECUTABLE" "$app_stage/bin/"
-cp "$bin_dir/$APP_DAEMON" "$app_stage/bin/"
-chmod 755 "$app_stage/bin/$APP_EXECUTABLE" "$app_stage/bin/$APP_DAEMON"
+stage_binaries "$app_stage/bin"
 cp -RL "$web_dir" "$app_stage/web"
 for doc in LICENSE LICENSE-APACHE THIRD_PARTY_NOTICES.md; do
   cp "$root/$doc" "$app_stage/$doc"
@@ -259,7 +285,7 @@ copy_icons "$app_stage/share/icons/hicolor"
 render_desktop "$app_stage/share/applications/$APP_BUNDLE_ID.desktop"
 
 if [ "$make_tar" = 1 ]; then
-  tar -C "$stage" -czf "$out_dir/$slug-linux-$arch.tar.gz" "$pkg"
+  GZIP=-9 tar -C "$stage" -czf "$out_dir/$slug-linux-$arch.tar.gz" "$pkg"
   [ -s "$out_dir/$slug-linux-$arch.tar.gz" ] || die "tar wrote nothing"
   add_sum "$out_dir/$slug-linux-$arch.tar.gz"
   info "built $out_dir/$slug-linux-$arch.tar.gz"
@@ -274,8 +300,8 @@ if [ "$make_deb" = 1 ] && [ "$deb_ok" = 1 ]; then
     "$deb_root/usr/share/applications" \
     "$deb_root/usr/share/icons/hicolor" \
     "$deb_root/usr/share/doc/$pkg"
-  cp "$bin_dir/$APP_EXECUTABLE" "$deb_root/usr/lib/$pkg/bin/"
-  cp "$bin_dir/$APP_DAEMON" "$deb_root/usr/lib/$pkg/bin/"
+  cp "$app_stage/bin/$APP_EXECUTABLE" "$deb_root/usr/lib/$pkg/bin/"
+  cp "$app_stage/bin/$APP_DAEMON" "$deb_root/usr/lib/$pkg/bin/"
   chmod 755 "$deb_root/usr/lib/$pkg/bin/$APP_EXECUTABLE" "$deb_root/usr/lib/$pkg/bin/$APP_DAEMON"
   cp -RL "$web_dir" "$deb_root/usr/lib/$pkg/web"
   ln -s "../lib/$pkg/bin/$APP_EXECUTABLE" "$deb_root/usr/bin/$APP_EXECUTABLE"
@@ -315,8 +341,8 @@ if [ "$make_appimage" = 1 ] && [ "$appimage_ok" = 1 ]; then
     "$appdir/usr/share/applications" \
     "$appdir/usr/share/icons/hicolor" \
     "$appdir/usr/share/doc/$pkg"
-  cp "$bin_dir/$APP_EXECUTABLE" "$appdir/usr/lib/$pkg/bin/"
-  cp "$bin_dir/$APP_DAEMON" "$appdir/usr/lib/$pkg/bin/"
+  cp "$app_stage/bin/$APP_EXECUTABLE" "$appdir/usr/lib/$pkg/bin/"
+  cp "$app_stage/bin/$APP_DAEMON" "$appdir/usr/lib/$pkg/bin/"
   chmod 755 "$appdir/usr/lib/$pkg/bin/$APP_EXECUTABLE" "$appdir/usr/lib/$pkg/bin/$APP_DAEMON"
   cp -RL "$web_dir" "$appdir/usr/lib/$pkg/web"
   for doc in LICENSE LICENSE-APACHE THIRD_PARTY_NOTICES.md; do

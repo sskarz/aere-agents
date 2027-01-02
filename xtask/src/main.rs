@@ -14,9 +14,10 @@
 //!   Info.plist, signature). A dev build: its icon is blue and its data
 //!   is in `~/.aere-agents-dev`, apart from the installed app's; `--stable` builds
 //!   `target/bundle/stable/Aere Agents.app` with the real icon instead.
-//! - `dist-mac [--universal] [--out <dir>]`: release macOS app, dSYMs, UDZO
-//!   DMG with SHA-256 checksum, Developer ID signing and optional notarization
-//!   (see `packaging/macos/README.md`).
+//! - `dist-mac [--universal] [--out <dir>]`: release macOS app (dist profile,
+//!   stripped after dSYM extraction), dSYMs, ULMO (LZMA) DMG with SHA-256
+//!   checksum, Developer ID signing and optional notarization (see
+//!   `packaging/macos/README.md`).
 //! - `install`: build the stable bundle and put it in `/Applications`.
 //! - `cross-check <linux|windows>`: clippy for the Linux or Windows build of
 //!   the whole workspace, from a Mac (see the function for what it needs).
@@ -261,16 +262,46 @@ fn build_web(release: bool) -> Result<()> {
     copy_dir(&root().join("crates/loft-web/static"), &out)?;
     let app = app::App::load(&root())?;
     std::fs::copy(root().join(&app.web_icon), out.join("icon.png")).context("copy the web icon")?;
-    // The daemon serves `<file>.br` or `<file>.gz` to browsers that accept
-    // them: the wasm module shrinks to about a quarter or a third. Over
-    // a slow link (1 MB/s) that is seconds of a first load.
-    for name in ["loft_web_bg.wasm", "loft_web.js"] {
-        gzip(&out.join(name))?;
-        if release {
-            brotli(&out.join(name))?;
+    // Release bundles ship only `.br` copies of the large JS/WASM assets
+    // (dropping the uncompressed and `.gz` copies saves ~51 MiB on disk).
+    // `aere-agentsd` serves `.br` directly to browsers that accept it and
+    // streams on-the-fly decompression otherwise. Debug builds keep plain +
+    // `.gz` so `cargo xtask dev` stays fast.
+    if release {
+        maybe_wasm_opt(&out.join("loft_web_bg.wasm"))?;
+        for name in ["loft_web_bg.wasm", "loft_web.js"] {
+            let file = out.join(name);
+            brotli(&file)?;
+            std::fs::remove_file(&file)
+                .with_context(|| format!("remove uncompressed {}", file.display()))?;
+        }
+    } else {
+        for name in ["loft_web_bg.wasm", "loft_web.js"] {
+            gzip(&out.join(name))?;
         }
     }
     println!("{}", out.display());
+    Ok(())
+}
+
+/// Shrink the release wasm further with `wasm-opt -Oz` when binaryen is
+/// installed on PATH; skip quietly otherwise so CI without binaryen works.
+fn maybe_wasm_opt(wasm: &std::path::Path) -> Result<()> {
+    let available = Command::new("wasm-opt")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !available {
+        return Ok(());
+    }
+    let tmp = wasm.with_extension("wasm.opt");
+    let mut cmd = Command::new("wasm-opt");
+    cmd.args(["-Oz", "--all-features"])
+        .arg(wasm)
+        .arg("-o")
+        .arg(&tmp);
+    run(&mut cmd).context("wasm-opt -Oz")?;
+    std::fs::rename(&tmp, wasm).context("replace wasm with wasm-opt output")?;
     Ok(())
 }
 

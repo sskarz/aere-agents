@@ -691,12 +691,14 @@ async fn asset(request: Request<Incoming>, ctx: &Ctx, path: &str) -> Response<Bo
         out.insert(header::ETAG, etag);
     }
     out.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-    // The size once decoded, so the page can show how far a download has
-    // got (it reads the decoded bytes; Content-Length counts compressed).
-    out.insert(
-        header::HeaderName::from_static("x-aere-agents-size"),
-        HeaderValue::from(asset.len),
-    );
+    if let bundle::AssetBody::Plain { len, .. } = &asset.body {
+        // The size once decoded, so the page can show how far a download has
+        // got (it reads the decoded bytes; Content-Length counts compressed).
+        out.insert(
+            header::HeaderName::from_static("x-aere-agents-size"),
+            HeaderValue::from(*len),
+        );
+    }
     let unchanged = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
@@ -719,36 +721,67 @@ async fn asset(request: Request<Incoming>, ctx: &Ctx, path: &str) -> Response<Bo
                 })
             })
     };
-    let (file, len) = match (&asset.brotli, &asset.gzip) {
-        (Some((br, len)), _) if accepts("br") => {
-            response
-                .headers_mut()
-                .insert(header::CONTENT_ENCODING, HeaderValue::from_static("br"));
-            (br.clone(), *len)
+    let (accepts_br, accepts_gzip) = (accepts("br"), accepts("gzip"));
+
+    let decoded_len = match &asset.body {
+        bundle::AssetBody::Plain { len, .. } => Some(*len),
+        bundle::AssetBody::BrotliOnly {
+            path,
+            compressed_len,
+            modified_ms,
+        } => {
+            let web = ctx.web.clone();
+            let path = path.clone();
+            let (compressed_len, modified_ms) = (*compressed_len, *modified_ms);
+            let len = tokio::task::spawn_blocking(move || {
+                web.bundle.decoded_len(&path, compressed_len, modified_ms)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(size) = len {
+                response.headers_mut().insert(
+                    header::HeaderName::from_static("x-aere-agents-size"),
+                    HeaderValue::from(size),
+                );
+            }
+            len
         }
-        (_, Some((gz, len))) if accepts("gzip") => {
-            response
-                .headers_mut()
-                .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-            (gz.clone(), *len)
-        }
-        _ => (asset.path.clone(), asset.len),
     };
-    response
-        .headers_mut()
-        .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+
+    let Some(delivery) = asset.select(accepts_br, accepts_gzip, decoded_len) else {
+        return text(StatusCode::INTERNAL_SERVER_ERROR, "Invalid web asset.\n");
+    };
+    if let Some(coding) = delivery.encoding() {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static(coding));
+    }
+    response.headers_mut().insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from(delivery.content_len()),
+    );
     if request.method() == Method::HEAD {
         return response;
     }
-    match tokio::fs::File::open(&file).await {
-        Ok(file) => {
+    let Ok(file) = tokio::fs::File::open(delivery.path()).await else {
+        return text(StatusCode::NOT_FOUND, "Not found.\n");
+    };
+    *response.body_mut() = match delivery {
+        bundle::Delivery::File { .. } => {
             // Streamed from disk: the app is tens of megabytes.
             let stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024);
-            *response.body_mut() = StreamBody::new(stream.map_ok(Frame::data)).boxed();
-            response
+            StreamBody::new(stream.map_ok(Frame::data)).boxed()
         }
-        Err(_) => text(StatusCode::NOT_FOUND, "Not found.\n"),
-    }
+        bundle::Delivery::DecompressBrotli { .. } => {
+            let rx = bundle::decode_brotli_channel(file.into_std().await);
+            let stream = futures::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            });
+            StreamBody::new(stream.map_ok(Frame::data)).boxed()
+        }
+    };
+    response
 }
 
 #[cfg(test)]

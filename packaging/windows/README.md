@@ -6,7 +6,7 @@ Names, bundle identifier, homepage, data folder and icon come from
 
 ## Build packages (`packaging/windows/package.ps1`)
 
-Run after `cargo build --release -p loft-app -p loftd` and
+Run after `cargo build --profile dist -p loft-app -p loftd` (or `--release`) and
 `cargo xtask web --release`:
 
 ```powershell
