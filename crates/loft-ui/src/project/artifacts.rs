@@ -69,13 +69,14 @@ fn columns(width: f32) -> (usize, f32) {
 }
 
 /// In the order a menu has them.
-const KINDS: [ArtifactKind; 6] = [
+const KINDS: [ArtifactKind; 7] = [
     ArtifactKind::Design,
     ArtifactKind::Slides,
     ArtifactKind::Page,
     ArtifactKind::Doc,
     ArtifactKind::Diagram,
     ArtifactKind::Image,
+    ArtifactKind::Video,
 ];
 
 pub(crate) fn kind_name(kind: ArtifactKind) -> &'static str {
@@ -86,6 +87,7 @@ pub(crate) fn kind_name(kind: ArtifactKind) -> &'static str {
         ArtifactKind::Doc => "Doc",
         ArtifactKind::Diagram => "Diagram",
         ArtifactKind::Image => "Image",
+        ArtifactKind::Video => "Video",
     }
 }
 
@@ -97,7 +99,22 @@ pub(crate) fn kind_icon(kind: ArtifactKind) -> IconName {
         ArtifactKind::Doc => IconName::FileText,
         ArtifactKind::Diagram => IconName::Workflow,
         ArtifactKind::Image => IconName::Image,
+        ArtifactKind::Video => IconName::Film,
     }
+}
+
+/// Crisp play overlay centered on video artifact previews in cards, shelf and grid.
+pub(crate) fn video_play_badge(diameter: f32) -> gpui_kit::Div {
+    div()
+        .absolute()
+        .size(px(diameter))
+        .rounded_full()
+        .bg(gpui_kit::black().opacity(0.62))
+        .text_color(gpui_kit::white())
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(Icon::new(IconName::Play).size(px(diameter * 0.48)))
 }
 
 pub(crate) fn title(artifact: &ArtifactInfo) -> String {
@@ -836,6 +853,7 @@ impl ArtifactsView {
             .cursor_pointer()
             .child(
                 div()
+                    .relative()
                     .w_full()
                     .h(px(width / PICTURE_SHAPE))
                     .rounded(px(8.))
@@ -849,8 +867,13 @@ impl ArtifactsView {
                     .text_color(p.muted_foreground)
                     .group_hover("artifact", |d| d.border_color(p.foreground))
                     .map(|d| match picture {
-                        Some(picture) => {
-                            d.child(img(picture).size_full().object_fit(ObjectFit::Cover))
+                        Some(picture) => d
+                            .child(img(picture).size_full().object_fit(ObjectFit::Cover))
+                            .when(artifact.kind == ArtifactKind::Video, |d| {
+                                d.child(video_play_badge(32.))
+                            }),
+                        None if artifact.kind == ArtifactKind::Video => {
+                            d.child(video_play_badge(32.))
                         }
                         None => d.child(Icon::new(kind_icon(artifact.kind)).size(px(24.))),
                     }),

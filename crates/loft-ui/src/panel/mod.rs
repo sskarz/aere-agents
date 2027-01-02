@@ -1463,7 +1463,7 @@ impl WorkbenchPanel {
         if !view.read(cx).has_unsaved(cx) || tabs.any(|tab| tab.kind() == kind) {
             return;
         }
-        view.update(cx, |view, _| view.rests());
+        view.update(cx, |view, cx| view.rests(cx));
         let of = id.clone();
         let sub = cx.observe(view, move |this, view, cx| {
             if !view.read(cx).has_unsaved(cx) {

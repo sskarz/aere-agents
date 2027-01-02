@@ -1603,3 +1603,133 @@ async fn live_an_artifact_opens_and_its_agent_hears_what_went_wrong() {
     lead.asks(open(None)).await.unwrap_err();
     lead.core().shutdown().await;
 }
+
+#[tokio::test]
+async fn video_artifacts_validate_version_comment_place_and_save() {
+    let mut machine = Machine::new(rest, rest);
+    let home = tempfile::tempdir().unwrap();
+    let paths = loft_config::Paths::new(home.path().to_owned());
+    machine.paths = Some(paths.clone());
+    let lead = Lead::on(machine).await;
+    let work = lead.machine.path("work");
+    let mp4 = b"\x00\x00\x00\x10ftypisom\x00\x00\x00\x00";
+    let mov = b"\x00\x00\x00\x10ftypqt  \x00\x00\x00\x00";
+    std::fs::write(work.join("demo.mp4"), mp4).unwrap();
+    std::fs::write(work.join("demo.mov"), mov).unwrap();
+    std::fs::write(work.join("fake.mp4"), b"not a video").unwrap();
+    std::fs::write(lead.machine.path("outside.mp4"), mp4).unwrap();
+
+    let mate = lead.mate();
+    // Refuses content, fake bytes, and outside path.
+    let no_content = mate
+        .refused(
+            "create_artifact",
+            json!({ "title": "Demo", "kind": "video", "content": "x" }),
+        )
+        .await;
+    assert!(no_content.contains("not content"), "{no_content}");
+    let bad_magic = mate
+        .refused(
+            "create_artifact",
+            json!({ "title": "Demo", "kind": "video", "path": "fake.mp4" }),
+        )
+        .await;
+    assert!(bad_magic.contains("MP4, MOV or WebM"), "{bad_magic}");
+    let outside = mate
+        .refused(
+            "create_artifact",
+            json!({ "title": "Demo", "kind": "video", "path": "../outside.mp4" }),
+        )
+        .await;
+    assert!(outside.contains("outside your working folder"), "{outside}");
+
+    // Creates v1 (.mp4), lists, reads metadata, updates to v2 (.mov), clones with based_on, refuses edit.
+    let created = mate
+        .does(
+            "create_artifact",
+            json!({ "title": "Walkthrough", "kind": "video", "path": "demo.mp4" }),
+        )
+        .await;
+    assert!(created.contains("(video, v1"), "{created}");
+    let listed = mate.does("list_artifacts", json!({})).await;
+    assert!(listed.contains("Walkthrough · video · v1"), "{listed}");
+    let metadata = mate
+        .does("read_artifact", json!({ "artifact": "a1" }))
+        .await;
+    assert!(metadata.contains("a1 · video · v1 of 1"), "{metadata}");
+    assert!(metadata.contains("video.mp4"), "{metadata}");
+
+    let updated = mate
+        .does(
+            "update_artifact",
+            json!({ "artifact": "a1", "path": "demo.mov", "note": "Retake" }),
+        )
+        .await;
+    assert!(updated.contains("v2 (Retake)"), "{updated}");
+
+    let cloned = mate
+        .does(
+            "create_artifact",
+            json!({ "title": "Walkthrough copy", "kind": "video", "based_on": "a1@v1" }),
+        )
+        .await;
+    assert!(cloned.contains("based on a1 v1"), "{cloned}");
+
+    let no_edit = mate
+        .refused(
+            "edit_artifact",
+            json!({
+                "artifact": "a1",
+                "note": "edit",
+                "edits": [{ "old_text": "a", "new_text": "b" }]
+            }),
+        )
+        .await;
+    assert!(no_edit.contains("is a video"), "{no_edit}");
+
+    // Protocol metadata, comments, PlaceArtifact, SaveArtifact, and CopyArtifact refusal.
+    let items = all(lead.core(), &lead.project).await;
+    let video = items.iter().find(|one| one.handle == "a1").unwrap();
+    assert_eq!((video.kind, video.version), (ArtifactKind::Video, 2));
+    let (_, versions, _) = read(lead.core(), &video.id).await;
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0].formats, vec![ArtifactFormat::Video]);
+    assert_eq!(versions[0].video, "mov");
+    assert_eq!(versions[1].video, "mp4");
+
+    let add = Request::AddArtifactComment {
+        artifact_id: video.id.clone(),
+        version: 2,
+        anchor: json!({ "what": "video" }),
+        body: "Trim the intro".into(),
+    };
+    let (_, _, comments) = whole(lead.core(), add).await;
+    assert_eq!(comments[0].place, "On the video");
+
+    let Ok(Response::Text { text }) = lead
+        .asks(Request::PlaceArtifact {
+            artifact_id: video.id.clone(),
+            version: 2,
+        })
+        .await
+    else {
+        panic!("expected placed video path");
+    };
+    let placed = PathBuf::from(text);
+    assert_eq!(placed.extension().and_then(|e| e.to_str()), Some("mov"));
+    assert_eq!(std::fs::read(&placed).unwrap(), mov);
+
+    let saved_to = home.path().join("export.mov");
+    assert!(lead.saved(video, ArtifactFormat::Video, &saved_to).await);
+    assert_eq!(std::fs::read(&saved_to).unwrap(), mov);
+
+    let copied = lead
+        .asks(Request::CopyArtifact {
+            artifact_id: video.id.clone(),
+            version: 2,
+            frame: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(copied.code, ErrorCode::BadRequest);
+}

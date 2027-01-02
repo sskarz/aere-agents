@@ -6,7 +6,9 @@
 //! the card is drawn, and again when the artifact changes. Titles and notes are an agent's words: shown as text, and nothing more.
 
 use super::Asking;
-use super::artifacts::{PAUSE, TITLE_CHARACTERS, ask, kind_icon, kind_name, title};
+use super::artifacts::{
+    PAUSE, TITLE_CHARACTERS, ask, kind_icon, kind_name, title, video_play_badge,
+};
 use super::naming::{NameField, Named};
 use crate::buttons::{self, Fits as _};
 use crate::command_text::words_on_a_line;
@@ -484,7 +486,9 @@ fn picture_of(
     p: &Palette,
 ) -> gpui_kit::Div {
     let icon = Icon::new(kind.map_or(IconName::Layers, kind_icon)).size(px(height / 3.));
+    let is_video = kind == Some(ArtifactKind::Video);
     div()
+        .relative()
         .flex_none()
         .w(px(width))
         .h(px(height))
@@ -498,7 +502,12 @@ fn picture_of(
         .items_center()
         .justify_center()
         .map(|d| match picture {
-            Some(picture) => d.child(img(picture).size_full().object_fit(ObjectFit::Cover)),
+            Some(picture) => d
+                .child(img(picture).size_full().object_fit(ObjectFit::Cover))
+                .when(is_video, |d| {
+                    d.child(video_play_badge((height * 0.48).clamp(18., 28.)))
+                }),
+            None if is_video => d.child(video_play_badge((height * 0.48).clamp(18., 28.))),
             None => d.child(icon),
         })
 }

@@ -5,6 +5,8 @@ pub const CONTENT_BYTES: usize = 2_000_000;
 pub const VERSION_BYTES: usize = 25 * 1_024 * 1_024;
 pub const FILES_PER_VERSION: usize = 200;
 pub const FILE_BYTES: usize = 20 * 1_024 * 1_024;
+/// A video artifact file (and version): MP4, MOV or WebM.
+pub const VIDEO_BYTES: usize = 50 * 1_024 * 1_024;
 pub const SVG_BYTES: usize = 2 * 1_024 * 1_024;
 /// A document or a diagram's text, which is read whole to be drawn.
 pub const TEXT_BYTES: usize = 2 * 1_024 * 1_024;

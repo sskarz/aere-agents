@@ -65,6 +65,11 @@ pub(crate) fn player_filling(
     imp::element(key, path, true, window, cx)
 }
 
+/// Drop any cached player for `path` and release its native resources immediately.
+pub(crate) fn forget(path: &Path, cx: &mut App) {
+    imp::forget(path, cx);
+}
+
 /// "0:07", "12:40", "1:02:05".
 #[cfg_attr(
     not(any(target_os = "macos", target_arch = "wasm32")),
@@ -98,6 +103,8 @@ mod imp {
     ) -> AnyElement {
         div().into_any_element()
     }
+
+    pub(super) fn forget(_: &Path, _: &mut App) {}
 }
 
 #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
@@ -655,6 +662,39 @@ mod imp {
         let players = &mut cx.global_mut::<Players>().0;
         for place in gone {
             players.remove(&place);
+        }
+    }
+
+    /// Drop any cached player for `path`, pausing and releasing its native handles right away.
+    pub(super) fn forget(path: &Path, cx: &mut App) {
+        let Some(players) = cx.try_global::<Players>() else {
+            return;
+        };
+        let gone: Vec<(String, Entity<Player>)> = players
+            .0
+            .iter()
+            .filter(|(_, player)| player.read(cx).path == path)
+            .map(|(place, player)| (place.clone(), player.clone()))
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        {
+            let players = &mut cx.global_mut::<Players>().0;
+            for (place, _) in &gone {
+                players.remove(place);
+            }
+        }
+        for (_, player) in gone {
+            player.update(cx, |player, cx| {
+                player.playing = false;
+                player.awaiting = None;
+                player.rest = None;
+                player.native = None;
+                if let Some(frame) = player.frame.take() {
+                    backend::release(frame, cx);
+                }
+            });
         }
     }
 

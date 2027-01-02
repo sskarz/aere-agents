@@ -49,7 +49,7 @@ impl SpecKind {
             Kind::Slides => Self::Slides,
             Kind::Page => Self::Page,
             Kind::Diagram => Self::Diagram,
-            Kind::Image => return None,
+            Kind::Image | Kind::Video => return None,
         })
     }
 }

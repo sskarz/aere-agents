@@ -24,16 +24,19 @@ pub enum Kind {
     Diagram,
     /// PNG, JPEG, WebP or GIF.
     Image,
+    /// MP4, MOV or WebM.
+    Video,
 }
 
 impl Kind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Page,
         Self::Design,
         Self::Slides,
         Self::Doc,
         Self::Diagram,
         Self::Image,
+        Self::Video,
     ];
 
     /// "page"
@@ -45,6 +48,7 @@ impl Kind {
             Self::Doc => "doc",
             Self::Diagram => "diagram",
             Self::Image => "image",
+            Self::Video => "video",
         }
     }
 
@@ -119,6 +123,11 @@ impl Payload {
             Kind::Image => {
                 return Problem::refused(
                     "An image needs path (a PNG, JPEG, WebP or GIF file), not content.",
+                );
+            }
+            Kind::Video => {
+                return Problem::refused(
+                    "A video needs path (an MP4, MOV or WebM file), not content.",
                 );
             }
         };
@@ -222,8 +231,8 @@ impl Payload {
                     shown_name(name)
                 ));
             }
-            if data.len() > file_limit(name) {
-                return Problem::refused(over_file_limit(name));
+            if data.len() > file_limit_for(kind, name) {
+                return Problem::refused(over_file_limit_for(kind, name));
             }
         }
         if matches!(kind, Kind::Doc | Kind::Diagram)
@@ -238,7 +247,9 @@ impl Payload {
             ));
         }
         // (PowerShell writes it with ">". A page in it would be shown as its text.)
-        if kind != Kind::Image && files.get(&entry).is_some_and(|data| is_wide(data)) {
+        if !matches!(kind, Kind::Image | Kind::Video)
+            && files.get(&entry).is_some_and(|data| is_wide(data))
+        {
             return Problem::refused(format!(
                 "{} is UTF-16 text. Save it as UTF-8.",
                 shown_name(&entry)
@@ -273,8 +284,12 @@ impl Payload {
             widthless: Vec::new(),
             diagnostics,
         };
-        if payload.bytes() > limits::VERSION_BYTES {
-            return Problem::refused("Over 25 MB, the limit for one version.");
+        if payload.bytes() > version_limit(kind) {
+            return Problem::refused(if kind == Kind::Video {
+                "Over 50 MB, the limit for one video version."
+            } else {
+                "Over 25 MB, the limit for one version."
+            });
         }
         if !payload.files.contains_key(&payload.entry) {
             return Problem::refused(format!("{} is missing.", shown_name(&payload.entry)));
@@ -402,6 +417,11 @@ impl Payload {
                 merged.extend(incoming.files.clone());
                 Self::checked(kind, incoming.entry().to_owned(), merged)
             }
+            Kind::Video => {
+                merged.retain(|name, _| !name.starts_with("video."));
+                merged.extend(incoming.files.clone());
+                Self::checked(kind, incoming.entry().to_owned(), merged)
+            }
             Kind::Diagram => {
                 for name in ["diagram.mmd", "diagram.svg"] {
                     if incoming.entry() != name {
@@ -452,7 +472,7 @@ impl Payload {
     /// A folder handed over on top of a base: only the files in the folder are replaced or added.
     pub(crate) fn overlay_folder(base: &Self, incoming: &Files) -> Result<Self, Problem> {
         let kind = base.kind;
-        if matches!(kind, Kind::Image | Kind::Diagram) {
+        if matches!(kind, Kind::Image | Kind::Video | Kind::Diagram) {
             return Problem::refused(format!(
                 "A {} is one file: pass the file's path, not a folder.",
                 kind.name()
@@ -493,11 +513,35 @@ pub(crate) fn file_limit(name: &str) -> usize {
     }
 }
 
+pub(crate) fn file_limit_for(kind: Kind, name: &str) -> usize {
+    if kind == Kind::Video {
+        limits::VIDEO_BYTES
+    } else {
+        file_limit(name)
+    }
+}
+
+pub(crate) fn version_limit(kind: Kind) -> usize {
+    if kind == Kind::Video {
+        limits::VIDEO_BYTES
+    } else {
+        limits::VERSION_BYTES
+    }
+}
+
 pub(crate) fn over_file_limit(name: &str) -> String {
     format!(
         "{} is over the limit for one file (20 MB, SVG 2 MB).",
         shown_name(name)
     )
+}
+
+pub(crate) fn over_file_limit_for(kind: Kind, name: &str) -> String {
+    if kind == Kind::Video {
+        format!("{} is over the 50 MB limit for a video.", shown_name(name))
+    } else {
+        over_file_limit(name)
+    }
 }
 
 /// A file's name with its folders, as Aere stores and serves it: never a way up or out, nothing that doesn't show, and no part that begins
@@ -553,6 +597,55 @@ pub(crate) fn image_type(data: &[u8]) -> Option<&'static str> {
         ] => Some("webp"),
         _ => None,
     }
+}
+
+/// What a video is by its first bytes: "mp4", "mov" or "webm".
+/// Rejects non-video ISO BMFF containers (HEIC, AVIF, M4A) and Matroska (.mkv).
+pub(crate) fn video_type(data: &[u8], ext: &str) -> Option<&'static str> {
+    if data.len() >= 12 && &data[4..8] == b"ftyp" {
+        let size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+        if size < 12 {
+            return None;
+        }
+        let brand = &data[8..12];
+        if brand == b"qt  " {
+            return Some("mov");
+        }
+        let is_mp4_video = matches!(
+            brand,
+            b"isom"
+                | b"iso2"
+                | b"iso3"
+                | b"iso4"
+                | b"iso5"
+                | b"iso6"
+                | b"mp41"
+                | b"mp42"
+                | b"avc1"
+                | b"M4V "
+                | b"M4VP"
+                | b"dash"
+                | b"MSNV"
+                | b"3gp4"
+                | b"3gp5"
+                | b"3gp6"
+                | b"3gp7"
+                | b"3g2a"
+        );
+        if is_mp4_video {
+            return Some(if ext == "mov" { "mov" } else { "mp4" });
+        }
+        return None;
+    }
+    if data.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        let head = &data[..data.len().min(64)];
+        let has_webm = head.windows(4).any(|window| window == b"webm");
+        let has_mkv = head.windows(8).any(|window| window == b"matroska");
+        if has_webm || (ext == "webm" && !has_mkv) {
+            return Some("webm");
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -911,6 +1004,60 @@ mod tests {
             assert!(refusal(text(kind, limits::TEXT_BYTES + 1)).contains("is over 2 MB"));
         }
         assert!(text(Kind::Page, limits::TEXT_BYTES + 1).is_ok());
+    }
+
+    #[test]
+    fn a_video_is_what_its_bytes_say() {
+        let ftyp = |brand: &[u8; 4]| {
+            let mut data = vec![0, 0, 0, 16, b'f', b't', b'y', b'p'];
+            data.extend_from_slice(brand);
+            data.extend_from_slice(&[0, 0, 0, 0]);
+            data
+        };
+        assert_eq!(video_type(&ftyp(b"isom"), "mp4"), Some("mp4"));
+        assert_eq!(video_type(&ftyp(b"mp42"), "mp4"), Some("mp4"));
+        assert_eq!(video_type(&ftyp(b"avc1"), ""), Some("mp4"));
+        assert_eq!(video_type(&ftyp(b"qt  "), "mov"), Some("mov"));
+        assert_eq!(video_type(&ftyp(b"qt  "), "mp4"), Some("mov"));
+        assert_eq!(video_type(&ftyp(b"isom"), "mov"), Some("mov"));
+        let webm = b"\x1A\x45\xDF\xA3\x9F\x42\x82\x84webm";
+        assert_eq!(video_type(webm, "webm"), Some("webm"));
+        assert_eq!(video_type(webm, ""), Some("webm"));
+        assert_eq!(
+            video_type(b"\x1A\x45\xDF\xA3\x01\x02", "webm"),
+            Some("webm")
+        );
+        // Non-video containers and malformed headers are refused.
+        for (other, ext) in [
+            (&b""[..], "mp4"),
+            (&b"\x89PNG\r\n"[..], "mp4"),
+            (&b"<html></html>"[..], "mp4"),
+            (&b"\x00\x00\x00\x08ftypisom"[..], "mp4"),
+            (&b"\x00\x00\x00\x10ftypis"[..], "mp4"),
+            (&b"\x1A\x45\xDF\xA3\x42\x82\x88matroska"[..], "webm"),
+            (&b"\x1A\x45\xDF\xA3\x01\x02"[..], "mkv"),
+        ] {
+            assert_eq!(video_type(other, ext), None, "{ext}");
+        }
+        for bad_brand in [b"heic", b"avif", b"M4A ", b"jp2 "] {
+            assert_eq!(video_type(&ftyp(bad_brand), "mp4"), None);
+        }
+    }
+
+    #[test]
+    fn video_payload_rules_and_limits() {
+        assert!(refusal(Payload::from_content("x", Kind::Video)).contains("not content"));
+        let mp4 = Payload::single(Kind::Video, "video.mp4", vec![0; 16]).unwrap();
+        let mov = Payload::single(Kind::Video, "video.mov", vec![1; 16]).unwrap();
+        let overlaid = Payload::overlay_payload(&mp4, &mov).unwrap();
+        assert_eq!(overlaid.entry(), "video.mov");
+        assert_eq!(overlaid.files().len(), 1);
+        assert!(refusal(Payload::overlay_folder(&mp4, mov.files())).contains("not a folder"));
+        // Video allows >25 MB (up to 50 MB) and refuses >50 MB.
+        let big = Payload::single(Kind::Video, "video.mp4", vec![0; limits::VERSION_BYTES + 1]);
+        assert!(big.is_ok());
+        let too_big = Payload::single(Kind::Video, "video.mp4", vec![0; limits::VIDEO_BYTES + 1]);
+        assert!(refusal(too_big).contains("50 MB"));
     }
 
     #[test]

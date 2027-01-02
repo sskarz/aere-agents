@@ -630,7 +630,7 @@ fn create_artifact(spec_override: bool) -> Tool {
             "based_on",
             Schema::text().about("Same-project id, e.g. a4 or a4@v2."),
         ),
-        ("content", Schema::text().about("Not for images.")),
+        ("content", Schema::text().about("Not for images or videos.")),
         (
             "kind",
             Schema::one_of(ArtifactKind::ALL.map(ArtifactKind::name)),
@@ -653,7 +653,7 @@ fn create_artifact(spec_override: bool) -> Tool {
         Name::CreateArtifact,
         Does::Change,
         "Save something for the person to keep: design (HTML mockups/pages on canvas), slides, doc (Markdown), diagram \
-         (Mermaid/SVG) or image. Give `content` or `path` (inside your working folder), not both, or `based_on` (e.g. \
+         (Mermaid/SVG), image or video. Give `content` or `path` (inside your working folder), not both, or `based_on` (e.g. \
          a13 or a13@v2) to copy/overlay; never for code changes. Details in aere-artifacts skill.",
         Schema {
             properties: Some(props.into_iter().collect()),

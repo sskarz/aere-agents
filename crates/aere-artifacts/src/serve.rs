@@ -291,7 +291,7 @@ impl Shown {
                     .map(|file| format!("{}/{file}", self.origin()))
                     .join(" "),
             };
-            let elsewhere = if self.kind == Kind::Doc {
+            let elsewhere = if matches!(self.kind, Kind::Doc | Kind::Video) {
                 NOWHERE
             } else {
                 STYLES
@@ -328,7 +328,7 @@ impl Shown {
         if scheme.eq_ignore_ascii_case("https")
             && path.starts_with('/')
             && LIBRARIES.into_iter().any(is)
-            && self.kind != Kind::Doc
+            && !matches!(self.kind, Kind::Doc | Kind::Video)
         {
             return Asked::Library;
         }
@@ -558,10 +558,17 @@ impl Artifacts {
             }),
             VIEW_FILE if shown.kind != Kind::Page => {
                 let entry = self.entry_now(shown)?;
-                stored(&entry)?.map(|data| {
-                    let html = view_html(shown.kind, &entry, &data);
-                    ("text/html", shown.with_policy(html.as_bytes(), "").into())
-                })
+                if matches!(shown.kind, Kind::Image | Kind::Video) {
+                    (name_of(&self.db, id, version, &entry)?.is_some()).then(|| {
+                        let html = view_html(shown.kind, &entry, &[]);
+                        ("text/html", shown.with_policy(html.as_bytes(), "").into())
+                    })
+                } else {
+                    stored(&entry)?.map(|data| {
+                        let html = view_html(shown.kind, &entry, &data);
+                        ("text/html", shown.with_policy(html.as_bytes(), "").into())
+                    })
+                }
             }
             file if is_safe_name(file) => {
                 // (A frame of a design, played: as its dials stand.)
@@ -641,6 +648,7 @@ fn mime(file: &str) -> &'static str {
         "ttf" => "font/ttf",
         "otf" => "font/otf",
         "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
         "webm" => "video/webm",
         "mp3" => "audio/mpeg",
         "md" | "mmd" | "txt" => "text/plain",
@@ -1323,5 +1331,49 @@ mod tests {
             panic!()
         };
         assert!(String::from_utf8_lossy(&page.body).contains(">Next</h1>"));
+    }
+
+    #[test]
+    fn a_video_view_serves_with_strict_policy_and_video_mime() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut all = Artifacts::open(&folder.path().join("a.db")).unwrap();
+        let by = crate::Maker {
+            place: crate::Place::Chats,
+            chat: Uuid::from_u128(1),
+            label: "chat".into(),
+            agent: "claude".into(),
+            earlier: vec![],
+            turn_ms: None,
+        };
+        let bytes = b"\x00\x00\x00\x10ftypqt  \x00\x00\x00\x00".to_vec();
+        let payload = crate::Payload::single(Kind::Video, "video.mov", bytes.clone()).unwrap();
+        let id = Uuid::from_u128(9);
+        all.create(id, "Clip", "", &payload, &by, 1).unwrap();
+        let shown = all.show(id, 1, Origin::Web).unwrap().unwrap();
+        let Answer::Response(page) = all.answer(&shown, "GET", &shown.address()).unwrap() else {
+            panic!("expected view response")
+        };
+        let html = String::from_utf8(page.body.into()).unwrap();
+        assert!(html.contains("<video class=\"video\""), "{html}");
+        assert!(html.contains("src=\"video.mov\""), "{html}");
+        assert_eq!(
+            all.answer(&shown, "GET", "https://cdn.jsdelivr.net/npm/a.js")
+                .unwrap(),
+            Answer::Refused
+        );
+        let clip_url = format!("{}/video.mov", shown.origin());
+        let Answer::Response(clip) = all.answer(&shown, "GET", &clip_url).unwrap() else {
+            panic!("expected clip response")
+        };
+        assert_eq!(clip.status, 200);
+        assert_eq!(clip.body.as_ref(), bytes.as_slice());
+        assert!(
+            clip.headers
+                .iter()
+                .any(|(k, v)| *k == "Content-Type" && v == "video/quicktime")
+        );
+        assert_eq!(mime("video.mp4"), "video/mp4");
+        assert_eq!(mime("video.mov"), "video/quicktime");
+        assert_eq!(mime("video.webm"), "video/webm");
     }
 }

@@ -406,6 +406,7 @@ pub(crate) fn kind_of(kind: Kind) -> ArtifactKind {
         Kind::Doc => ArtifactKind::Doc,
         Kind::Diagram => ArtifactKind::Diagram,
         Kind::Image => ArtifactKind::Image,
+        Kind::Video => ArtifactKind::Video,
     }
 }
 
@@ -417,6 +418,7 @@ fn from_tool(kind: ToolKind) -> Kind {
         ToolKind::Doc => Kind::Doc,
         ToolKind::Diagram => Kind::Diagram,
         ToolKind::Image => Kind::Image,
+        ToolKind::Video => Kind::Video,
     }
 }
 
@@ -428,6 +430,7 @@ fn to_tool(kind: Kind) -> ToolKind {
         Kind::Doc => ToolKind::Doc,
         Kind::Diagram => ToolKind::Diagram,
         Kind::Image => ToolKind::Image,
+        Kind::Video => ToolKind::Video,
     }
 }
 
@@ -439,6 +442,7 @@ fn format_of(format: Format) -> ArtifactFormat {
         Format::Mermaid => ArtifactFormat::Mermaid,
         Format::Svg => ArtifactFormat::Svg,
         Format::Image => ArtifactFormat::Image,
+        Format::Video => ArtifactFormat::Video,
         Format::Pdf => ArtifactFormat::Pdf,
         Format::Png => ArtifactFormat::Png,
         Format::Frames => ArtifactFormat::Frames,
@@ -514,9 +518,15 @@ fn versions(all: &Artifacts, artifact: &Artifact) -> Result<Vec<ArtifactVersion>
         let files = all.files(artifact.id, one.version)?.len();
         let formats = aere_artifacts::formats(artifact.kind, &one.entry, files);
         let is_picture = formats.contains(&Format::Image);
+        let is_video = formats.contains(&Format::Video);
         versions.push(ArtifactVersion {
             picture: if is_picture {
                 Format::Image.extension(&one.entry)
+            } else {
+                String::new()
+            },
+            video: if is_video {
+                Format::Video.extension(&one.entry)
             } else {
                 String::new()
             },
@@ -1412,6 +1422,8 @@ fn look(
                     Problem::Failed(format!("{artifact} lost the file of v{version}."))
                 })?);
                 words::Body::Picture(String::new())
+            } else if found.kind == Kind::Video && this.is_some() && name == entry {
+                words::Body::Binary
             } else {
                 let read = all.read_range(&found, Some(version), file.as_deref(), offset, limit)?;
                 // (Of a part it doesn't know what the person changed in the rest.)
@@ -2366,6 +2378,12 @@ impl Core {
             return Ok(Response::ArtifactCopy { text: None, png });
         }
         let (id, kind) = (artifact.id, artifact.kind);
+        if kind == Kind::Video {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "Videos can’t be copied to the clipboard. Save it instead.",
+            ));
+        }
         let payload = self.for_person(move |all| all.payload(id, version)).await?;
         let (mut text, mut png) = (None, None);
         if kind == Kind::Image {

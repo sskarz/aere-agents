@@ -29,8 +29,8 @@ const MAX_TITLE: usize = 80;
 const MAX_NAME_BYTES: usize = 1_024;
 /// One is 480 by 300, and the engine gives none that is larger than this.
 const MAX_PICTURE_BYTES: usize = 200 * 1_024;
-/// Files that a phone gets in parts, so that each part is of the same bytes. No single one is larger.
-const MAX_SERVED_BYTES: usize = 32 * 1_024 * 1_024;
+/// Files that a phone gets in parts, so that each part is of the same bytes. Fits a 50 MB video artifact.
+const MAX_SERVED_BYTES: usize = 64 * 1_024 * 1_024;
 const SERVED_TIME: Duration = Duration::from_secs(60);
 
 type Key = (Uuid, u32, String, String);
@@ -115,6 +115,7 @@ pub(crate) fn kind(kind: ArtifactKind) -> &'static str {
         ArtifactKind::Doc => "doc",
         ArtifactKind::Diagram => "diagram",
         ArtifactKind::Image => "image",
+        ArtifactKind::Video => "video",
     }
 }
 
@@ -532,12 +533,12 @@ mod tests {
         let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
         let key = |id: Uuid, name: &str| (id, 1, name.to_owned(), "s".to_owned());
         let mut served = Served::default();
-        served.put(key(a, "1"), file(20 << 20), now);
-        served.put(key(a, "2"), file(10 << 20), now);
+        served.put(key(a, "1"), file(40 << 20), now);
+        served.put(key(a, "2"), file(20 << 20), now);
         let later = now + Duration::from_secs(30);
         assert!(served.get(&key(a, "1"), later).is_some());
         // The one asked for longest ago makes room.
-        served.put(key(b, "3"), file(5 << 20), later);
+        served.put(key(b, "3"), file(10 << 20), later);
         assert!(served.get(&key(a, "2"), later).is_none());
         assert!(served.get(&key(a, "1"), later).is_some());
         served.forget(a);

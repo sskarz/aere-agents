@@ -45,6 +45,7 @@ pub(crate) mod thread_panel;
 pub(crate) mod thread_row;
 pub(crate) mod threads;
 pub(crate) mod tools;
+mod video_artifact;
 
 pub(crate) use thread_row::tip;
 

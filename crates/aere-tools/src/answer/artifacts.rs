@@ -204,6 +204,8 @@ pub enum Body {
     },
     /// A PNG, in Base64.
     Picture(String),
+    /// A binary file (e.g. video) whose files and versions are listed without raw bytes.
+    Binary,
 }
 
 pub struct Past {
@@ -235,6 +237,7 @@ pub fn read(read: Read, nonce: Nonce) -> Answer {
     }
     let picture = match read.body {
         Body::Picture(picture) => Some(picture),
+        Body::Binary => None,
         Body::Text {
             text,
             offset,
@@ -373,6 +376,8 @@ pub enum Problem {
     },
     /// Only its file can be replaced.
     IsImage(ArtifactId),
+    /// Only its file can be replaced.
+    IsVideo(ArtifactId),
     /// The latest version has no such file, or it isn't text.
     NoTextFile {
         artifact: ArtifactId,
@@ -430,6 +435,9 @@ impl From<Problem> for Refusal {
             Problem::NotText(file) => format!("{} isn't text.", plain(&file, 200)),
             Problem::IsImage(id) => {
                 format!("{id} is an image; replace it with update_artifact and path.")
+            }
+            Problem::IsVideo(id) => {
+                format!("{id} is a video; replace it with update_artifact and path.")
             }
             Problem::NoTextFile {
                 artifact,

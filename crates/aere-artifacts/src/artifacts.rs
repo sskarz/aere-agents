@@ -1140,11 +1140,20 @@ impl Artifacts {
     ) -> Result<Saved, Problem> {
         self.by_hands(by, |all, hands| {
             all.change(id, by, now, |db, artifact| {
-                if artifact.kind == Kind::Image {
-                    return Err(Problem::Slip(format!(
-                        "{} is an image; replace it with update_artifact and path.",
-                        artifact.handle()
-                    )));
+                match artifact.kind {
+                    Kind::Image => {
+                        return Err(Problem::Slip(format!(
+                            "{} is an image; replace it with update_artifact and path.",
+                            artifact.handle()
+                        )));
+                    }
+                    Kind::Video => {
+                        return Err(Problem::Slip(format!(
+                            "{} is a video; replace it with update_artifact and path.",
+                            artifact.handle()
+                        )));
+                    }
+                    Kind::Page | Kind::Design | Kind::Slides | Kind::Doc | Kind::Diagram => {}
                 }
                 let latest = payload_of(db, artifact, artifact.latest)?
                     .ok_or_else(|| files_missing(artifact))?;

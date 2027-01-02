@@ -1287,3 +1287,54 @@ async fn it_says_when_it_wants_to_look_again() {
     room.settle().await;
     assert!(is_soon(&room));
 }
+
+#[tokio::test]
+async fn a_phone_receives_video_artifact_metadata_thumbnail_and_chunks() {
+    let mut room = with_kind(ArtifactKind::Video);
+    let clip = vec![0x2A; MAX_PART_BYTES + 24];
+    {
+        let mut state = room.engine.state();
+        let (_, ref mut thing, ref mut files) = state.made[0];
+        thing.is_alone = true;
+        thing.picture = Some(vec![0x89, b'P', b'N', b'G']);
+        for version in &mut thing.versions {
+            version.file = "video.mp4".into();
+            version.view = ".aere-view.html".into();
+        }
+        files.push(("video.mp4", clip.clone()));
+    }
+    let conn = room.phone().await;
+    let shown = look(&mut room, conn, PROJECT, MADE, None).await;
+    assert_eq!(shown.state, ArtifactState::Here);
+    assert_eq!(shown.kind.as_deref(), Some("video"));
+    assert_eq!(shown.file.as_deref(), Some("video.mp4"));
+    assert_eq!(shown.view.as_deref(), Some(".aere-view.html"));
+    assert_eq!(
+        shown.picture,
+        Some(aere_wire::Bytes(vec![0x89, b'P', b'N', b'G']))
+    );
+    assert_eq!(shown.comments, None);
+    assert_eq!(shown.is_working, None);
+    assert_eq!(shown.is_typed_in, None);
+
+    let mut received = Vec::new();
+    for from in [0, MAX_PART_BYTES as i64] {
+        let chunk = look(
+            &mut room,
+            conn,
+            PROJECT,
+            MADE,
+            Some(part("video.mp4", from)),
+        )
+        .await;
+        let p = chunk.part.expect("video part");
+        assert_eq!((p.from, p.total), (from, clip.len() as i64));
+        received.extend_from_slice(&p.data.0);
+    }
+    assert_eq!(received, clip);
+
+    // Design edits are refused on video artifacts.
+    let change = change_edit(&Uuid::new_v4().to_string().to_uppercase(), "design", "v2");
+    let problem = room.press(conn, &edit("a", PROJECT, MADE, change)).await;
+    assert_eq!(problem.as_deref(), Some("That isn\u{2019}t a design."));
+}

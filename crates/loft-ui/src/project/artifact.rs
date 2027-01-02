@@ -57,7 +57,7 @@ pub(crate) struct ArtifactView {
     pub(super) store: Entity<AppStore>,
     pub(super) id: ArtifactId,
     pub(super) artifact: Option<ArtifactInfo>,
-    versions: Vec<ArtifactVersion>,
+    pub(super) versions: Vec<ArtifactVersion>,
     asking: Asking,
     was_connected: bool,
     /// What the page of the latest version said went wrong.
@@ -69,10 +69,12 @@ pub(crate) struct ArtifactView {
     /// It was deleted just now, and the engine can still take that back.
     undo: Option<Task<()>>,
     /// `None`: the latest, whichever that is.
-    picked: Option<u32>,
+    pub(super) picked: Option<u32>,
     shown: Option<Shown>,
     /// Another version is being made ready. The one before stands until it is there.
     next: Option<Shown>,
+    /// Local video playback state for `Kind::Video` artifacts.
+    pub(super) video: super::video_artifact::VideoSlot,
     /// There was a new version, and this is the one before it.
     updated: Option<(u32, Task<()>)>,
     /// Where a link goes that the person pressed.
@@ -83,7 +85,7 @@ pub(crate) struct ArtifactView {
     pub(super) hand: Hand,
     /// Has the keys while the person comments, and the page doesn't.
     pub(super) focus: FocusHandle,
-    _subs: [Subscription; 2],
+    _subs: [Subscription; 3],
 }
 
 impl ArtifactView {
@@ -104,6 +106,7 @@ impl ArtifactView {
                 }
                 this.was_connected = is_connected;
             }),
+            cx.on_release(|this, cx| this.release_video(cx)),
         ];
         let mut this = Self {
             was_connected: store.read(cx).client().is_some(),
@@ -120,6 +123,7 @@ impl ArtifactView {
             picked: None,
             shown: None,
             next: None,
+            video: super::video_artifact::VideoSlot::default(),
             updated: None,
             link: None,
             renaming: None,
@@ -194,6 +198,7 @@ impl ArtifactView {
                 self.is_deleted = true;
                 self.shown = None;
                 self.next = None;
+                self.release_video(cx);
             }
             Err(err) => self.problem = Some(err.message.into()),
         }
@@ -228,10 +233,11 @@ impl ArtifactView {
     }
 
     /// Its tab was closed with something in it that isn't saved. Only that is kept.
-    pub fn rests(&mut self) {
+    pub fn rests(&mut self, cx: &mut Context<Self>) {
         self.shown = None;
         self.next = None;
         self.link = None;
+        self.release_video(cx);
         self.hand.zoom_pct = 100;
         self.leaves_canvas();
         if self.hand.playing.take().is_some() {
@@ -267,6 +273,9 @@ impl ArtifactView {
     /// The version on the screen.
     pub(super) fn version(&self) -> Option<u32> {
         let latest = self.artifact.as_ref().map(|artifact| artifact.version);
+        if self.is_video() {
+            return self.picked.or(latest);
+        }
         self.shown.as_ref()?.what.version.or(latest)
     }
 
@@ -401,6 +410,12 @@ impl ArtifactView {
         let Some(artifact) = &self.artifact else {
             return;
         };
+        if artifact.kind == ArtifactKind::Video {
+            self.shown = None;
+            self.next = None;
+            self.follow_video(cx);
+            return;
+        }
         // The canvas of a design as it is now follows by itself, and so does a document.
         let is_canvas = self.is_typed_in() && self.hand.playing.is_none();
         let version = self.picked.unwrap_or(artifact.version);
@@ -513,14 +528,17 @@ impl ArtifactView {
     fn file_name(&self, format: ArtifactFormat) -> String {
         let version = self.version();
         let version = self.versions.iter().find(|v| Some(v.version) == version);
-        let picture = version.map_or("", |v| v.picture.as_str());
+        let original = match format {
+            ArtifactFormat::Video => version.map_or("", |v| v.video.as_str()),
+            _ => version.map_or("", |v| v.picture.as_str()),
+        };
         let mut title = self.title();
         if format == ArtifactFormat::Png
             && let Some(frame) = self.frame_name()
         {
             title = format!("{title} {frame}");
         }
-        file_name(&title, format, picture)
+        file_name(&title, format, original)
     }
 
     /// The person says where to, and the engine writes it there.
@@ -614,6 +632,7 @@ fn format_name(format: ArtifactFormat, kind: Option<ArtifactKind>) -> &'static s
         ArtifactFormat::Mermaid => "Mermaid",
         ArtifactFormat::Svg => "SVG",
         ArtifactFormat::Image => "Original Image",
+        ArtifactFormat::Video => "Video",
         ArtifactFormat::Pdf => "PDF",
         ArtifactFormat::Png => "PNG",
         ArtifactFormat::Frames if kind == Some(ArtifactKind::Slides) => "PNG, All Slides",
@@ -639,6 +658,10 @@ fn file_name(title: &str, format: ArtifactFormat, picture: &str) -> String {
             .into_iter()
             .find(|ending| ending[1..] == *picture)
             .unwrap_or(""),
+        ArtifactFormat::Video => [".mp4", ".mov", ".webm"]
+            .into_iter()
+            .find(|ending| ending[1..] == *picture)
+            .unwrap_or(".mp4"),
         ArtifactFormat::Folder | ArtifactFormat::Frames => "",
     };
     // (A name that ends in ".exe" would make a program of it.)
@@ -730,6 +753,7 @@ fn copy_words(kind: ArtifactKind, formats: &[ArtifactFormat]) -> &'static str {
         ArtifactKind::Diagram if formats.contains(&ArtifactFormat::Svg) => "Copy SVG",
         ArtifactKind::Diagram => "Copy Mermaid",
         ArtifactKind::Image => "Copy Image",
+        ArtifactKind::Video => "Copy Video",
     }
 }
 
@@ -807,16 +831,22 @@ impl ArtifactView {
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let (formats, kind) = (self.formats(), self.kind());
         move |mut menu, _, _| {
-            if let Some(kind) = kind {
+            let mut has_copy = false;
+            if let Some(kind) = kind
+                && kind != ArtifactKind::Video
+            {
                 let copy = acts(&view, copy_words(kind, &formats), |view, _, cx| {
                     view.copy(cx);
                 });
                 menu = menu.item(copy.icon(IconName::Copy));
+                has_copy = true;
             }
             if !can_save || formats.is_empty() {
                 return menu;
             }
-            menu = menu.separator();
+            if has_copy {
+                menu = menu.separator();
+            }
             for format in formats.iter().copied() {
                 let words = format!("Save as {}…", format_name(format, kind));
                 let save = acts(&view, words, move |view, _, cx| view.save(format, cx));
@@ -1192,13 +1222,20 @@ impl Render for ArtifactView {
         if self.artifact.is_none() {
             return place;
         }
-        let under = self.next.as_ref().map(|next| {
-            // As large as it will be, and out of sight until it has something to show.
-            div().absolute().size_full().child(next.page.clone())
+        let is_video = self.is_video();
+        let video_body = is_video.then(|| self.video_stage(&p, window, cx));
+        let under = (!is_video).then(|| {
+            self.next.as_ref().map(|next| {
+                // As large as it will be, and out of sight until it has something to show.
+                div().absolute().size_full().child(next.page.clone())
+            })
         });
-        let shown = self.page().cloned();
-        // (Nothing gets through to the one under it.)
-        let shown = shown.map(|page| div().absolute().size_full().occlude().child(page));
+        let shown = (!is_video).then(|| {
+            self.page()
+                .cloned()
+                // (Nothing gets through to the one under it.)
+                .map(|page| div().absolute().size_full().occlude().child(page))
+        });
         let stage = div();
         #[cfg(all(test, feature = "test-support"))]
         let stage = stage.debug_selector(|| "artifact page".into());
@@ -1214,10 +1251,11 @@ impl Render for ArtifactView {
                     .overflow_hidden()
                     .track_focus(&self.focus)
                     .claims_press()
-                    .children(under)
-                    .children(shown)
+                    .children(video_body)
+                    .children(under.flatten())
+                    .children(shown.flatten())
                     .children(
-                        (!self.is_design())
+                        (!self.is_design() && !is_video)
                             .then(|| self.comment_layer(&p, cx))
                             .flatten(),
                     )
@@ -1252,6 +1290,24 @@ mod tests {
         assert_eq!(picture("Logo", "webp"), "Logo.webp");
         assert_eq!(picture("run.exe", ""), "run exe");
         assert_eq!(picture("run", "exe"), "run");
+        let video = |title, ending| file_name(title, ArtifactFormat::Video, ending);
+        assert_eq!(video("Demo", "mp4"), "Demo.mp4");
+        assert_eq!(video("Demo", "mov"), "Demo.mov");
+        assert_eq!(video("Demo", "webm"), "Demo.webm");
+        assert_eq!(video("Demo", ""), "Demo.mp4");
+        assert_eq!(video("Demo", "exe"), "Demo.mp4");
+        assert_eq!(
+            format_name(ArtifactFormat::Video, Some(ArtifactKind::Video)),
+            "Video"
+        );
+        assert_eq!(
+            super::super::artifacts::kind_name(ArtifactKind::Video),
+            "Video"
+        );
+        assert_eq!(
+            super::super::artifacts::kind_icon(ArtifactKind::Video),
+            IconName::Film
+        );
     }
 
     #[test]
