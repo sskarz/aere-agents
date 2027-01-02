@@ -235,6 +235,11 @@ pub enum CanvasSaid {
     Dials {
         count: usize,
     },
+    /// Whether the canvas has a change to undo or redo.
+    History {
+        can_undo: bool,
+        can_redo: bool,
+    },
     /// They pressed Escape, and the canvas had no use for it.
     Escape,
     /// They want to see this frame as the page it is
@@ -311,6 +316,10 @@ pub enum CanvasAsk {
         is_cut: bool,
     },
     Paste,
+    /// Undo the last change on the canvas.
+    Undo,
+    /// Redo the last undone change on the canvas.
+    Redo,
     /// The person's keys go elsewhere: what they were typing is done.
     Rest,
     /// What is picked, and which tool it has, for a window that has it open

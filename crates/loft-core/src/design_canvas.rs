@@ -444,6 +444,12 @@ impl Hand {
                 count: count.min(24) as usize,
             });
         }
+        if let Some(history) = what.get("undo") {
+            said.push(CanvasSaid::History {
+                can_undo: history.get("canUndo") == Some(&Value::Bool(true)),
+                can_redo: history.get("canRedo") == Some(&Value::Bool(true)),
+            });
+        }
         if what.contains_key("escape") {
             said.push(CanvasSaid::Escape);
         }
@@ -941,6 +947,8 @@ impl Hand {
             CanvasAsk::Copy { is_cut: false } => return self.key(core, "c").await,
             CanvasAsk::Copy { is_cut: true } => return self.key(core, "x").await,
             CanvasAsk::Paste => return self.key(core, "v").await,
+            CanvasAsk::Undo => "aereCanvas.undo()",
+            CanvasAsk::Redo => "aereCanvas.redo()",
             CanvasAsk::Rest => return self.rests(core).await,
             // (Whoever asks is answered: [`Canvas::says`].)
             CanvasAsk::Say => return,
@@ -965,7 +973,7 @@ impl Hand {
             self.call(core, "aereCanvas.dropPick(); 0".to_owned()).await;
             return Vec::new();
         }
-        let call = "({ picked: aereCanvas.change() || null, tool: canvas.tool, mode: canvas.mode, page: canvas.page || null, zoom: canvas.zoom, dials: aereCanvas.dials() })";
+        let call = "({ picked: aereCanvas.change() || null, tool: canvas.tool, mode: canvas.mode, page: canvas.page || null, zoom: canvas.zoom, dials: aereCanvas.dials(), undo: { canUndo: canvas.past.length > 0, canRedo: canvas.next.length > 0 } })";
         match self.call(core, call.to_owned()).await {
             Some(Value::Object(now)) => self.for_the_person(core, &now).await,
             _ => Vec::new(),
