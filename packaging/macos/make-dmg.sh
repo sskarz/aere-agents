@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build a custom-layout UDZO macOS disk image for Aere Agents using dmgbuild
+# Build a custom-layout ULMO (LZMA) macOS disk image for Aere Agents using dmgbuild
 # (offline hash-verified wheels in packaging/macos/dmg/wheels/).
 # Preserves the signed .app bundle untouched and verifies its code signature
 # inside the mounted DMG unless --no-verify is passed.

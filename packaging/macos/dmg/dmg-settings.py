@@ -19,7 +19,9 @@ license_files = [
     if os.path.exists(os.path.join(stage, name))
 ]
 
-format = "UDZO"
+# ULMO (LZMA) is natively supported since macOS 10.15 (minimum 13.0) and
+# shrinks the disk image ~30% further than UDZO zlib-9.
+format = "ULMO"
 filesystem = "APFS"
 files = [os.path.join(stage, name) for name in [app, *license_files]]
 symlinks = {"Applications": "/Applications"}
