@@ -1402,17 +1402,17 @@ mod tests {
             s.refusal("fake.mp4", Kind::Video)
                 .contains("MP4, MOV or WebM")
         );
-        s.put("audio.mp4", &isobmff(b"isom", Some(b"soun")));
+        s.put("audio.mp4", isobmff(b"isom", Some(b"soun")));
         assert!(
             s.refusal("audio.mp4", Kind::Video)
                 .contains("MP4, MOV or WebM")
         );
-        s.put("photo.mp4", &isobmff(b"heic", Some(b"vide")));
+        s.put("photo.mp4", isobmff(b"heic", Some(b"vide")));
         assert!(
             s.refusal("photo.mp4", Kind::Video)
                 .contains("MP4, MOV or WebM")
         );
-        s.put("movie.webm", &ebml_with_doctype(b"matroska"));
+        s.put("movie.webm", ebml_with_doctype(b"matroska"));
         assert!(
             s.refusal("movie.webm", Kind::Video)
                 .contains("MP4, MOV or WebM")

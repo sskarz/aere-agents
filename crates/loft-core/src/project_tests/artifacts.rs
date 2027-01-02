@@ -1802,9 +1802,21 @@ async fn video_artifacts_validate_version_comment_place_and_save() {
     assert_eq!(chunk1.as_ref(), &mov[..16]);
     assert_eq!(chunk2.as_ref(), &mov[16..32]);
 
-    let saved_to = home.path().join("export.mov");
-    assert!(lead.saved(video, ArtifactFormat::Video, &saved_to).await);
-    assert_eq!(std::fs::read(&saved_to).unwrap(), mov);
+    let saved_v1 = home.path().join("export.mp4");
+    assert!(lead.saved(video, ArtifactFormat::Video, &saved_v1).await);
+    assert_eq!(std::fs::read(&saved_v1).unwrap(), mp4);
+
+    let saved_v2 = home.path().join("export.mov");
+    lead.asks(Request::SaveArtifact {
+        artifact_id: video.id.clone(),
+        version: 2,
+        format: ArtifactFormat::Video,
+        frame: None,
+        to: saved_v2.to_str().unwrap().to_owned(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&saved_v2).unwrap(), mov);
 
     let copied = lead
         .asks(Request::CopyArtifact {

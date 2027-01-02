@@ -178,7 +178,10 @@ impl ArtifactView {
             self.video.path.clone().map(|path| {
                 let open = buttons::main("open-video-player").on_row();
                 #[cfg(all(test, feature = "test-support"))]
-                let open = open.debug_selector(|| "open video player".into());
+                let open = {
+                    use gpui_kit::InteractiveElement as _;
+                    open.debug_selector(|| "open video player".into())
+                };
                 open.icon(IconName::ExternalLink)
                     .label("Open in Player")
                     .on_click(move |_, _, cx| cx.open_with_system(&path))
