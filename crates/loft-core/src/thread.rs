@@ -1024,12 +1024,17 @@ struct ThreadActor {
     dirty: HashSet<ItemId>,
     /// Next coalesced checkpoint deadline for `dirty` items (`None` when clean).
     ///
-    /// Durability contract: during continuous delta streaming, live text is
-    /// checkpointed in a single batched SQLite transaction every `flush_interval`
-    /// (default 250 ms; at most one interval of deltas is buffered before a
-    /// hard crash, with WAL `synchronous=NORMAL`), and flushed synchronously at
-    /// every tool boundary, approval/question prompt, interrupt, turn end,
-    /// `Settle`, and orderly shutdown (`stop_session`).
+    /// Checkpoint contract: during delta streaming, deltas are broadcast
+    /// immediately and live items are checkpointed in a single batched SQLite
+    /// transaction after `flush_interval` (default 250 ms under normal load;
+    /// exponential backoff up to 5 s on write failures or actor delay). Because
+    /// deltas publish before checkpoint commit (and SQLite uses WAL
+    /// `synchronous=NORMAL`), an abrupt crash or power loss can lose deltas
+    /// buffered since the last committed checkpoint. Semantic barriers
+    /// (`ItemStarted`, finalized `ToolInput`, `ToolOutput`, `ItemCompleted`,
+    /// `open_card`, `Interrupt`, `finish_turn`, `Settle`, `write_end`, and
+    /// `stop_session`/shutdown) flush dirty items synchronously without
+    /// discarding `self.dirty` on failure.
     flush_at: Option<tokio::time::Instant>,
     /// Consecutive failed `flush_dirty` attempts (drives bounded retry backoff).
     flush_retries: u32,
@@ -1160,6 +1165,16 @@ impl ThreadActor {
                         self.holds = false;
                         self.waits_for = None;
                         self.stop_session().await;
+                        if !self.dirty.is_empty()
+                            && let Err(err) = self.flush_dirty_before_stop().await
+                        {
+                            tracing::error!(
+                                thread = %self.thread.id,
+                                dirty = self.dirty.len(),
+                                err = %err.message,
+                                "shutdown could not persist dirty streaming items"
+                            );
+                        }
                         if let Err(err) = self.unsay_not_told() {
                             tracing::error!(?err, "keep what was allowed");
                         }
@@ -1296,6 +1311,16 @@ impl ThreadActor {
                     }
                     None => {
                         self.stop_session().await;
+                        if !self.dirty.is_empty()
+                            && let Err(err) = self.flush_dirty_before_stop().await
+                        {
+                            tracing::error!(
+                                thread = %self.thread.id,
+                                dirty = self.dirty.len(),
+                                err = %err.message,
+                                "actor exit could not persist dirty streaming items"
+                            );
+                        }
                         return;
                     }
                 },
@@ -1827,9 +1852,10 @@ impl ThreadActor {
                 background,
                 reply,
             } => {
-                // Persist streamed text up to the interrupt point before
-                // asking the harness to stop.
-                let _ = self.flush_dirty();
+                // Persist streamed text up to the interrupt point; still send
+                // the interrupt even if the checkpoint fails, and surface any
+                // checkpoint error to the caller while retaining dirty retries.
+                let flush_err = self.flush_dirty().err();
                 let alone = background && self.works_on_alone() && !self.starts_again();
                 let mut answer = if by_person {
                     self.stopped_by_person()
@@ -1840,6 +1866,9 @@ impl ThreadActor {
                     self.core.project_work_stopped(&self.thread);
                     self.stop_background();
                     answer = Ok(Response::Ok);
+                }
+                if let (Ok(_), Some(err)) = (&answer, flush_err) {
+                    answer = Err(err);
                 }
                 let _ = reply.send(answer);
             }
@@ -4893,7 +4922,7 @@ impl ThreadActor {
     /// The person is asked, or nothing has changed.
     fn open_card(&mut self, request: RuntimeRequest, native: String) -> CoreResult<()> {
         // Persist any streamed text before pausing on an approval/question prompt.
-        let _ = self.flush_dirty();
+        self.flush_dirty()?;
         let before = (self.thread.status, self.thread.updated_at_ms);
         let id = request.id.clone();
         self.requests.insert(id.clone(), native);
@@ -6276,9 +6305,10 @@ impl ThreadActor {
         self.rests_soon = false;
         self.folders_left = false;
         self.say_what_ends("The agent had to start again for its mode.");
-        if let Err(err) = self.flush_dirty() {
+        if let Err(err) = self.flush_dirty_before_stop().await {
             tracing::error!(
                 thread = %self.thread.id,
+                dirty = self.dirty.len(),
                 err = %err.message,
                 "failed to flush dirty streaming items before stopping session"
             );
@@ -6546,7 +6576,7 @@ impl ThreadActor {
             } => {
                 // Flush any earlier streaming items before crossing an item/tool boundary.
                 if !self.dirty.is_empty() {
-                    let _ = self.flush_dirty();
+                    self.flush_dirty()?;
                 }
                 let mut item = self.new_item(self.turn_id(), body, ItemStatus::InProgress)?;
                 item.parent_id = parent.and_then(|p| {
@@ -6611,7 +6641,7 @@ impl ThreadActor {
                 // input once, whole.
                 if !partial {
                     if !self.dirty.is_empty() {
-                        let _ = self.flush_dirty();
+                        self.flush_dirty()?;
                     }
                     self.core.commit(vec![Event::ItemUpserted { item }])?;
                 }
@@ -6644,7 +6674,7 @@ impl ThreadActor {
                 item.updated_at_ms = now_ms();
                 self.core.live().insert(item_id, item.clone());
                 if !self.dirty.is_empty() {
-                    let _ = self.flush_dirty();
+                    self.flush_dirty()?;
                 }
                 self.core.commit(vec![Event::ItemUpserted { item }])?;
             }
@@ -6693,7 +6723,7 @@ impl ThreadActor {
                     self.flush_at = None;
                     self.flush_retries = 0;
                 } else {
-                    let _ = self.flush_dirty();
+                    self.flush_dirty()?;
                 }
                 // Pictures an earlier answer (`ToolOutput`) brought stay
                 // unless this one has its own.
@@ -7193,9 +7223,15 @@ impl ThreadActor {
         if self.dirty.is_empty() {
             self.flush_at = None;
             self.flush_retries = 0;
-        } else {
-            // Flush retained background streaming items at turn completion.
-            let _ = self.flush_dirty();
+        } else if let Err(err) = self.flush_dirty() {
+            // Dirty IDs stay retained with retry backoff; do not abort turn
+            // finalization before recording the turn's terminal state.
+            tracing::error!(
+                thread = %self.thread.id,
+                dirty = self.dirty.len(),
+                err = %err.message,
+                "failed to flush retained background items at turn end; keeping retry armed"
+            );
         }
         self.items = keep;
         for (native_id, item_id) in left_open {
@@ -7489,6 +7525,9 @@ impl ThreadActor {
 
     /// The end of a turn that couldn't be written down at first.
     fn write_end(&mut self) -> CoreResult<()> {
+        if !self.dirty.is_empty() {
+            self.flush_dirty()?;
+        }
         let Some(end) = &self.unwritten_end else {
             return Ok(());
         };
@@ -7910,6 +7949,26 @@ impl ThreadActor {
         if self.flush_at.is_none() && !self.dirty.is_empty() {
             self.flush_at = Some(tokio::time::Instant::now() + self.core.opts().flush_interval);
         }
+    }
+
+    /// Bounded retry flush used when stopping a session or shutting down so a
+    /// transient SQLite busy/write error resolves before the actor exits.
+    async fn flush_dirty_before_stop(&mut self) -> CoreResult<()> {
+        let mut last_err = None;
+        for attempt in 0..3u8 {
+            match self.flush_dirty() {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt < 2 {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            ErrorBody::new(ErrorCode::Internal, "failed to flush dirty streaming items")
+        }))
     }
 
     /// Persist all dirty streaming items in one SQLite transaction.
@@ -8712,6 +8771,21 @@ mod reply_tests {
         assert!(actor.dirty.is_empty());
         assert_eq!(actor.flush_retries, 0);
         assert!(actor.flush_at.is_none());
+        let stored = core
+            .with_store(|s| s.item(&thread.id, &live_item.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.body, live_item.body);
+
+        // Shutdown/stop retry helper recovers from a transient failure automatically.
+        live_item.body = ItemBody::AssistantMessage {
+            text: "initial + streamed + final".into(),
+        };
+        core.live().insert(live_item.id.clone(), live_item.clone());
+        actor.dirty.insert(live_item.id.clone());
+        life.fails_once(0);
+        actor.flush_dirty_before_stop().await.unwrap();
+        assert!(actor.dirty.is_empty());
         let stored = core
             .with_store(|s| s.item(&thread.id, &live_item.id))
             .unwrap()

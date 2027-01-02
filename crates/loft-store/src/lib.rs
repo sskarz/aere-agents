@@ -968,13 +968,15 @@ impl Store {
             .prepare_cached("SELECT seq FROM last_event")?
             .query_row([], |r| r.get(0))?;
         let seq = seq as u64;
-        let mut buf = Vec::with_capacity(16 * 1024);
-        buf.extend_from_slice(&[0u8; 4]);
+        let init_cap = (16 * 1024).min(max_wire_bytes);
+        let mut buf = Vec::with_capacity(init_cap);
+        let mut header = Vec::with_capacity(128);
+        header.extend_from_slice(&[0u8; 4]);
         write!(
-            &mut buf,
+            &mut header,
             r#"{{"type":"snapshot","sub_id":{sub_id},"snapshot":{{"kind":"thread","seq":{seq},"thread":"#
         )?;
-        if buf.len() > max_wire_bytes {
+        if !try_extend(&mut buf, &header, max_wire_bytes) {
             return Ok(RawThreadSnapshot::TooBig);
         }
         enum ThreadRow {
@@ -1003,7 +1005,9 @@ impl Store {
                     if !raw_validate::is_valid_thread(bytes) {
                         return Ok(ThreadRow::Fallback);
                     }
-                    buf.extend_from_slice(bytes);
+                    if !try_extend(&mut buf, bytes, max_wire_bytes) {
+                        return Ok(ThreadRow::TooBig);
+                    }
                     Ok(ThreadRow::Ok)
                 })
                 .optional()?
@@ -1097,8 +1101,11 @@ impl Store {
                         {
                             return Ok(QueueRow::TooBig);
                         }
-                        buf.extend_from_slice(br#","queue":"#);
-                        buf.extend_from_slice(bytes);
+                        if !try_extend(&mut buf, br#","queue":"#, max_wire_bytes)
+                            || !try_extend(&mut buf, bytes, max_wire_bytes)
+                        {
+                            return Ok(QueueRow::TooBig);
+                        }
                     }
                     Ok(QueueRow::Ok)
                 })
@@ -1874,18 +1881,55 @@ fn changes_aside(event: &Event) -> bool {
 
 /// Zero-allocation serde schema validators for raw SQLite JSON snapshots.
 ///
-/// Validates full JSON syntax and exact protocol field types without allocating
-/// `String`s, `Vec`s, or `serde_json::Value` trees for message/tool payloads.
+/// Validates full JSON syntax, bounded nesting depth (staying well below
+/// `serde_json`'s 128-level limit after wrapping in `ServerMsg::Snapshot`), and
+/// exact protocol field types without allocating owned `Thread`, `Turn`, `Item`,
+/// `RuntimeRequest`, `QueuedMessage`, or `serde_json::Value` trees.
 #[allow(dead_code, reason = "fields exist solely for serde schema validation")]
 mod raw_validate {
     use loft_protocol::{
-        ContextUse, HandoffDelivery, HandoffStrategy, ItemStatus, MessageFrom, NoticeLevel,
-        PermissionMode, QueuedMessage, RuntimeRequest, Thread, ToolKind, TurnStatus,
+        AddedFolder, ContextUse, DecisionKind, HandoffDelivery, HandoffStrategy, ItemStatus,
+        LeftAgent, LimitStop, LowUsage, MessageFrom, NoticeLevel, PermissionMode, PullRequest,
+        RequestKind, RequestStatus, ResolvedBy, ThreadParent, ThreadRole, ThreadStatus,
+        ThreadWorkspace, ToolKind, TurnStatus,
     };
     use serde::Deserialize;
-    use serde::de::{self, IgnoredAny, SeqAccess, Visitor};
+    use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
     use std::fmt;
     use std::marker::PhantomData;
+
+    /// Maximum JSON container depth allowed in a single row so wrapping it
+    /// inside `ServerMsg::Snapshot { snapshot: Snapshot::Thread { ... } }`
+    /// stays safely below `serde_json`'s 128-level recursion limit.
+    const MAX_ROW_JSON_DEPTH: usize = 100;
+
+    fn exceeds_json_depth(bytes: &[u8], max_depth: usize) -> bool {
+        let (mut depth, mut in_str, mut escaped) = (0usize, false, false);
+        for &b in bytes {
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'{' | b'[' => {
+                    depth += 1;
+                    if depth > max_depth {
+                        return true;
+                    }
+                }
+                b'}' | b']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        false
+    }
 
     /// Validates a JSON string without heap-allocating a `String`.
     #[derive(Default)]
@@ -1906,6 +1950,28 @@ mod raw_validate {
                 }
             }
             d.deserialize_str(StrVisitor)
+        }
+    }
+
+    /// Validates a JSON boolean without storing a `bool` field.
+    #[derive(Default)]
+    struct ValidBool;
+
+    impl<'de> Deserialize<'de> for ValidBool {
+        fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct BoolVisitor;
+            impl Visitor<'_> for BoolVisitor {
+                type Value = ValidBool;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a JSON boolean")
+                }
+
+                fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+                    Ok(ValidBool)
+                }
+            }
+            d.deserialize_bool(BoolVisitor)
         }
     }
 
@@ -1935,6 +2001,197 @@ mod raw_validate {
             }
             d.deserialize_seq(SeqVisitor(PhantomData))
         }
+    }
+
+    /// Validates every key/value pair of a JSON object without allocating a map.
+    struct ValidMap<V>(PhantomData<fn() -> V>);
+
+    impl<V> Default for ValidMap<V> {
+        fn default() -> Self {
+            Self(PhantomData)
+        }
+    }
+
+    impl<'de, V: Deserialize<'de>> Deserialize<'de> for ValidMap<V> {
+        fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct MapVisitor<V>(PhantomData<fn() -> V>);
+            impl<'de, V: Deserialize<'de>> Visitor<'de> for MapVisitor<V> {
+                type Value = ValidMap<V>;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a JSON object")
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    while map.next_entry::<ValidStr, V>()?.is_some() {}
+                    Ok(ValidMap(PhantomData))
+                }
+            }
+            d.deserialize_map(MapVisitor(PhantomData))
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct ValidSlashCommandInfo {
+        name: ValidStr,
+        #[serde(default)]
+        description: ValidStr,
+        #[serde(default)]
+        argument_hint: ValidStr,
+        #[serde(default)]
+        builtin: ValidBool,
+        #[serde(default)]
+        insert: ValidStr,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidModeInfo {
+        #[serde(default)]
+        id: Option<ValidStr>,
+        name: ValidStr,
+        #[serde(default)]
+        description: Option<ValidStr>,
+        #[serde(default)]
+        level: Option<PermissionMode>,
+        #[serde(default)]
+        at_least: ValidBool,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidHarnessSessionState {
+        #[serde(default)]
+        own_model: ValidBool,
+        #[serde(default)]
+        effort_inherited: ValidBool,
+        #[serde(default)]
+        native_session_id: Option<ValidStr>,
+        #[serde(default)]
+        last_seen_ordinal: u32,
+        #[serde(default)]
+        model: Option<ValidStr>,
+        #[serde(default)]
+        effort: Option<ValidStr>,
+        #[serde(default)]
+        left_mode: ValidBool,
+        #[serde(default)]
+        own_mode: Option<ValidStr>,
+        #[serde(default)]
+        modes: ValidSeq<ValidModeInfo>,
+        #[serde(default)]
+        instructions: Option<ValidStr>,
+        #[serde(default)]
+        machines: Option<ValidStr>,
+        #[serde(default)]
+        is_lost: ValidBool,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidDoing {
+        text: ValidStr,
+        since_ms: i64,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidOnMachine {
+        id: ValidStr,
+        name: ValidStr,
+    }
+
+    #[derive(Deserialize, Default)]
+    struct ValidGlance {
+        #[serde(default)]
+        reported: Option<ValidStr>,
+        #[serde(default)]
+        said: Option<ValidStr>,
+        #[serde(default)]
+        resolved_by: Option<ResolvedBy>,
+        #[serde(default)]
+        turn_began_ms: Option<i64>,
+        #[serde(default)]
+        has_work: ValidBool,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidThread {
+        id: ValidStr,
+        project_id: ValidStr,
+        title: ValidStr,
+        harness: ValidStr,
+        cwd: ValidStr,
+        #[serde(default)]
+        folder: Option<ValidStr>,
+        #[serde(default)]
+        added: ValidSeq<AddedFolder>,
+        model: Option<ValidStr>,
+        #[serde(default)]
+        own_model: ValidBool,
+        #[serde(default)]
+        effort_inherited: ValidBool,
+        permission_mode: Option<PermissionMode>,
+        #[serde(default)]
+        mode_id: Option<ValidStr>,
+        #[serde(default)]
+        mode_open: ValidBool,
+        #[serde(default)]
+        mode_unsure: ValidBool,
+        #[serde(default)]
+        effort: Option<ValidStr>,
+        native_session_id: Option<ValidStr>,
+        status: ThreadStatus,
+        created_at_ms: i64,
+        updated_at_ms: i64,
+        #[serde(default)]
+        workspace: ThreadWorkspace,
+        #[serde(default)]
+        parent: Option<ThreadParent>,
+        #[serde(default)]
+        slash_commands: ValidSeq<ValidStr>,
+        #[serde(default)]
+        command_info: ValidSeq<ValidSlashCommandInfo>,
+        #[serde(default)]
+        started_at_ms: Option<i64>,
+        #[serde(default)]
+        draft: Option<ValidStr>,
+        #[serde(default)]
+        waiting_on: ValidSeq<ValidStr>,
+        #[serde(default)]
+        starts_again: ValidBool,
+        #[serde(default)]
+        waits_for_person: ValidBool,
+        #[serde(default)]
+        used_at_ms: Option<i64>,
+        #[serde(default)]
+        is_unread: ValidBool,
+        #[serde(default)]
+        limit: Option<LimitStop>,
+        #[serde(default)]
+        low: Option<LowUsage>,
+        #[serde(default)]
+        ran_low: ValidBool,
+        #[serde(default)]
+        left: Option<LeftAgent>,
+        #[serde(default)]
+        automation_id: Option<ValidStr>,
+        #[serde(default)]
+        pull_request: Option<PullRequest>,
+        #[serde(default)]
+        landed: ValidBool,
+        #[serde(default)]
+        suggestion: Option<ValidStr>,
+        #[serde(default)]
+        handover: Option<ValidStr>,
+        #[serde(default)]
+        harness_sessions: ValidMap<ValidHarnessSessionState>,
+        #[serde(default)]
+        role: Option<ThreadRole>,
+        #[serde(default)]
+        doing: Option<ValidDoing>,
+        #[serde(default)]
+        stopped_at_ms: Option<i64>,
+        #[serde(default)]
+        on_machines: ValidSeq<ValidOnMachine>,
+        #[serde(default)]
+        glance: ValidGlance,
     }
 
     #[derive(Deserialize)]
@@ -1969,7 +2226,7 @@ mod raw_validate {
         #[serde(default)]
         cost_usd: Option<f64>,
         #[serde(default)]
-        at_rates: bool,
+        at_rates: ValidBool,
         #[serde(default)]
         conversation: Option<ValidStr>,
     }
@@ -1987,7 +2244,7 @@ mod raw_validate {
         #[serde(default)]
         whole: Option<ValidChatCount>,
         #[serde(default)]
-        at_rates: bool,
+        at_rates: ValidBool,
     }
 
     #[derive(Deserialize)]
@@ -1995,7 +2252,7 @@ mod raw_validate {
         path: ValidStr,
         added: u32,
         removed: u32,
-        binary: bool,
+        binary: ValidBool,
     }
 
     #[derive(Deserialize)]
@@ -2026,7 +2283,7 @@ mod raw_validate {
         #[serde(default)]
         changes: Option<ValidSeq<ValidDiffFileStat>>,
         #[serde(default)]
-        acted: bool,
+        acted: ValidBool,
         #[serde(default)]
         most: Option<ValidWriter>,
         #[serde(default)]
@@ -2055,69 +2312,252 @@ mod raw_validate {
     }
 
     #[derive(Deserialize)]
-    #[serde(tag = "kind", rename_all = "snake_case")]
-    enum ValidItemBody {
-        ContextSummary {
-            text: ValidStr,
-        },
-        Handoff {
-            from_harness: ValidStr,
-            #[serde(default)]
-            from_model: Option<ValidStr>,
-            to_harness: ValidStr,
-            #[serde(default)]
-            to_model: Option<ValidStr>,
-            strategy: HandoffStrategy,
-            #[serde(default)]
-            selected_items: u32,
-            #[serde(default)]
-            omitted_items: u32,
-            #[serde(default)]
-            delivery: Option<HandoffDelivery>,
-            text: ValidStr,
-            #[serde(default)]
-            told: Option<ValidTold>,
-            #[serde(default)]
-            ran_low: bool,
-            #[serde(default)]
-            carries_on: bool,
-            #[serde(default)]
-            after_limit: bool,
-        },
-        UserMessage {
-            text: ValidStr,
-            #[serde(default)]
-            attachments: ValidSeq<ValidAttachmentRef>,
-            #[serde(default)]
-            from: Option<MessageFrom>,
-        },
-        Card {
-            card: IgnoredAny,
-            words: ValidStr,
-        },
-        AssistantMessage {
-            text: ValidStr,
-        },
-        Reasoning {
-            text: ValidStr,
-        },
-        ToolCall {
-            tool: ValidStr,
-            tool_kind: ToolKind,
-            title: ValidStr,
-            input: IgnoredAny,
-            output: Option<ValidStr>,
-            is_error: bool,
-            #[serde(default)]
-            images: ValidSeq<ValidAttachmentRef>,
-        },
-        Notice {
-            level: NoticeLevel,
-            text: ValidStr,
-        },
-        Error {
-            text: ValidStr,
-        },
+    #[serde(rename_all = "snake_case")]
+    enum BodyKind {
+        ContextSummary,
+        Handoff,
+        UserMessage,
+        Card,
+        AssistantMessage,
+        Reasoning,
+        ToolCall,
+        Notice,
+        Error,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum BodyField {
+        Kind,
+        Text,
+        Attachments,
+        From,
+        Card,
+        Words,
+        Tool,
+        ToolKind,
+        Title,
+        Input,
+        Output,
+        IsError,
+        Images,
+        Level,
+        FromHarness,
+        FromModel,
+        ToHarness,
+        ToModel,
+        Strategy,
+        SelectedItems,
+        OmittedItems,
+        Delivery,
+        Told,
+        RanLow,
+        CarriesOn,
+        AfterLimit,
+        #[serde(other)]
+        Unknown,
+    }
+
+    /// Validates `ItemBody` in a single pass with zero `serde` content buffering.
+    /// Canonical rows emitted by `Store` always serialize `"kind"` first; rows
+    /// with reordered keys fall back cleanly to the structured snapshot path.
+    struct ValidItemBody;
+
+    impl<'de> Deserialize<'de> for ValidItemBody {
+        fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct BodyVisitor;
+            impl<'de> Visitor<'de> for BodyVisitor {
+                type Value = ValidItemBody;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a canonical ItemBody JSON object with \"kind\" first")
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let Some(BodyField::Kind) = map.next_key::<BodyField>()? else {
+                        return Err(de::Error::custom("kind must be first"));
+                    };
+                    let kind = map.next_value::<BodyKind>()?;
+                    match kind {
+                        BodyKind::AssistantMessage
+                        | BodyKind::Reasoning
+                        | BodyKind::Error
+                        | BodyKind::ContextSummary => {
+                            let mut has_text = false;
+                            while let Some(field) = map.next_key::<BodyField>()? {
+                                match field {
+                                    BodyField::Text => {
+                                        let _ = map.next_value::<ValidStr>()?;
+                                        has_text = true;
+                                    }
+                                    _ => {
+                                        let _ = map.next_value::<IgnoredAny>()?;
+                                    }
+                                }
+                            }
+                            if !has_text {
+                                return Err(de::Error::missing_field("text"));
+                            }
+                        }
+                        BodyKind::Notice => {
+                            let (mut has_level, mut has_text) = (false, false);
+                            while let Some(field) = map.next_key::<BodyField>()? {
+                                match field {
+                                    BodyField::Level => {
+                                        let _ = map.next_value::<NoticeLevel>()?;
+                                        has_level = true;
+                                    }
+                                    BodyField::Text => {
+                                        let _ = map.next_value::<ValidStr>()?;
+                                        has_text = true;
+                                    }
+                                    _ => {
+                                        let _ = map.next_value::<IgnoredAny>()?;
+                                    }
+                                }
+                            }
+                            if !(has_level && has_text) {
+                                return Err(de::Error::custom("missing notice field"));
+                            }
+                        }
+                        BodyKind::UserMessage => {
+                            let mut has_text = false;
+                            while let Some(field) = map.next_key::<BodyField>()? {
+                                match field {
+                                    BodyField::Text => {
+                                        let _ = map.next_value::<ValidStr>()?;
+                                        has_text = true;
+                                    }
+                                    BodyField::Attachments => {
+                                        let _ = map.next_value::<ValidSeq<ValidAttachmentRef>>()?;
+                                    }
+                                    BodyField::From => {
+                                        let _ = map.next_value::<Option<MessageFrom>>()?;
+                                    }
+                                    _ => {
+                                        let _ = map.next_value::<IgnoredAny>()?;
+                                    }
+                                }
+                            }
+                            if !has_text {
+                                return Err(de::Error::missing_field("text"));
+                            }
+                        }
+                        BodyKind::Card => {
+                            let (mut has_card, mut has_words) = (false, false);
+                            while let Some(field) = map.next_key::<BodyField>()? {
+                                match field {
+                                    BodyField::Card => {
+                                        let _ = map.next_value::<IgnoredAny>()?;
+                                        has_card = true;
+                                    }
+                                    BodyField::Words => {
+                                        let _ = map.next_value::<ValidStr>()?;
+                                        has_words = true;
+                                    }
+                                    _ => {
+                                        let _ = map.next_value::<IgnoredAny>()?;
+                                    }
+                                }
+                            }
+                            if !(has_card && has_words) {
+                                return Err(de::Error::custom("missing card field"));
+                            }
+                        }
+                        BodyKind::ToolCall => {
+                            let mut seen = 0u8;
+                            while let Some(field) = map.next_key::<BodyField>()? {
+                                match field {
+                                    BodyField::Tool => {
+                                        let _ = map.next_value::<ValidStr>()?;
+                                        seen |= 1 << 0;
+                                    }
+                                    BodyField::ToolKind => {
+                                        let _ = map.next_value::<ToolKind>()?;
+                                        seen |= 1 << 1;
+                                    }
+                                    BodyField::Title => {
+                                        let _ = map.next_value::<ValidStr>()?;
+                                        seen |= 1 << 2;
+                                    }
+                                    BodyField::Input => {
+                                        let _ = map.next_value::<IgnoredAny>()?;
+                                        seen |= 1 << 3;
+                                    }
+                                    BodyField::Output => {
+                                        let _ = map.next_value::<Option<ValidStr>>()?;
+                                    }
+                                    BodyField::IsError => {
+                                        let _ = map.next_value::<ValidBool>()?;
+                                        seen |= 1 << 4;
+                                    }
+                                    BodyField::Images => {
+                                        let _ = map.next_value::<ValidSeq<ValidAttachmentRef>>()?;
+                                    }
+                                    _ => {
+                                        let _ = map.next_value::<IgnoredAny>()?;
+                                    }
+                                }
+                            }
+                            if seen != 0b1_1111 {
+                                return Err(de::Error::custom("missing tool_call field"));
+                            }
+                        }
+                        BodyKind::Handoff => {
+                            let mut seen = 0u8;
+                            while let Some(field) = map.next_key::<BodyField>()? {
+                                match field {
+                                    BodyField::FromHarness => {
+                                        let _ = map.next_value::<ValidStr>()?;
+                                        seen |= 1 << 0;
+                                    }
+                                    BodyField::FromModel => {
+                                        let _ = map.next_value::<Option<ValidStr>>()?;
+                                    }
+                                    BodyField::ToHarness => {
+                                        let _ = map.next_value::<ValidStr>()?;
+                                        seen |= 1 << 1;
+                                    }
+                                    BodyField::ToModel => {
+                                        let _ = map.next_value::<Option<ValidStr>>()?;
+                                    }
+                                    BodyField::Strategy => {
+                                        let _ = map.next_value::<HandoffStrategy>()?;
+                                        seen |= 1 << 2;
+                                    }
+                                    BodyField::SelectedItems | BodyField::OmittedItems => {
+                                        let _ = map.next_value::<u32>()?;
+                                    }
+                                    BodyField::Delivery => {
+                                        let _ = map.next_value::<Option<HandoffDelivery>>()?;
+                                    }
+                                    BodyField::Text => {
+                                        let _ = map.next_value::<ValidStr>()?;
+                                        seen |= 1 << 3;
+                                    }
+                                    BodyField::Told => {
+                                        let _ = map.next_value::<Option<ValidTold>>()?;
+                                    }
+                                    BodyField::RanLow
+                                    | BodyField::CarriesOn
+                                    | BodyField::AfterLimit => {
+                                        let _ = map.next_value::<ValidBool>()?;
+                                    }
+                                    _ => {
+                                        let _ = map.next_value::<IgnoredAny>()?;
+                                    }
+                                }
+                            }
+                            if seen != 0b1111 {
+                                return Err(de::Error::custom("missing handoff field"));
+                            }
+                        }
+                    }
+                    Ok(ValidItemBody)
+                }
+            }
+            d.deserialize_map(BodyVisitor)
+        }
     }
 
     #[derive(Deserialize)]
@@ -2135,28 +2575,105 @@ mod raw_validate {
         started_at_ms: Option<i64>,
     }
 
+    #[derive(Deserialize)]
+    struct ValidQuestionAnswer {
+        id: ValidStr,
+        answers: ValidSeq<ValidStr>,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidRequestReply {
+        #[serde(default)]
+        answers: ValidSeq<ValidQuestionAnswer>,
+        #[serde(default)]
+        message: Option<ValidStr>,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidRuntimeRequest {
+        id: ValidStr,
+        thread_id: ValidStr,
+        turn_id: Option<ValidStr>,
+        item_id: Option<ValidStr>,
+        kind: RequestKind,
+        title: ValidStr,
+        detail: IgnoredAny,
+        options: ValidSeq<DecisionKind>,
+        status: RequestStatus,
+        decision: Option<DecisionKind>,
+        opened_at_ms: i64,
+        #[serde(default)]
+        reply: Option<ValidRequestReply>,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidQueuedMessage {
+        id: u64,
+        text: ValidStr,
+        #[serde(default)]
+        attachments: ValidSeq<ValidAttachmentRef>,
+        queued_at_ms: i64,
+        #[serde(default)]
+        from: Option<MessageFrom>,
+        #[serde(default)]
+        most: Option<ValidWriter>,
+        #[serde(default)]
+        is_held: ValidBool,
+    }
+
+    struct QueueCount(usize);
+
+    impl<'de> Deserialize<'de> for QueueCount {
+        fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct CountVisitor;
+            impl<'de> Visitor<'de> for CountVisitor {
+                type Value = QueueCount;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a JSON array of QueuedMessage")
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut count = 0usize;
+                    while seq.next_element::<ValidQueuedMessage>()?.is_some() {
+                        count += 1;
+                    }
+                    Ok(QueueCount(count))
+                }
+            }
+            d.deserialize_seq(CountVisitor)
+        }
+    }
+
     pub(super) fn is_valid_thread(bytes: &[u8]) -> bool {
-        serde_json::from_slice::<Thread>(bytes).is_ok()
+        !exceeds_json_depth(bytes, MAX_ROW_JSON_DEPTH)
+            && serde_json::from_slice::<ValidThread>(bytes).is_ok()
     }
 
     pub(super) fn is_valid_turn(bytes: &[u8]) -> bool {
-        serde_json::from_slice::<ValidTurn>(bytes).is_ok()
+        !exceeds_json_depth(bytes, MAX_ROW_JSON_DEPTH)
+            && serde_json::from_slice::<ValidTurn>(bytes).is_ok()
     }
 
     pub(super) fn is_valid_item(bytes: &[u8]) -> bool {
-        serde_json::from_slice::<ValidItem>(bytes).is_ok()
+        !exceeds_json_depth(bytes, MAX_ROW_JSON_DEPTH)
+            && serde_json::from_slice::<ValidItem>(bytes).is_ok()
     }
 
     pub(super) fn is_valid_request(bytes: &[u8]) -> bool {
-        serde_json::from_slice::<RuntimeRequest>(bytes).is_ok()
+        !exceeds_json_depth(bytes, MAX_ROW_JSON_DEPTH)
+            && serde_json::from_slice::<ValidRuntimeRequest>(bytes).is_ok()
     }
 
     /// Returns `Some(true)` for a non-empty valid queue, `Some(false)` for an
-    /// empty valid queue, or `None` if malformed / wrong schema.
+    /// empty valid queue, or `None` if malformed / wrong schema / too deep.
     pub(super) fn validate_queue(bytes: &[u8]) -> Option<bool> {
-        serde_json::from_slice::<Vec<QueuedMessage>>(bytes)
+        if exceeds_json_depth(bytes, MAX_ROW_JSON_DEPTH) {
+            return None;
+        }
+        serde_json::from_slice::<QueueCount>(bytes)
             .ok()
-            .map(|q| !q.is_empty())
+            .map(|QueueCount(n)| n > 0)
     }
 }
 
@@ -2173,9 +2690,22 @@ fn raw_json_bytes(data: ValueRef<'_>) -> Option<&[u8]> {
     }
 }
 
+/// Extend `buf` with `bytes`, reserving geometrically up to `max_wire_bytes`
+/// without ever over-reserving past `max_wire_bytes`.
 fn try_extend(buf: &mut Vec<u8>, bytes: &[u8], max_wire_bytes: usize) -> bool {
-    if buf.len().saturating_add(bytes.len()) > max_wire_bytes {
+    let Some(new_len) = buf.len().checked_add(bytes.len()) else {
         return false;
+    };
+    if new_len > max_wire_bytes {
+        return false;
+    }
+    if new_len > buf.capacity() {
+        let target = buf
+            .capacity()
+            .saturating_mul(2)
+            .max(new_len)
+            .min(max_wire_bytes);
+        buf.reserve_exact(target - buf.len());
     }
     buf.extend_from_slice(bytes);
     true
@@ -2208,10 +2738,12 @@ fn append_raw_json_rows(
         if !validate(bytes) {
             return Ok(RawAppend::Fallback);
         }
-        if count > 1 {
-            buf.push(b',');
+        if count > 1 && !try_extend(buf, b",", max_wire_bytes) {
+            return Ok(RawAppend::TooBig);
         }
-        buf.extend_from_slice(bytes);
+        if !try_extend(buf, bytes, max_wire_bytes) {
+            return Ok(RawAppend::TooBig);
+        }
     }
     Ok(RawAppend::Ok)
 }
@@ -4047,6 +4579,52 @@ mod tests {
                 .unwrap(),
             RawThreadSnapshot::Ready { .. }
         ));
+        // Exact capacity bound: never over-reserves past `max_frame + 4`.
+        let tight_cap = frame.len() - 4;
+        let RawThreadSnapshot::Ready { frame: tight, .. } = store
+            .thread_snapshot_raw_frame(sub_id, &t.id, 1500, tight_cap)
+            .unwrap()
+        else {
+            panic!("expected Ready at exact tight cap");
+        };
+        assert!(tight.capacity() <= tight_cap + 4);
+
+        // Deeply nested valid JSON payload (valid standalone at depth ~118,
+        // near serde_json's 128-level recursion limit once wrapped) falls back.
+        let mut nested = String::new();
+        for _ in 0..115 {
+            nested.push_str(r#"{"a":"#);
+        }
+        nested.push('1');
+        for _ in 0..115 {
+            nested.push('}');
+        }
+        let deep_item = format!(
+            r#"{{"id":"deep","thread_id":"{}","turn_id":null,"ordinal":0,"status":"completed","updated_at_ms":1,"body":{{"kind":"tool_call","tool":"Bash","tool_kind":"command","title":"t","input":{nested},"output":null,"is_error":false}}}}"#,
+            t.id.as_str()
+        );
+        // Confirm the standalone row parses as a valid Item, yet raw snapshot falls back.
+        assert!(serde_json::from_str::<Item>(&deep_item).is_ok());
+        store
+            .conn
+            .execute(
+                "UPDATE items SET data = ?2 WHERE thread_id = ?1 AND ordinal = 0",
+                params![t.id.as_str(), deep_item],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .thread_snapshot_raw_frame(sub_id, &t.id, 1500, MAX_FRAME_LEN)
+                .unwrap(),
+            RawThreadSnapshot::Fallback
+        );
+        store
+            .conn
+            .execute(
+                "UPDATE items SET data = ?2 WHERE thread_id = ?1 AND ordinal = 0",
+                params![t.id.as_str(), orig_item],
+            )
+            .unwrap();
         for bad_queue in [r#"[{"bad": 1}]"#, r#"[{"id": "wrong"}]"#, r#"[not-json]"#] {
             store
                 .conn

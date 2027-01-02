@@ -12,7 +12,7 @@ use crate::apps::{App, Apps};
 use crate::inbox::{self, Inbox};
 use crate::outbox::{Outbox, PIECE, Queue, Stalled, WRITE_TIMEOUT};
 use bytes::Bytes;
-use futures::{Stream, StreamExt as _};
+use futures::{FutureExt as _, Stream, StreamExt as _};
 use loft_client::key::MAX_KEY_FRAME_LEN;
 use loft_client::local::ServerStream;
 use loft_core::{AgentPass, BusMsg, Core, RemotePolicy};
@@ -375,6 +375,20 @@ async fn write_all_local(mut local: LocalQueue, mut door: Queue, mut to: impl As
                     if let Err(err) = to.flush().await {
                         tracing::warn!(%err, "couldn't flush to a client; closing its connection");
                         return;
+                    }
+                    // Guarantee `door` gets a turn after each local batch so
+                    // continuous local traffic can never starve door frames.
+                    if door_open {
+                        match door.next().now_or_never() {
+                            Some(Some(door_msg)) => {
+                                if let Err(err) = write_message(&door_msg.bytes, &mut to).await {
+                                    tracing::warn!(%err, "couldn't write to a client; closing its connection");
+                                    return;
+                                }
+                            }
+                            Some(None) => door_open = false,
+                            None => {}
+                        }
                     }
                 }
                 Some(None) => return,
@@ -1880,5 +1894,39 @@ mod tests {
                 result: Err(_)
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn write_all_local_gives_door_a_guaranteed_turn_between_local_batches() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (local_out, local_queue) = LocalOutbox::new(MAX_FRAME_LEN);
+        let (door_out, door_queue) = Outbox::new(MAX_FRAME_LEN);
+        for id in 1..=(MAX_LOCAL_DRAIN_BATCH as u64 + 8) {
+            local_out.send(pong(id)).await.unwrap();
+        }
+        let door_id = 9999u64;
+        door_out.send(pong(door_id)).await.unwrap();
+        drop(local_out);
+        drop(door_out);
+
+        let (mut reader, writer) = tokio::io::duplex(64 * 1024);
+        let write_task = tokio::spawn(write_all_local(local_queue, door_queue, writer));
+        let mut ids = Vec::new();
+        while let Ok(len) = reader.read_u32().await {
+            let mut body = vec![0u8; len as usize];
+            reader.read_exact(&mut body).await.unwrap();
+            let ServerMsg::Response { id, .. } = serde_json::from_slice(&body).unwrap() else {
+                panic!("expected Response");
+            };
+            ids.push(id);
+        }
+        write_task.await.unwrap();
+        assert_eq!(ids.len(), MAX_LOCAL_DRAIN_BATCH + 9);
+        let door_pos = ids.iter().position(|&id| id == door_id).unwrap();
+        assert!(
+            door_pos <= MAX_LOCAL_DRAIN_BATCH,
+            "door frame was starved past first local batch: pos={door_pos}"
+        );
     }
 }
