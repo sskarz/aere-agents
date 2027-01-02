@@ -20,15 +20,16 @@ use gpui_kit::{
     AnyElement, App, EntityId, Global, Hsla, IntoElement, ParentElement as _, RenderOnce,
     Styled as _, Transformation, Window, div, percentage, prelude::FluentBuilder as _,
 };
-use std::time::Duration;
-use web_time::Instant;
+use web_time::{Duration, Instant};
 
 /// The spinner's drawing (see `assets.rs`).
 pub(crate) const SPOKES: &str = "spinner/spokes.svg";
 
 /// The clock's tick. What fades is drawn on every one; the spinner moves on
-/// every other.
+/// every other (so spinner-only frames sleep `STEP_TICK` directly instead of
+/// waking twice as often to skip odd ticks).
 const TICK: Duration = Duration::from_millis(50);
+const STEP_TICK: Duration = Duration::from_millis(100);
 
 /// Spokes, and so steps to a turn: once round in 0.8 s.
 const STEPS: u64 = 8;
@@ -53,8 +54,9 @@ impl Global for Clock {}
 
 /// Have the view now being drawn drawn again at the clock's next tick (or
 /// the one after, with nothing fading), starting the clock if it stopped.
+/// Pauses when Reduce Motion is enabled or the window is inactive.
 pub(crate) fn keep_drawing(fading: bool, window: &Window, cx: &mut App) {
-    if cx.reduce_motion() {
+    if crate::theme::reduce_motion(cx) || !window.is_window_active() {
         return;
     }
     let view = window.current_view();
@@ -68,35 +70,47 @@ pub(crate) fn keep_drawing(fading: bool, window: &Window, cx: &mut App) {
         return;
     }
     cx.spawn(async move |cx| {
+        let mut next_step = cx.update(|cx| {
+            if cx.global::<Clock>().fading {
+                1u64
+            } else {
+                2u64
+            }
+        });
         loop {
-            cx.background_executor().timer(TICK).await;
-            let more = cx.update(|cx| {
+            let wait = if next_step == 1 { TICK } else { STEP_TICK };
+            cx.background_executor().timer(wait).await;
+            let step = next_step;
+            let next = cx.update(|cx| {
                 let clock = cx.global_mut::<Clock>();
-                clock.ticks += 1;
-                // Spinners alone look the same until the next tick.
-                if !clock.fading && clock.ticks % 2 == 1 {
-                    return true;
-                }
-                clock.fading = false;
+                clock.ticks += step;
+                let was_fading = std::mem::take(&mut clock.fading);
                 let views = std::mem::take(&mut clock.views);
                 if views.is_empty() {
                     // Nothing that loops was drawn since the last time: it
                     // is off screen, or the window is. The next one drawn
                     // starts the clock again.
                     clock.running = false;
-                    return false;
+                    return None;
                 }
                 for view in views {
                     cx.notify(view);
                 }
-                true
+                Some(if was_fading { 1u64 } else { 2u64 })
             });
-            if !more {
-                break;
+            match next {
+                Some(step) => next_step = step,
+                None => break,
             }
         }
     })
     .detach();
+}
+
+/// Whether the shared animation clock currently has an active timer loop.
+#[cfg(test)]
+pub(crate) fn is_running(cx: &App) -> bool {
+    cx.try_global::<Clock>().is_some_and(|clock| clock.running)
 }
 
 /// Steps so far. All that moves in steps moves together.
@@ -192,5 +206,88 @@ impl RenderOnce for Spinner {
                 .when_some(self.color, |icon, color| icon.text_color(color))
                 .transform(Transformation::rotate(percentage(turned))),
         )
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+    use gpui::{Context, Render, TestAppContext};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Host {
+        spinning: bool,
+        fading: bool,
+        draws: Rc<Cell<usize>>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.draws.set(self.draws.get() + 1);
+            if self.spinning {
+                keep_drawing(self.fading, window, cx);
+            }
+            div()
+        }
+    }
+
+    #[gpui::test]
+    fn spinner_clock_only_ticks_when_active_visible_and_not_reduced(cx: &mut TestAppContext) {
+        let draws = Rc::new(Cell::new(0));
+        let count = draws.clone();
+        let (view, cx) = cx.add_window_view(|_, _| Host {
+            spinning: true,
+            fading: false,
+            draws: count,
+        });
+        cx.run_until_parked();
+
+        // Inactive window must not spin the clock.
+        assert!(!cx.read(is_running));
+        let after_inactive = draws.get();
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(draws.get(), after_inactive);
+
+        // Active window with Reduce Motion enabled must not spin the clock.
+        cx.update(|window, cx| {
+            window.activate_window();
+            cx.set_reduce_motion(true);
+        });
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(!cx.read(is_running));
+
+        // Active window with motion enabled: spinner-only sleeps STEP_TICK (100 ms), not 50 ms.
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(cx.read(is_running));
+        let before_tick = draws.get();
+        cx.executor().advance_clock(TICK);
+        cx.run_until_parked();
+        assert_eq!(
+            draws.get(),
+            before_tick,
+            "spinner-only clock must not wake at 50 ms"
+        );
+        cx.executor().advance_clock(TICK);
+        cx.run_until_parked();
+        assert_eq!(draws.get(), before_tick + 1);
+
+        // Once nothing spins, the clock stops cleanly with zero idle wakeups.
+        view.update(cx, |host, cx| {
+            host.spinning = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(STEP_TICK);
+        cx.run_until_parked();
+        assert!(!cx.read(is_running));
+        let settled = draws.get();
+        cx.executor().advance_clock(Duration::from_secs(60));
+        cx.run_until_parked();
+        assert_eq!(draws.get(), settled);
     }
 }

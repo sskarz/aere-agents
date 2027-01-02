@@ -9,8 +9,8 @@ use crate::buttons::{self, Fits as _};
 use crate::ink;
 use crate::press::ClaimsPress as _;
 use crate::reader::Says as _;
+use crate::store::AppStore;
 use crate::store::deleting::{Going, Gone, asks_before};
-use crate::store::{AppStore, StoreEvent};
 use crate::theme::Palette;
 use aere_ink::Corners;
 use gpui_kit::component::{h_flex, v_flex};
@@ -24,8 +24,7 @@ use loft_protocol::{DeletionId, Doomed, ThreadId};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
-use web_time::Instant;
+use web_time::{Duration, Instant};
 use words::Called;
 
 /// So many lines with Undo are there at once; the oldest makes room.
@@ -185,25 +184,18 @@ pub(crate) struct DeletingView {
     had: Vec<DeletionId>,
     /// Until a number on one of them changes. Without them nothing runs.
     ticks: Option<Task<()>>,
-    _subs: [Subscription; 2],
+    _sub: Subscription,
 }
 
 impl DeletingView {
     pub(crate) fn new(
         store: Entity<AppStore>,
         place: Rc<Place>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let _subs = [
-            cx.subscribe_in(&store, window, |this, _, event, window, cx| {
-                if let StoreEvent::AskDelete { going } = event {
-                    this.ask(going.clone(), window, cx);
-                }
-            }),
-            cx.observe(&store, |this, _, cx| this.follow(cx)),
-        ];
-        Self {
+        let _sub = cx.observe(&store, |this, _, cx| this.follow(cx));
+        let mut this = Self {
             store,
             focus: cx.focus_handle(),
             place,
@@ -211,13 +203,20 @@ impl DeletingView {
             toasts: Vec::new(),
             had: Vec::new(),
             ticks: None,
-            _subs,
-        }
+            _sub,
+        };
+        this.follow(cx);
+        this
+    }
+
+    /// Whether no confirmation sheet, toast, or countdown timer is active.
+    pub(super) fn is_idle(&self) -> bool {
+        self.ask.is_none() && self.toasts.is_empty() && self.ticks.is_none()
     }
 
     // -- the question ------------------------------------------------------------
 
-    fn ask(&mut self, going: Vec<Going>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn ask(&mut self, going: Vec<Going>, window: &mut Window, cx: &mut Context<Self>) {
         if going.is_empty() {
             return;
         }
@@ -875,6 +874,7 @@ impl WorkspaceView {
         self.typed.remove(from);
         self.draft_saves.remove(from);
         self.observed.remove(from);
+        self.composer_subs.remove(from);
         let old = self.composers.remove(from);
         let had_keys =
             (old.as_ref()).is_some_and(|old| old.read(cx).focus_handle(cx).is_focused(window));
@@ -902,7 +902,7 @@ impl WorkspaceView {
 #[cfg(all(test, feature = "test-support"))]
 impl WorkspaceView {
     pub(crate) fn asks_to_delete(&self, cx: &App) -> Option<String> {
-        self.deleting.read(cx).asks()
+        self.deleting.as_ref().and_then(|d| d.read(cx).asks())
     }
 
     pub(crate) fn types(
@@ -940,7 +940,9 @@ impl WorkspaceView {
 
     pub(crate) fn says_deleted(&self, cx: &App) -> Vec<String> {
         let now = cx.background_executor().now();
-        self.deleting.read(cx).says(now)
+        self.deleting
+            .as_ref()
+            .map_or_else(Vec::new, |d| d.read(cx).says(now))
     }
 }
 

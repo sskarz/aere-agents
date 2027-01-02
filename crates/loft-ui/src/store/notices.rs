@@ -45,6 +45,9 @@ impl AppStore {
         );
         let needs = thread.needs_person();
         let needed = before.is_some_and(|(.., needed)| needed);
+        if has_ended {
+            self.reload_settings_if_changed(cx);
+        }
         if has_ended && !thread.is_coordinator() {
             self.unheard.remove(id);
             let how = match thread.status {
@@ -213,9 +216,10 @@ impl AppStore {
     }
 
     /// The person is back, or gone: what the engine tells them goes by it. What is on the screen is seen then.
-    pub(crate) fn note_front(&self, is: bool, cx: &mut gpui_kit::App) {
+    pub(crate) fn note_front(&mut self, is: bool, cx: &mut Context<Self>) {
         self.tell_in_front(is);
         if is {
+            self.reload_settings_if_changed(cx);
             for id in self.panes() {
                 let needs = self.workspace.thread(&id).is_some_and(Thread::needs_person);
                 if !needs {

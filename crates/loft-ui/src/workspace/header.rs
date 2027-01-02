@@ -12,8 +12,7 @@ use loft_client::model::ThreadModel;
 use loft_protocol::ItemBody;
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
-use web_time::Instant;
+use web_time::{Duration, Instant};
 
 const NAME: f32 = 19.;
 const LOGO: f32 = 22.;
@@ -722,8 +721,9 @@ impl WorkspaceView {
                     )
                 }),
         );
-        let card = self.usage_card.clone();
         let (id, harness) = (thread.id.clone(), thread.harness.clone());
+        let view_open = cx.entity().downgrade();
+        let view_content = cx.entity().downgrade();
         Some(
             // (Its own for each chat: open, it goes with the chat it speaks of.)
             Popover::new(SharedString::from(format!("usage-{}", thread.id.as_str())))
@@ -732,22 +732,23 @@ impl WorkspaceView {
                 .p_0()
                 .trigger(trigger)
                 .open(is_front && self.usage_open.as_ref() == Some(&thread.id))
-                .on_open_change({
-                    let (card, view) = (card.clone(), cx.entity().downgrade());
-                    move |is_open, _, cx| {
+                .on_open_change(move |is_open, _, cx| {
+                    let _ = view_open.update(cx, |this, cx| {
                         if *is_open {
+                            let card = this.usage_card(cx);
                             card.update(cx, |card, cx| card.opens(&id, &harness, cx));
                         }
-                        let _ = view.update(cx, |this, cx| {
-                            this.usage_open = is_open.then(|| id.clone());
-                            cx.notify();
-                        });
-                    }
+                        this.usage_open = is_open.then(|| id.clone());
+                        cx.notify();
+                    });
                 })
                 .content(move |_, _, cx| {
                     let popover = cx.entity().downgrade();
-                    card.update(cx, |card, _| card.is_in(popover));
-                    card.clone()
+                    let card = view_content.update(cx, |this, cx| this.usage_card(cx)).ok();
+                    if let Some(card) = &card {
+                        card.update(cx, |card, _| card.is_in(popover));
+                    }
+                    div().children(card)
                 })
                 .into_any_element(),
         )

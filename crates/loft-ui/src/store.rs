@@ -16,9 +16,8 @@ use loft_protocol::{
     ThreadId, ThreadStatus, Topic,
 };
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
-use web_time::Instant;
+use web_time::{Duration, Instant};
 
 mod closing;
 pub(crate) mod deleting;
@@ -1465,6 +1464,9 @@ pub struct AppStore {
     /// Daemon pid of the current connection: a new pid means the daemon
     /// restarted and its PTYs are gone.
     daemon_pid: Option<u32>,
+    /// Cached `(config.toml mtime, newest themes/* mtime)` for event-driven
+    /// settings reload on window activation / turn completion (zero idle polling).
+    settings_stamp: (Option<std::time::SystemTime>, Option<std::time::SystemTime>),
 }
 
 /// A Device panel watching a device topic, and the subscription that
@@ -1480,6 +1482,17 @@ struct There {
     paths: Paths,
     user_home: std::path::PathBuf,
     config: loft_config::Config,
+}
+
+/// Modification times of `config.toml` and the newest file in `themes/`.
+/// Uses `host::modified` (never calls `SystemTime::now()`).
+fn settings_stamp(paths: &Paths) -> (Option<std::time::SystemTime>, Option<std::time::SystemTime>) {
+    let modified = crate::host::modified;
+    let themes = crate::host::list_files(&paths.themes_dir())
+        .iter()
+        .filter_map(|file| modified(file))
+        .max();
+    (modified(&paths.config_file()), themes)
 }
 
 /// Whether a thread that changed from one status to another has come to an
@@ -1510,7 +1523,6 @@ impl AppStore {
     ) -> Self {
         let mut this = Self::unconnected(runtime, paths, remote, cx);
         this.connect(cx);
-        this.watch_settings(cx);
         // The pictures' line to another computer goes with its last window: as long as it is up, the engine there counts a window.
         #[cfg(not(target_arch = "wasm32"))]
         cx.on_release(|store, cx| {
@@ -1522,12 +1534,14 @@ impl AppStore {
         })
         .detach();
         // Agents' new releases: the daemon asks npm or Homebrew at most
-        // every six hours, so a long-open window asks it that often too.
+        // every six hours, so a long-open window asks it that often too,
+        // resting while no window is open.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_secs(6 * 60 * 60))
                     .await;
+                crate::windows::until_open(cx).await;
                 if this
                     .update(cx, |store, cx| store.probe_harnesses(cx))
                     .is_err()
@@ -1673,57 +1687,35 @@ impl AppStore {
             device_tabs: HashMap::new(),
             device_names: HashMap::new(),
             daemon_pid: None,
+            settings_stamp: (None, None),
         };
+        this.settings_stamp = settings_stamp(&this.paths);
         this.reload_agent_prefs(cx);
         this
     }
 
-    /// Settings can change outside the app (an agent, an editor): watch
-    /// `config.toml` and the themes folder and apply changes as they come.
-    fn watch_settings(&mut self, cx: &mut Context<Self>) {
-        fn stamp(paths: &Paths) -> (Option<std::time::SystemTime>, Option<std::time::SystemTime>) {
-            let modified = crate::host::modified;
-            let themes = crate::host::list_files(&paths.themes_dir())
-                .iter()
-                .filter_map(|file| modified(file))
-                .max();
-            (modified(&paths.config_file()), themes)
+    /// Settings can change outside the app (an agent, an editor): check
+    /// `config.toml` and the themes folder on demand (window activation or
+    /// turn completion) with zero idle polling.
+    pub(crate) fn reload_settings_if_changed(&mut self, cx: &mut Context<Self>) {
+        if self.is_behind || self.remote.is_some() {
+            return;
         }
-        let paths = self.paths.clone();
-        let mut last = stamp(&paths);
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(1500))
-                    .await;
-                crate::windows::until_open(cx).await;
-                // Its window is gone.
-                if this.upgrade().is_none() {
-                    break;
-                }
-                let now = stamp(&paths);
-                if now == last {
-                    continue;
-                }
-                let themes_changed = now.1 != last.1;
-                last = now;
-                let alive = this.update(cx, |store, cx| {
-                    crate::theme::reload_if_changed(cx);
-                    if themes_changed {
-                        crate::theme::apply(cx);
-                    }
-                    store.reload_agent_prefs(cx);
-                    cx.notify();
-                });
-                if alive.is_err() {
-                    break;
-                }
-                // After the store's update: an open settings view reads the
-                // store, which it can't while the store is being updated.
-                cx.update(crate::settings::refresh);
-            }
-        })
-        .detach();
+        let now = settings_stamp(&self.paths);
+        if now == self.settings_stamp {
+            return;
+        }
+        let themes_changed = now.1 != self.settings_stamp.1;
+        self.settings_stamp = now;
+        crate::theme::reload_if_changed(cx);
+        if themes_changed {
+            crate::theme::apply(cx);
+        }
+        self.reload_agent_prefs(cx);
+        cx.notify();
+        // After the store's update: an open settings view reads the store,
+        // which it can't while the store is being updated.
+        cx.defer(crate::settings::refresh);
     }
 
     fn connect(&mut self, cx: &mut Context<Self>) {
@@ -2429,6 +2421,7 @@ impl AppStore {
         let Ok(config) = crate::host::load_config(&self.paths) else {
             return;
         };
+        self.settings_stamp = settings_stamp(&self.paths);
         self.browser = config.browser.clone();
         self.threads_config = config.threads.clone();
         self.names_come_from = (config.titles.generate).then(|| config.titles.agent.clone());
@@ -2626,6 +2619,7 @@ impl AppStore {
                 let account_changed =
                     prev_account.is_some() && prev_account.as_ref() != Some(&next_account);
                 if sign_state_changed || account_changed {
+                    let had_models = store.models.contains_key(&harness);
                     store.bump_auth_gen(&harness);
                     store.clear_plan_limits(&harness, cx);
                     if next_signed_in == Some(true) {
@@ -2633,7 +2627,8 @@ impl AppStore {
                     }
                     let should_refetch = installed
                         && next_signed_in == Some(true)
-                        && !store.disabled_agents.contains(harness.as_str());
+                        && !store.disabled_agents.contains(harness.as_str())
+                        && (had_models || store.is_harness_in_use(&harness));
                     store.invalidate_models(&harness, should_refetch, cx);
                     if should_refetch {
                         store.maybe_fetch_plan_limits(&harness, cx);
@@ -2641,8 +2636,10 @@ impl AppStore {
                 } else if installed
                     && !store.disabled_agents.contains(harness.as_str())
                     && !store.signed_out_explicitly.contains(&harness)
+                    && store.is_harness_in_use(&harness)
                 {
-                    // Only query models/limits for installed, enabled, non-signed-out agents.
+                    // Only query models/limits eagerly for harnesses actively shown
+                    // in this window; other harnesses load on demand when opened.
                     store.ensure_models(harness.clone(), cx);
                     if next_signed_in == Some(true) {
                         store.maybe_fetch_plan_limits(&harness, cx);
@@ -3473,9 +3470,99 @@ impl AppStore {
         let harness = self.workspace.thread(&id).map(|t| t.harness.clone());
         self.selected = Some(id);
         if let Some(harness) = harness {
+            if self
+                .harness_status
+                .get(&harness)
+                .is_some_and(|s| s.installed)
+                && !self.disabled_agents.contains(harness.as_str())
+                && !self.signed_out_explicitly.contains(&harness)
+            {
+                self.ensure_models(harness.clone(), cx);
+            }
             self.maybe_fetch_plan_limits(&harness, cx);
         }
+        self.evict_inactive_threads(cx);
         cx.notify();
+    }
+
+    /// Whether `harness` is displayed in any open pane or beside a project page,
+    /// or is the default harness when no thread is open yet.
+    pub(crate) fn is_harness_in_use(&self, harness: &HarnessId) -> bool {
+        let mut any_known = false;
+        for id in self
+            .layout
+            .iter()
+            .flatten()
+            .chain(self.selected.iter())
+            .chain(self.thread_beside().into_iter())
+        {
+            if let Some(thread) = self.workspace.thread(id) {
+                any_known = true;
+                if thread.harness == *harness {
+                    return true;
+                }
+            }
+        }
+        !any_known && self.default_harness == *harness
+    }
+
+    /// Bound cached background [`ThreadState`] entities (each holds parsed
+    /// markdown views, scroller state, and a live `Topic::Thread` subscription).
+    /// Active panes, beside threads, running/waiting threads, and threads with
+    /// open report cards or pending notices are never evicted.
+    fn evict_inactive_threads(&mut self, cx: &App) {
+        const MAX_CACHED_THREADS: usize = 8;
+        if self.threads.len() <= MAX_CACHED_THREADS {
+            return;
+        }
+        let excess = self.threads.len() - MAX_CACHED_THREADS;
+        let active: HashSet<&ThreadId> = self
+            .layout
+            .iter()
+            .flatten()
+            .chain(self.selected.iter())
+            .chain(self.thread_beside().into_iter())
+            .chain(self.unheard.keys())
+            .collect();
+        let mut candidates: Vec<(i64, ThreadId)> = self
+            .threads
+            .iter()
+            .filter(|(id, state)| {
+                if active.contains(id) {
+                    return false;
+                }
+                if self.workspace.thread(id).is_some_and(|t| {
+                    matches!(
+                        t.status,
+                        ThreadStatus::Running | ThreadStatus::WaitingApproval
+                    ) || t.is_waiting()
+                }) {
+                    return false;
+                }
+                let s = state.read(cx);
+                s.cards.is_empty() && s.card_forms.is_empty() && s.ticker.is_none()
+            })
+            .map(|(id, _)| {
+                let updated = self.workspace.thread(id).map_or(0, |t| t.updated_at_ms);
+                (updated, id.clone())
+            })
+            .collect();
+        candidates.sort_by_key(|(updated, _)| *updated);
+        for (_, id) in candidates.into_iter().take(excess) {
+            self.threads.remove(&id);
+            let subs: Vec<u64> = self
+                .subs
+                .iter()
+                .filter(|(_, watched)| **watched == id)
+                .map(|(sub, _)| *sub)
+                .collect();
+            for sub in subs {
+                self.subs.remove(&sub);
+                if let Some(client) = &self.client {
+                    client.unsubscribe(sub);
+                }
+            }
+        }
     }
 
     /// By what [`Self::commands`] has those for `thread`.
@@ -7900,5 +7987,100 @@ mod usual_mode_tests {
             };
             assert_eq!(usual_mode(&setting), mode, "{setting}");
         }
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod idle_tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    fn fake_thread(id: &str, harness: &str, status: ThreadStatus, updated_at_ms: i64) -> Thread {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "project_id": "p",
+            "title": id,
+            "cwd": "/tmp",
+            "harness": harness,
+            "status": status,
+            "created_at_ms": 0,
+            "updated_at_ms": updated_at_ms,
+        }))
+        .unwrap()
+    }
+
+    #[gpui::test]
+    fn settings_do_not_poll_while_idle_and_reload_on_focus(cx: &mut TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::new(home.path());
+        paths.ensure_dirs().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let handle = runtime.handle().clone();
+        let store = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(paths.clone(), cx);
+            crate::windows::init(handle.clone(), paths.clone(), cx);
+            cx.new(|cx| AppStore::new(handle, paths.clone(), None, cx))
+        });
+        cx.run_until_parked();
+        assert!(!store.read_with(cx, |s, _| s.disabled_agents.contains(HarnessId::CODEX)));
+
+        // External edit to config.toml must NOT be picked up by any idle timer.
+        std::fs::write(paths.config_file(), "[harness.codex]\nenabled = false\n").unwrap();
+        for _ in 0..60 {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+        assert!(
+            !store.read_with(cx, |s, _| s.disabled_agents.contains(HarnessId::CODEX)),
+            "AppStore must not run a periodic settings poll while idle"
+        );
+
+        // Regaining window focus reloads settings immediately.
+        store.update(cx, |s, cx| s.note_front(true, cx));
+        cx.run_until_parked();
+        assert!(store.read_with(cx, |s, _| s.disabled_agents.contains(HarnessId::CODEX)));
+    }
+
+    #[gpui::test]
+    fn inactive_threads_are_evicted_while_active_and_running_stay(cx: &mut TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::new(home.path());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let handle = runtime.handle().clone();
+        let store = cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.new(|cx| AppStore::unconnected(handle, paths, None, cx))
+        });
+        store.update(cx, |store, cx| {
+            for i in 0..12 {
+                let status = if i == 0 {
+                    ThreadStatus::Running
+                } else {
+                    ThreadStatus::Idle
+                };
+                store.workspace.threads.push(fake_thread(
+                    &format!("t{i}"),
+                    HarnessId::CLAUDE,
+                    status,
+                    i as i64 * 1000,
+                ));
+            }
+            for i in 0..12 {
+                store.select_thread(ThreadId(format!("t{i}")), cx);
+            }
+        });
+        store.read_with(cx, |store, _| {
+            assert!(
+                store.threads.len() <= 8,
+                "expected bounded thread cache, got {}",
+                store.threads.len()
+            );
+            assert!(store.threads.contains_key(&ThreadId("t0".into())));
+            assert!(store.threads.contains_key(&ThreadId("t11".into())));
+            assert!(!store.threads.contains_key(&ThreadId("t1".into())));
+            assert!(store.is_harness_in_use(&HarnessId::claude()));
+            assert!(!store.is_harness_in_use(&HarnessId(HarnessId::CODEX.into())));
+        });
     }
 }

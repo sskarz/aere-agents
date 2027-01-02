@@ -450,8 +450,8 @@ impl WorkspaceView {
     fn show_usage(&mut self, thread: &Thread, cx: &mut Context<Self>) {
         use loft_protocol::AgentInfoKind;
         if crate::usage_card::glance(self.store.read(cx), &thread.id, cx).is_some() {
-            let (card, id) = (self.usage_card.clone(), &thread.id);
-            card.update(cx, |card, cx| card.opens(id, &thread.harness, cx));
+            let card = self.usage_card(cx);
+            card.update(cx, |card, cx| card.opens(&thread.id, &thread.harness, cx));
             self.usage_open = Some(thread.id.clone());
             return cx.notify();
         }

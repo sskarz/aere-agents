@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Installed apps' own icons (as Finder shows them), for "Open in …".
 
 use gpui_kit::{Image, ImageFormat};
@@ -10,20 +11,26 @@ use std::sync::Arc;
 #[cfg(target_os = "macos")]
 const PIXELS: f64 = 64.;
 
+/// Upper bound on cached app icon PNGs so memory stays bounded.
+const MAX_CACHED_ICONS: usize = 64;
+
 thread_local! {
     static CACHE: RefCell<HashMap<PathBuf, Option<Arc<Image>>>> = RefCell::new(HashMap::new());
 }
 
-/// The icon of the app bundle at `app` (cached; main thread).
+/// The icon of the app bundle at `app` (cached lazily; main thread).
 pub fn icon(app: &Path) -> Option<Arc<Image>> {
     CACHE.with(|cache| {
-        cache
-            .borrow_mut()
-            .entry(app.to_path_buf())
-            .or_insert_with(|| {
-                png(app).map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, png)))
-            })
-            .clone()
+        let mut cache = cache.borrow_mut();
+        if let Some(found) = cache.get(app) {
+            return found.clone();
+        }
+        if cache.len() >= MAX_CACHED_ICONS {
+            cache.clear();
+        }
+        let loaded = png(app).map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, png)));
+        cache.insert(app.to_path_buf(), loaded.clone());
+        loaded
     })
 }
 
@@ -50,4 +57,19 @@ fn png(app: &Path) -> Option<Vec<u8>> {
 #[cfg(not(target_os = "macos"))]
 fn png(_app: &Path) -> Option<Vec<u8>> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_cache_stays_bounded() {
+        for i in 0..(MAX_CACHED_ICONS + 20) {
+            let _ = icon(Path::new(&format!("/nonexistent/app-{i}.app")));
+        }
+        CACHE.with(|cache| {
+            assert!(cache.borrow().len() <= MAX_CACHED_ICONS);
+        });
+    }
 }
