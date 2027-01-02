@@ -132,7 +132,7 @@ pub(crate) fn parse_version(raw: &str) -> Option<Version> {
     }
     let pre = match pre {
         None => Vec::new(),
-        Some(text) if text.is_empty() => return None,
+        Some("") => return None,
         Some(text) if !valid_identifiers(text) => return None,
         Some(text) => {
             let mut parts = Vec::new();
@@ -266,18 +266,13 @@ fn parse_feed(xml: &str) -> Option<RawFeed> {
                                 .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                                 .ok()?;
                             let value = value.trim().to_owned();
-                            match attr.key.0 {
-                                "url" => {
-                                    if current.url.replace(value).is_some() {
-                                        return None;
-                                    }
-                                }
-                                "length" => {
-                                    if current.length.replace(value).is_some() {
-                                        return None;
-                                    }
-                                }
-                                _ => {}
+                            let slot = match attr.key.0 {
+                                "url" => &mut current.url,
+                                "length" => &mut current.length,
+                                _ => continue,
+                            };
+                            if slot.replace(value).is_some() {
+                                return None;
                             }
                         }
                     }
