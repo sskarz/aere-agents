@@ -5,12 +5,17 @@
 //! Nothing runs while he stands still. While he moves the window is drawn sixty times a second, for the second or two that takes; while an
 //! agent works he goes along with what is looping anyway (`spinner.rs`).
 
+#[path = "cue_cache.rs"]
+mod cache;
+
 use crate::theme::Palette;
-use aere_cue::{Doing, Ended, Inks, Job, News, Perch, Picture, Point, Seat, Seen, State, at};
+use aere_cue::{Doing, Ended, Inks, Job, News, Perch, Picture, Point, Seat, State, at};
+use cache::{FrameKey, LoopCache, LoopScope, SeenKey, picture_of};
 use gpui_kit::{
-    App, Bounds, Context, CursorStyle, DispatchPhase, Hitbox, HitboxBehavior, Hsla, IntoElement,
-    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render,
-    RenderImage, Rgba, Styled as _, Task, Window, canvas, point, px, size,
+    App, AsyncApp, Bounds, Context, CursorStyle, DispatchPhase, ElementId, Hitbox, HitboxBehavior,
+    Hsla, IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Render, RenderImage, Rgba, Styled as _, Task, WeakEntity, Window, canvas, point, px,
+    size,
 };
 use loft_client::model::ThreadModel;
 use loft_protocol::{
@@ -38,8 +43,6 @@ pub(crate) const ROOM: f32 = 52.;
 pub(crate) const FRAME: f64 = 1. / 30.;
 const INTERACTIVE_FRAME: f64 = 0.016;
 pub(crate) const LOOP: f64 = 0.095;
-/// Maximum cached steady-state loop frames per CueView (evicted on scope change or idle).
-const MAX_CACHED_FRAMES: usize = 32;
 /// With less motion a pose stands for a moment; so often he is asked whether it is over.
 pub(crate) const STILL: f64 = 0.2;
 /// With less motion a pose fades into the next in this time (seconds).
@@ -68,6 +71,7 @@ pub(crate) struct CueView {
     drawn: Option<Drawn>,
     old: Option<(Picture, f64)>,
     cache: LoopCache,
+    mount_gen: u64,
     /// The next time he is to be drawn, if nothing else draws him.
     wake: Option<(f64, Task<()>)>,
     was_near: bool,
@@ -84,126 +88,41 @@ struct Drawn {
     image: Option<Arc<RenderImage>>,
 }
 
-/// Stationary rig state under which `aere_cue::draw` depends only on `Perch::seen`.
-#[derive(Clone, Copy, PartialEq)]
-struct LoopScope {
-    job: Job,
-    seat: Seat,
-    inks: Inks,
-    foot_x_bits: u32,
-    foot_y_bits: u32,
-}
-
-/// Quantized cyclic animation state for `aere_cue::Seen`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SeenKey {
-    eyes_x: i16,
-    eyes_y: i16,
-    lids_open: bool,
-    written: u8,
-    lean: i16,
-    dots: [u8; 3],
-}
-
-impl SeenKey {
-    fn of(seen: Seen) -> Self {
-        let q = |v: f32, steps: f32| (v * steps).round() as i16;
-        Self {
-            eyes_x: q(seen.eyes.x, 20.),
-            eyes_y: q(seen.eyes.y, 20.),
-            lids_open: seen.lids > 0.5,
-            written: (seen.written.clamp(0., 1.) * 20.).round() as u8,
-            lean: q(seen.lean, 4.),
-            dots: seen.dots.map(|d| (d.clamp(0., 1.) * 12.).round() as u8),
-        }
+impl Drawn {
+    /// Returns the displayed pose as a `Picture`, reconstructing from the cached
+    /// `RenderImage` when `picture` was omitted so Reduce Motion crossfades cleanly.
+    fn snapshot(&self) -> Option<Picture> {
+        self.picture.clone().or_else(|| {
+            self.image
+                .as_deref()
+                .and_then(|img| picture_of(self.origin, img))
+        })
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FrameKey {
-    main: SeenKey,
-    mates: Option<[SeenKey; 2]>,
+/// Evicts cached Metal atlas textures on the first frame `CueView` leaves the tree.
+struct DetachGuard {
+    cue: WeakEntity<CueView>,
+    mount_gen: u64,
+    cx: AsyncApp,
 }
 
-struct CachedFrame {
-    key: FrameKey,
-    origin: (i32, i32),
-    image: Option<Arc<RenderImage>>,
-    #[cfg(all(test, feature = "test-support"))]
-    picture: Option<Picture>,
-}
-
-/// Bounded LRU cache of rasterized loop frames so repeated thinking/working cycles
-/// perform zero `tiny-skia` rasterization and zero Metal texture uploads.
-#[derive(Default)]
-struct LoopCache {
-    scope: Option<LoopScope>,
-    entries: Vec<CachedFrame>,
-}
-
-impl LoopCache {
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    fn clear(&mut self, window: &mut Window, cx: &mut App) {
-        self.scope = None;
-        for entry in self.entries.drain(..) {
-            if let Some(image) = entry.image {
-                cx.drop_image(image, Some(window));
-            }
-        }
-    }
-
-    fn get_or_insert(
-        &mut self,
-        scope: LoopScope,
-        key: FrameKey,
-        window: &mut Window,
-        cx: &mut App,
-        raster: impl FnOnce() -> Option<Picture>,
-    ) -> ((i32, i32), Option<Arc<RenderImage>>, Option<Picture>) {
-        if self.scope != Some(scope) {
-            self.clear(window, cx);
-            self.scope = Some(scope);
-        }
-        if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
-            let last = self.entries.len() - 1;
-            if pos != last {
-                let entry = self.entries.remove(pos);
-                self.entries.push(entry);
-            }
-        } else {
-            let picture = raster();
-            let origin = picture.as_ref().map_or((0, 0), |p| (p.x, p.y));
-            let image = picture.as_ref().and_then(image_of);
-            if self.entries.len() >= MAX_CACHED_FRAMES
-                && let Some(image) = self.entries.remove(0).image
-            {
-                cx.drop_image(image, Some(window));
-            }
-            self.entries.push(CachedFrame {
-                key,
-                origin,
-                image,
-                #[cfg(all(test, feature = "test-support"))]
-                picture,
-            });
-        }
-        let Some(hit) = self.entries.last() else {
-            return ((0, 0), None, None);
-        };
-        #[cfg(all(test, feature = "test-support"))]
-        let picture = hit.picture.clone();
-        #[cfg(not(all(test, feature = "test-support")))]
-        let picture = None;
-        (hit.origin, hit.image.clone(), picture)
+impl Drop for DetachGuard {
+    fn drop(&mut self) {
+        let (cue, mount_gen) = (self.cue.clone(), self.mount_gen);
+        // Runs inside `Window::end_frame` while the window is borrowed; deferring onto
+        // the foreground executor runs right after so `drop_image(..., None)` visits every window.
+        self.cx
+            .spawn(async move |cx| {
+                let _ = cue.update(cx, |cue, cx| cue.on_detach(mount_gen, cx));
+            })
+            .detach();
     }
 }
 
-fn drop_uncached(was: Option<Drawn>, window: &mut Window, cx: &mut App) {
+fn drop_uncached(was: Option<Drawn>, window: Option<&mut Window>, cx: &mut App) {
     if let Some(old) = was.filter(|w| w.cached.is_none()).and_then(|w| w.image) {
-        cx.drop_image(old, Some(window));
+        cx.drop_image(old, window);
     }
 }
 
@@ -253,6 +172,7 @@ impl CueView {
             drawn: None,
             old: None,
             cache: LoopCache::default(),
+            mount_gen: 0,
             wake: None,
             was_near: false,
         }
@@ -270,7 +190,7 @@ impl CueView {
         let edge = self.edge.get().unwrap();
         let along = middle(f32::from(edge.size.width), self.is_new);
         let on = edge.origin + point(px(along), px(BELOW - 8.));
-        let picture = self.drawn.as_ref().and_then(|drawn| drawn.picture.clone());
+        let picture = self.drawn.as_ref().and_then(Drawn::snapshot);
         (on, self.perch.play.state(), picture)
     }
 
@@ -410,7 +330,7 @@ impl CueView {
             if self.drawn.as_ref().is_some_and(|d| d.cached.is_some()) {
                 self.draw(seat, inks, now, window, cx);
             } else {
-                self.cache.clear(window, cx);
+                self.cache.clear(Some(window), cx);
             }
         }
         self.plan(now, cx);
@@ -444,6 +364,19 @@ impl CueView {
         (scope, key)
     }
 
+    fn on_detach(&mut self, mount_gen: u64, cx: &mut Context<Self>) {
+        if self.mount_gen == mount_gen {
+            self.clear_cache(None, cx);
+        }
+    }
+
+    /// Drops cached loop textures and the active frame when Cue leaves the tree.
+    pub(crate) fn clear_cache(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
+        drop_uncached(self.drawn.take(), window.as_deref_mut(), cx);
+        self.cache.clear(window, cx);
+        self.wake = None;
+    }
+
     fn draw(
         &mut self,
         seat: Option<Seat>,
@@ -466,9 +399,9 @@ impl CueView {
                 was.at = now;
                 return;
             }
-            drop_uncached(self.drawn.take(), window, cx);
+            drop_uncached(self.drawn.take(), Some(window), cx);
             let perch = &self.perch;
-            let (origin, image, picture) = self
+            let (origin, image) = self
                 .cache
                 .get_or_insert(scope, key, window, cx, || aere_cue::draw(perch, &inks, now));
             self.drawn = Some(Drawn {
@@ -477,7 +410,7 @@ impl CueView {
                 seat,
                 origin,
                 cached: Some(key),
-                picture,
+                picture: None,
                 image,
             });
             return;
@@ -492,16 +425,21 @@ impl CueView {
             // He is on the screen already.
             (was.at, was.inks) = (now, inks);
             if !self.perch.loops() || less {
-                self.cache.clear(window, cx);
+                self.cache.clear(Some(window), cx);
             }
             return;
         }
         let was = self.drawn.take();
         let mut shown = None;
         if less {
-            let changed = |old: &&Drawn| Some(old.seat) == seat && old.picture != picture;
-            if let Some(old) = was.as_ref().filter(changed) {
-                self.old = old.picture.clone().map(|old| (old, now));
+            let prev = was
+                .as_ref()
+                .filter(|old| Some(old.seat) == seat)
+                .and_then(Drawn::snapshot);
+            if prev != picture
+                && let Some(old) = prev
+            {
+                self.old = Some((old, now));
             }
             self.old.take_if(|(_, since)| now - *since >= FADES);
             if let (Some((old, since)), Some(new)) = (&self.old, &picture) {
@@ -512,9 +450,9 @@ impl CueView {
         }
         let origin = picture.as_ref().map_or((0, 0), |p| (p.x, p.y));
         let image = shown.as_ref().or(picture.as_ref()).and_then(image_of);
-        drop_uncached(was, window, cx);
+        drop_uncached(was, Some(window), cx);
         if !self.perch.loops() || less {
-            self.cache.clear(window, cx);
+            self.cache.clear(Some(window), cx);
         }
         self.drawn = seat.map(|seat| Drawn {
             at: now,
@@ -696,6 +634,20 @@ impl Render for CueView {
         if self.perch.loops() {
             crate::spinner::keep_drawing(false, window, cx);
         }
+        let (weak, async_cx) = (cx.weak_entity(), cx.to_async());
+        window.with_global_id(ElementId::Name("cue-live".into()), |id, window| {
+            window.with_element_state(id, |state: Option<DetachGuard>, _| {
+                let guard = state.unwrap_or_else(|| {
+                    self.mount_gen = self.mount_gen.wrapping_add(1);
+                    DetachGuard {
+                        cue: weak,
+                        mount_gen: self.mount_gen,
+                        cx: async_cx,
+                    }
+                });
+                ((), guard)
+            });
+        });
         let (before, after) = (cx.entity(), cx.entity());
         canvas(
             move |field, window, cx| {

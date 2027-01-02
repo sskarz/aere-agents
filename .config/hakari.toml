@@ -40,9 +40,14 @@ third-party = [
     { name = "gpui-pre-macos" },
     { name = "gpui-pre-collections" },
     { name = "gpui-pre-http-client" },
-    # GUI-only crates: unifying them through workspace-hack drags gpui-pre's
-    # 15 image codecs (OpenEXR, DDS, HDR, QOI, rayon, ...) into the headless
-    # daemon binary (`aere-agentsd`) as well.
+    # GUI-only crates: excluding gpui-pre-apple/gpui-pre-macos stops
+    # loft-ui's optional `shots` feature from unifying `test-support` into
+    # release builds of `aere-agents`; excluding gpui-kit/gpui-component/image
+    # stops workspace-hack from dragging GPUI and gpui-pre's 15 image codecs
+    # (OpenEXR, DDS, HDR, QOI, rayon, ...) into the headless daemon (`loftd`).
+    # Note: `gpui-kit 0.9.0` itself still unconditionally requests
+    # `gpui-pre-platform/runtime_shaders` on macOS, so disabling runtime shader
+    # compilation in `aere-agents` requires an upstream `gpui-kit` toggle or patch.
     { name = "gpui-kit" },
     { name = "gpui-component" },
     { name = "image" },
