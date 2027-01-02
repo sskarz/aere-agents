@@ -17,8 +17,8 @@
 
 use gpui_kit::component::{Icon, Sizable, Size};
 use gpui_kit::{
-    AnyElement, App, EntityId, Global, Hsla, IntoElement, ParentElement as _, RenderOnce,
-    Styled as _, Transformation, Window, div, percentage, prelude::FluentBuilder as _,
+    AnyElement, AnyWindowHandle, App, EntityId, Global, Hsla, IntoElement, ParentElement as _,
+    RenderOnce, Styled as _, Transformation, Window, div, percentage, prelude::FluentBuilder as _,
 };
 use std::collections::HashMap;
 use web_time::Duration;
@@ -40,12 +40,13 @@ const STEPS: u64 = 8;
 
 #[derive(Default)]
 struct Clock {
-    /// Per-view ticks so an active window advancing its own animations never
-    /// advances or jumps a frozen inactive window's fade or spinner phase.
-    view_ticks: HashMap<EntityId, u64>,
-    /// The views drawn since they were last told to draw, with something
-    /// looping in them.
-    views: Vec<EntityId>,
+    /// Per-window ticks so an active window advancing its animations never
+    /// advances or jumps a frozen inactive window's fade or spinner phase, and
+    /// closed windows are pruned cleanly via `cx.windows()`.
+    window_ticks: HashMap<AnyWindowHandle, u64>,
+    /// The views drawn since they were last told to draw, paired with their
+    /// window so each window's tick counter advances only while active.
+    views: Vec<(AnyWindowHandle, EntityId)>,
     /// One of them has something fading: it is told on every tick, not
     /// every other.
     fading: bool,
@@ -59,16 +60,18 @@ impl Global for Clock {}
 /// the one after, with nothing fading), starting the clock if it stopped.
 /// Pauses when Reduce Motion is enabled or the window is inactive.
 pub(crate) fn keep_drawing(fading: bool, window: &Window, cx: &mut App) {
+    let win = window.window_handle();
     let view = window.current_view();
     if crate::theme::reduce_motion(cx) || !window.is_window_active() {
         if cx.has_global::<Clock>() {
-            cx.global_mut::<Clock>().views.retain(|v| *v != view);
+            cx.global_mut::<Clock>().views.retain(|&(_, v)| v != view);
         }
         return;
     }
     let clock = cx.default_global::<Clock>();
-    if !clock.views.contains(&view) {
-        clock.views.push(view);
+    let entry = (win, view);
+    if !clock.views.contains(&entry) {
+        clock.views.push(entry);
     }
     clock.fading |= fading;
     if std::mem::replace(&mut clock.running, true) {
@@ -87,24 +90,31 @@ pub(crate) fn keep_drawing(fading: bool, window: &Window, cx: &mut App) {
             cx.background_executor().timer(wait).await;
             let step = next_step;
             let next = cx.update(|cx| {
-                let clock = cx.global_mut::<Clock>();
-                let was_fading = std::mem::take(&mut clock.fading);
-                let views = std::mem::take(&mut clock.views);
-                if views.is_empty() {
-                    // Nothing that loops was drawn since the last time: it
-                    // is off screen, or the window is. The next one drawn
-                    // starts the clock again.
-                    clock.running = false;
-                    if cx.windows().is_empty() {
-                        clock.view_ticks.clear();
+                let live_windows = cx.windows();
+                let (views, was_fading) = {
+                    let clock = cx.global_mut::<Clock>();
+                    clock
+                        .window_ticks
+                        .retain(|win, _| live_windows.contains(win));
+                    let was_fading = std::mem::take(&mut clock.fading);
+                    let views = std::mem::take(&mut clock.views);
+                    if views.is_empty() {
+                        // Nothing that loops was drawn since the last time: it
+                        // is off screen, or the window is. The next one drawn
+                        // starts the clock again.
+                        clock.running = false;
+                        return None;
                     }
-                    return None;
-                }
-                if clock.view_ticks.len() > 64 {
-                    clock.view_ticks.retain(|id, _| views.contains(id));
-                }
-                for view in views {
-                    *clock.view_ticks.entry(view).or_insert(0) += step;
+                    let mut ticked_windows = Vec::new();
+                    for &(win, _) in &views {
+                        if live_windows.contains(&win) && !ticked_windows.contains(&win) {
+                            ticked_windows.push(win);
+                            *clock.window_ticks.entry(win).or_insert(0) += step;
+                        }
+                    }
+                    (views, was_fading)
+                };
+                for (_, view) in views {
                     cx.notify(view);
                 }
                 Some(if was_fading { 1u64 } else { 2u64 })
@@ -124,13 +134,13 @@ pub(crate) fn is_running(cx: &App) -> bool {
     cx.try_global::<Clock>().is_some_and(|clock| clock.running)
 }
 
-/// Steps so far for this view.
+/// Steps so far for this window. All that moves in steps within a window moves together.
 fn step(window: &Window, cx: &mut App) -> u64 {
     keep_drawing(false, window, cx);
-    let view = window.current_view();
+    let win = window.window_handle();
     cx.default_global::<Clock>()
-        .view_ticks
-        .get(&view)
+        .window_ticks
+        .get(&win)
         .copied()
         .unwrap_or(0)
         / 2
@@ -138,21 +148,22 @@ fn step(window: &Window, cx: &mut App) -> u64 {
 
 /// Where this moment is in a loop `period` long, from 0 to 1.
 /// Returns a static reduced phase when Reduce Motion is enabled, and derives
-/// active progress from this view's own ticks so inactive windows freeze
+/// active progress from this window's own ticks so inactive windows freeze
 /// cleanly even while another window animates, with zero jump on reactivation.
 fn phase(period: Duration, window: &Window, cx: &mut App) -> f32 {
+    let win = window.window_handle();
     let view = window.current_view();
     if crate::theme::reduce_motion(cx) || period.is_zero() {
         if cx.has_global::<Clock>() {
-            cx.global_mut::<Clock>().views.retain(|v| *v != view);
+            cx.global_mut::<Clock>().views.retain(|&(_, v)| v != view);
         }
         return REDUCED_PHASE;
     }
     keep_drawing(true, window, cx);
     let ticks = cx
         .default_global::<Clock>()
-        .view_ticks
-        .get(&view)
+        .window_ticks
+        .get(&win)
         .copied()
         .unwrap_or(0);
     let elapsed_ns = u128::from(ticks) * TICK.as_nanos();
@@ -447,5 +458,20 @@ mod tests {
             frozen_b,
             "reactivating window B must resume from its own frozen phase"
         );
+
+        // Closing window A prunes only the closed window's tick entry while
+        // preserving live window B's phase.
+        win_a
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.executor().advance_clock(TICK);
+        cx.run_until_parked();
+        let win_a_handle: AnyWindowHandle = win_a.into();
+        let win_b_handle: AnyWindowHandle = win_b.into();
+        cx.read(|cx| {
+            let ticks = &cx.global::<Clock>().window_ticks;
+            assert!(!ticks.contains_key(&win_a_handle));
+            assert!(ticks.contains_key(&win_b_handle));
+        });
     }
 }
