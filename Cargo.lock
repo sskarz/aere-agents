@@ -12132,6 +12132,7 @@ dependencies = [
  "percent-encoding",
  "potential_utf",
  "proc-macro2",
+ "quick-xml 0.42.0",
  "quote",
  "rand_distr",
  "raw-window-handle",
