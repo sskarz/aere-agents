@@ -2733,7 +2733,7 @@ impl Browser {
                 return;
             };
             let is_artifact = page.artifact.is_some();
-            let print = is_artifact.then(|| fingerprint(&jpeg));
+            let print = is_artifact.then(|| self::fingerprint(&jpeg));
             let seq = {
                 let mut state = lock(&page.state);
                 if state.motion != motion {
