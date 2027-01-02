@@ -689,7 +689,7 @@ async fn who_is_signed_in_is_read_where_the_agent_keeps_it() {
         ("HOME".to_owned(), user.display().to_string()),
         ("PATH".to_owned(), String::new()),
     ]);
-    let auth = |id: &str| {
+    let auth = |id: &'static str| {
         let env = &env;
         async move { crate::probe_harness_auth(id, std::path::Path::new("/nowhere/agent"), env).await }
     };
