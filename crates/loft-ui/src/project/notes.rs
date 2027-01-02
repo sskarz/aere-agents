@@ -371,11 +371,14 @@ impl NoteForm {
 
     /// The person saw that somebody else saved it. Theirs goes over that, or goes.
     fn settle(&mut self, keeps_mine: bool, cx: &mut Context<Self>) {
+        if self.is_busy {
+            return;
+        }
         let Some(file) = self.file.clone() else {
             return;
         };
         let project_id = self.project.clone();
-        self.is_other = false;
+        // Keep `is_other` intact until the read succeeds so a failed reload preserves "Show the New One".
         let had = self.draft(cx);
         self.ask(
             Request::ReadNote { project_id, file },

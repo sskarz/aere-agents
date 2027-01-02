@@ -596,6 +596,35 @@ fn cancelling_a_note_after_a_concurrent_update_reloads_the_newer_version(cx: &mu
     assert!(app.sees("note body Updated by agent"));
 }
 
+#[gpui::test]
+fn cancelling_a_note_keeps_conflict_actionable_when_reload_fails(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["Soil"]));
+    app.sets_up(Page::Memory);
+    app.clicks("memory Soil");
+    app.settles();
+    app.clicks("edit note");
+    app.settles();
+    app.types("Draft ");
+    engine.borrow_mut().notes[0].1 = "**Updated** by agent".into();
+    engine.borrow_mut().saves += 1;
+    app.has_noted();
+    app.settles();
+    assert!(app.sees("take theirs"));
+    // If reloading the newer note fails on Cancel, keep "Show the New One" actionable.
+    engine.borrow_mut().is_away = true;
+    app.clicks("cancel note");
+    app.settles();
+    assert!(
+        app.sees("note markdown") && app.sees("take theirs") && app.sees("note body About Soil")
+    );
+    // Once the engine is back, clicking "Show the New One" loads the newer version.
+    engine.borrow_mut().is_away = false;
+    app.clicks("take theirs");
+    app.settles();
+    assert!(!app.sees("take theirs") && app.sees("note body Updated by agent"));
+}
+
 /// What the chats outside projects remember is on the AI Agents page.
 #[gpui::test]
 fn the_notes_of_the_chats_unfold_in_settings(cx: &mut TestAppContext) {
