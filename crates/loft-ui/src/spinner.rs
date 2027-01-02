@@ -374,12 +374,12 @@ mod tests {
         assert_eq!(last_phase.get(), REDUCED_PHASE);
         assert!(!cx.read(is_running));
 
-        // Once motion is back on and nothing spins, clock stays stopped over 60s idle.
-        cx.update(|_, cx| cx.set_reduce_motion(false));
+        // Once nothing spins and motion is back on, clock stays stopped over 60s idle.
         view.update(cx, |host, cx| {
             host.spinning = false;
             cx.notify();
         });
+        cx.update(|_, cx| cx.set_reduce_motion(false));
         cx.run_until_parked();
         assert!(!cx.read(is_running));
         let settled = draws.get();
