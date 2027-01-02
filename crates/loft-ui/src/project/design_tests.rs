@@ -688,12 +688,12 @@ fn floating_mode_palette_renders_on_design(cx: &mut TestAppContext) {
     );
 }
 
+const _: () = assert!(crate::project::design_chrome::ACTION_SIDE >= 24.);
+
 #[test]
 fn a26_top_bar_actions_are_fixed_squares_with_room_for_their_glyph() {
-    use crate::project::design_chrome::ACTION_SIDE;
     // A 16pt glyph in a fixed square with breathing room on both sides: `low()`'s 9px horizontal
     // padding inside a 24px icon button left only a 6px clipped sliver.
-    assert!(ACTION_SIDE >= 24.);
     let chrome = include_str!("design_chrome.rs");
     for button in [
         "buttons::glyph(\"design-dials\")",
