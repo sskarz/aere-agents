@@ -2494,6 +2494,23 @@ impl Core {
             Some(is_taken)
         });
         if is_taken != Some(true) {
+            // An in-chat permission card (such as the coordinator's own) is not tracked
+            // as a thread card in the inbox; once `would_allow` verified the open request
+            // still matches `ALLOW_HERE`, approve it and persist the project rule.
+            if matches!(press, CardPress::AllowHere)
+                && let Some(what) = for_good
+            {
+                self.respond(
+                    thread,
+                    request.clone(),
+                    DecisionKind::AllowOnce,
+                    None,
+                    None,
+                    is_elsewhere,
+                )
+                .await?;
+                return self.allow_here(project, what, None).map(|()| Response::Ok);
+            }
             let chat = self.coordinator_of(project);
             let is_there = self.with_store(|s| {
                 let is_it = |r: &RuntimeRequest| r.id == *request;

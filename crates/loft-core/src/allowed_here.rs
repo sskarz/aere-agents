@@ -381,6 +381,7 @@ impl Core {
             Some(id) => self.with_store(|s| s.item(&thread.id, id))?,
             None => None,
         };
+        let is_helpers = step.as_ref().is_some_and(|step| step.parent_id.is_some());
         let kind = step.and_then(|step| match step.body {
             ItemBody::ToolCall {
                 tool: its,
@@ -421,11 +422,12 @@ impl Core {
                         return Ok(None);
                     }
                 }
-                // Without a word about its folder it runs where the agent's
-                // shell is by now.
+                // Without an explicit `cwd`, a command runs where its shell stands:
+                // a helper's initial cwd is unknown unless it names its folder
+                // explicitly, and the main shell is unsure once it may have moved.
                 let is_unsure = input["cwd"].is_null()
                     && !self.shell_of(thread).names_its_folder(command)
-                    && self.has_moved(thread, request)?;
+                    && (is_helpers || self.has_moved(thread, request)?);
                 return Ok(what.filter(|_| !is_unsure));
             }
             Some(ToolKind::FileRead) => Allowed::Read,

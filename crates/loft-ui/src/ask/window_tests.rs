@@ -385,22 +385,20 @@ fn permission_card_offers_and_sends_allow_here_when_complete(cx: &mut TestAppCon
     assert!(
         sent.iter().any(|req| matches!(
             req,
-            Request::PutBackAllowed {
-                allowed: loft_protocol::Allowed::ProjectTools,
+            Request::PressCard {
+                thread_id,
+                request_id,
+                press: loft_protocol::CardPress::AllowHere,
                 ..
-            }
+            } if thread_id.as_str() == "chat" && request_id.as_str() == "perm-ok"
         )),
-        "expected PutBackAllowed in {sent:?}"
+        "expected request-scoped CardPress::AllowHere in {sent:?}"
     );
     assert!(
-        sent.iter().any(|req| matches!(
-            req,
-            Request::RespondRequest {
-                decision: loft_protocol::DecisionKind::AllowOnce,
-                ..
-            }
-        )),
-        "expected AllowOnce in {sent:?}"
+        !sent
+            .iter()
+            .any(|req| matches!(req, Request::PutBackAllowed { .. })),
+        "in-chat AllowHere must not use terminal-gated PutBackAllowed: {sent:?}"
     );
 
     // Oversized payload triggers incomplete-disclosure safety guard: no AllowOnce or AllowHere.

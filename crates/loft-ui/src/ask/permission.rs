@@ -415,12 +415,12 @@ pub(crate) fn card(
         asked.body.is_some(),
     );
     let options = allowed_decisions(req, is_incomplete).into_iter();
-    let allow_here = offered_allow_here(req, is_incomplete).and_then(|what| {
+    let allow_here = offered_allow_here(req, is_incomplete).and_then(|_| {
         store
             .read(cx)
             .workspace
             .thread(&req.thread_id)
-            .map(|thread| (thread.project_id.clone(), what))
+            .map(|thread| thread.project_id.clone())
     });
     if allow_here.is_none()
         && !is_incomplete
@@ -474,8 +474,7 @@ pub(crate) fn card(
         let mut rows = Vec::new();
         let mut insert_here = allow_here;
         let push_here = |rows: &mut Vec<gpui_kit::Stateful<gpui_kit::Div>>,
-                         project_id: loft_protocol::ProjectId,
-                         what: loft_protocol::Allowed| {
+                         project_id: loft_protocol::ProjectId| {
             let at = rows.len() + 1;
             let row = answer(
                 SharedString::from(format!("{}-AllowHere", req.id)),
@@ -493,29 +492,26 @@ pub(crate) fn card(
                     if crate::just_came::ignores(&store, &request_id, e, cx) {
                         return;
                     }
-                    let (project_id, allowed) = (project_id.clone(), what.clone());
-                    let (thread_id, request_id) = (thread_id.clone(), request_id.clone());
+                    let (project_id, thread_id, request_id) =
+                        (project_id.clone(), thread_id.clone(), request_id.clone());
                     store.update(cx, |s, cx| {
-                        let put = loft_protocol::Request::PutBackAllowed {
+                        s.press_card(
                             project_id,
-                            allowed,
-                            at: usize::MAX,
-                        };
-                        s.request_result(put, cx, move |store, result, cx| match result {
-                            Ok(_) => {
-                                store.respond(thread_id, request_id, DecisionKind::AllowOnce, cx)
-                            }
-                            Err(err) => store.fail(err.message, cx),
-                        });
+                            thread_id,
+                            request_id,
+                            loft_protocol::CardPress::AllowHere,
+                            cx,
+                            |_| {},
+                        );
                     });
                 }),
             );
         };
         for decision in options {
             if matches!(decision, DecisionKind::Deny | DecisionKind::DenyAndStop)
-                && let Some((project_id, what)) = insert_here.take()
+                && let Some(project_id) = insert_here.take()
             {
-                push_here(&mut rows, project_id, what);
+                push_here(&mut rows, project_id);
             }
             let at = rows.len() + 1;
             let words = req.label(decision);
@@ -524,8 +520,8 @@ pub(crate) fn card(
             let row = row.debug_selector(|| format!("{decision:?}"));
             rows.push(row.on_click(press(decision)));
         }
-        if let Some((project_id, what)) = insert_here.take() {
-            push_here(&mut rows, project_id, what);
+        if let Some(project_id) = insert_here.take() {
+            push_here(&mut rows, project_id);
         }
         answers(rows, is_low(window))
     };

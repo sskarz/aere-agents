@@ -278,16 +278,111 @@ async fn coordinator_and_subagent_turns_offer_and_honor_always_allow() {
     assert!(room.asks().is_none());
     room.rests().await;
 
-    // Subagent command turns also offer ALLOW_HERE consistently.
-    let mut subagent_step = json!({
+    // Subagent commands with unknown cwd (no `cwd` and no explicit folder) must never
+    // offer or match a parent-folder command rule.
+    let unknown_cwd_helper = json!({
         "tool": "Bash",
         "kind": "command",
-        "input": { "command": "pwd" },
-        "parent": "subagent-1",
+        "input": { "command": "ls" },
+        "parent": "subagent-unknown-cwd",
     });
-    assert!(room.offers(&subagent_step).await.is_some());
-    subagent_step["input"]["command"] = json!("ls");
-    assert!(room.goes_on(&subagent_step).await);
+    assert!(!room.goes_on(&unknown_cwd_helper).await);
+    let ask = room.asked().await;
+    assert!(ask.detail.get(ALLOW_HERE).is_none(), "{ask:?}");
+    let deny = room.press(&ask, CardPress::Deny);
+    room.core().handle(deny).await.unwrap();
+    room.rests().await;
+
+    // Subagent commands with a verified explicit `cwd` offer and match folder-scoped rules.
+    let folder = room.core().load_thread(&room.hand).unwrap().cwd;
+    let verified_cwd_pwd = json!({
+        "tool": "Bash",
+        "kind": "command",
+        "input": { "command": "pwd", "cwd": folder },
+        "parent": "subagent-verified-cwd",
+    });
+    assert!(room.offers(&verified_cwd_pwd).await.is_some());
+    let verified_cwd_ls = json!({
+        "tool": "Bash",
+        "kind": "command",
+        "input": { "command": "ls", "cwd": folder },
+        "parent": "subagent-verified-cwd-2",
+    });
+    assert!(room.goes_on(&verified_cwd_ls).await);
+    room.rests().await;
+
+    // Subagent commands that explicitly name their folder also offer ALLOW_HERE.
+    if cfg!(unix) {
+        let named_folder = json!({
+            "tool": "Bash",
+            "kind": "command",
+            "input": { "command": format!("cd '{folder}' && pwd") },
+            "parent": "subagent-named-folder",
+        });
+        assert!(room.offers(&named_folder).await.is_some());
+    }
+}
+
+/// Remote clients with terminal access disabled can still persist and approve
+/// project-scoped Always Allow via request-scoped `CardPress::AllowHere`, for
+/// both child threads and the coordinator's own in-chat permission cards.
+#[tokio::test]
+async fn remote_allow_here_persists_and_approves_with_terminal_disabled() {
+    let room = Room::on(Machine::new(asker, asker)).await;
+    let no_terminal = crate::RemotePolicy {
+        allow_terminal: false,
+        allow_browser: false,
+    };
+
+    // 1. Thread permission approved remotely via CardPress::AllowHere with terminal off.
+    room.person(&ls()).await;
+    let request = room.asked().await;
+    assert!(request.detail.get(ALLOW_HERE).is_some());
+    let press = room.press(&request, CardPress::AllowHere);
+    room.core()
+        .handle_remote(press, &no_terminal)
+        .await
+        .unwrap();
+    room.rests().await;
+    assert_eq!(room.decisions(), [DecisionKind::AllowOnce]);
+    assert!(room.asks().is_none());
+    let allowed = room.allowed().await;
+    assert!(
+        matches!(&allowed[..], [Allowed::Command { command, .. }] if command == "ls"),
+        "{allowed:?}"
+    );
+
+    // 2. Coordinator's own in-chat permission approved remotely via CardPress::AllowHere
+    //    with terminal off (not an inbox card).
+    let pwd = json!({ "tool": "Bash", "kind": "command", "input": { "command": "pwd" } });
+    room.lead.person_writes(&pwd.to_string()).await;
+    let coord_ask = || {
+        let (_, _, _, requests) = thread_snapshot(room.core(), &room.lead.chat);
+        requests
+            .into_iter()
+            .find(|r| r.status == RequestStatus::Open)
+    };
+    until("coordinator asks", || coord_ask().is_some()).await;
+    let req = coord_ask().unwrap();
+    assert!(req.detail.get(ALLOW_HERE).is_some(), "{req:?}");
+    let coord_press = Request::PressCard {
+        project_id: room.lead.project.clone(),
+        thread_id: room.lead.chat.clone(),
+        request_id: req.id.clone(),
+        press: CardPress::AllowHere,
+    };
+    room.core()
+        .handle_remote(coord_press, &no_terminal)
+        .await
+        .unwrap();
+    until("coordinator resolved", || coord_ask().is_none()).await;
+    let allowed = room.allowed().await;
+    assert!(
+        allowed
+            .iter()
+            .any(|a| matches!(a, Allowed::Command { command, .. } if command == "pwd")),
+        "{allowed:?}"
+    );
 }
 
 /// All changes to the project's files are allowed at once, so the card may
